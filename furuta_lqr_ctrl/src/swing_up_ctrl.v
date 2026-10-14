@@ -34,7 +34,7 @@ module swing_up_ctrl #(
     localparam signed [31:0] PWM_MAX_SWING     = MAX_ACC_PUMP * VOLT_TO_PWM_K;   // 占空比饱和上限 (30*18 = 540)
     localparam signed [31:0] DEAD_ZONE_VEL_Q16 = 32'sd163840;                    // ±2.5 rad/s (覆盖 10 位 ADC 离散速度量化底噪)
     localparam signed [31:0] DEAD_ZONE_ANG_Q16 = 32'sd150000;                    // 131 度 (2.29 rad * 65536)
-    localparam signed [31:0] KICK_ACC_Q16      = 32'sd917504;                    // +14.0 rad/s^2 (换算 PWM ≈ +252, 对应 3.0V 标准起摆推力)
+    localparam signed [31:0] KICK_ACC_Q16      = 32'sd1179648;                   // +18.0 rad/s^2 (换算 PWM ≈ +324, 对应 3.9V 果断起摆推力)
 
     // -------------------------------------------------------------------------
     // 流水线 Stage 0: 角度预处理与余弦查找表读出 (F1 & 切断乘法器级联 F11)

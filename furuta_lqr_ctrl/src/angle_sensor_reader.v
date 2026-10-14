@@ -190,8 +190,9 @@ module angle_sensor_reader #(
 
     reg signed [31:0] theta_prev_q16;
     reg signed [31:0] diff_raw_r;       // 拍1 寄存: 未解卷绕的角度差值
-    reg signed [31:0] raw_dtheta_q16;   // 拍2 寄存: 解卷绕并 ×1000 后的原始角速度
-    reg        [1:0]  filter_step;      // 3 状态流水步进 (与 encoder_quad_reader 结构一致)
+    reg signed [31:0] diff_unwrapped_r; // 拍2 寄存: 解卷绕后的角度差值 (切断 20ns 关键路径)
+    reg signed [31:0] raw_dtheta_q16;   // 拍3 寄存: 解卷绕并 ×1000 后的原始角速度
+    reg        [1:0]  filter_step;      // 4 状态流水步进
 
     // 拍 1 组合逻辑: 角度尺度变换结果与前一拍角度相减
     // diff_rad_q16 已含一次 64 位乘法 + >>>12，故本拍只做减法，不再串接后续乘法
@@ -207,14 +208,13 @@ module angle_sensor_reader #(
     // IIR (beta=0.35) 无法滤除该量级冲击，污染会持续 15~20ms，
     // 直接破坏起摆方向因子 theta_dot*cos(theta) 与能量判据。
     // 2pi 的 Q16 表示为 411775（与 SCALE_NUM_Q16 一致），pi 为 205887。
-    //
-    // 时序说明: 解卷绕的"比较+三选"与随后的 ×1000 乘法必须单独占一拍。
-    // 若与拍 1 的 64 位乘法串联，关键路径会达到 19.9ns，Fmax 仅 50.194MHz
-    // (裕量 0.39%)，工程上不可接受。
     wire signed [31:0] diff_theta_step    = (diff_raw_r >  32'sd205887) ? (diff_raw_r - 32'sd411775) :
                                            ((diff_raw_r < -32'sd205888) ? (diff_raw_r + 32'sd411775) :
                                                                           diff_raw_r);
-    wire signed [47:0] raw_dtheta_mult    = $signed(diff_theta_step) * 32'sd1000;
+
+    // 拍 3 组合逻辑: 差分角度换算为 rad/s (×1000) 并执行物理安全限幅
+    // 独立占一拍，避免与解卷绕比较逻辑串联导致 20.2ns 时序违例
+    wire signed [47:0] raw_dtheta_mult    = $signed(diff_unwrapped_r) * 32'sd1000;
     wire signed [31:0] raw_dtheta_calc    = raw_dtheta_mult[31:0];
 
     // 针对官方 FAQ 指出的 WDD35D4 电位器 345° 盲区 (约 15° 绝缘间隙) 的防御性限幅:
@@ -226,7 +226,7 @@ module angle_sensor_reader #(
                                            ((raw_dtheta_calc < -DTHETA_PHYS_LIMIT_Q16) ? -DTHETA_PHYS_LIMIT_Q16 :
                                             raw_dtheta_calc);
 
-    // 拍 3 组合逻辑: 针对已寄存的 raw_dtheta_q16 执行 IIR 滤波乘法
+    // 拍 4 组合逻辑: 针对已寄存的 raw_dtheta_q16 执行 IIR 滤波乘法
     wire signed [47:0] filter_diff_mult   = $signed(raw_dtheta_q16 - dtheta_q16) * $signed(FILTER_ALPHA_Q16);
     wire signed [47:0] filter_diff_shift  = filter_diff_mult >>> 16;
     wire signed [31:0] filter_diff_q16    = filter_diff_shift[31:0];
@@ -237,30 +237,36 @@ module angle_sensor_reader #(
             theta_err_q16    <= 32'sd0;
             theta_prev_q16   <= 32'sd0;
             diff_raw_r       <= 32'sd0;
+            diff_unwrapped_r <= 32'sd0;
             raw_dtheta_q16   <= 32'sd0;
             dtheta_q16       <= 32'sd0;
             sample_done      <= 1'b0;
             filter_step      <= 2'd0;
         end else if (filter_step == 2'd1) begin
-            // 流水拍 2: 解卷绕、限幅滤波并换算为 rad/s (消除盲区虚假尖峰)
-            raw_dtheta_q16 <= raw_dtheta_clamped;
-            filter_step    <= 2'd2;
-            sample_done    <= 1'b0;
+            // 流水拍 2: 最短角位移解卷绕
+            diff_unwrapped_r <= diff_theta_step;
+            filter_step      <= 2'd2;
+            sample_done      <= 1'b0;
         end else if (filter_step == 2'd2) begin
-            // 流水拍 3: IIR 低通滤波并产生 sample_done 脉冲
-            dtheta_q16     <= dtheta_q16 + filter_diff_q16;
-            filter_step    <= 2'd0;
-            sample_done    <= 1'b1;
+            // 流水拍 3: ×1000 换算为 rad/s 并执行 ±35 rad/s 盲区物理限幅
+            raw_dtheta_q16   <= raw_dtheta_clamped;
+            filter_step      <= 2'd3;
+            sample_done      <= 1'b0;
+        end else if (filter_step == 2'd3) begin
+            // 流水拍 4: IIR 低通滤波并产生 sample_done 脉冲
+            dtheta_q16       <= dtheta_q16 + filter_diff_q16;
+            filter_step      <= 2'd0;
+            sample_done      <= 1'b1;
         end else if (process_trigger) begin
-            // 流水拍 1: 锁存 ADC 码值、更新角度、寄存未解卷绕差值 (修复 B1: filter_step 优先推进, 防抢占丢采样)
-            raw_adc_data   <= active_raw_adc;
-            theta_err_q16  <= current_theta_q16;
-            theta_prev_q16 <= current_theta_q16;
-            diff_raw_r     <= diff_theta_raw;
-            filter_step    <= 2'd1;
-            sample_done    <= 1'b0;
+            // 流水拍 1: 锁存 ADC 码值、更新角度、寄存未解卷绕差值
+            raw_adc_data     <= active_raw_adc;
+            theta_err_q16    <= current_theta_q16;
+            theta_prev_q16   <= current_theta_q16;
+            diff_raw_r       <= diff_theta_raw;
+            filter_step      <= 2'd1;
+            sample_done      <= 1'b0;
         end else begin
-            sample_done    <= 1'b0;
+            sample_done      <= 1'b0;
         end
     end
 

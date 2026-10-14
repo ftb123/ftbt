@@ -201,6 +201,7 @@ module furuta_hil_tb;
     ) u_plant (
         .clk                  (clk_50m),
         .rst_n                (rst_n),
+        .motor_pwm            (motor_pwm),
         .motor_in1            (motor_in1),
         .motor_in2            (motor_in2),
         .motor_stby           (1'b1),

@@ -106,6 +106,7 @@ module furuta_plant_model #(
     input  wire               rst_n,                  // 异步低电平复位 (与 DUT 同源)
 
     // ---- 执行机构: 直接取 DUT 的真实驱动引脚 ----
+    input  wire               motor_pwm,              // PWMA/PWMB 占空比斩波输入
     input  wire               motor_in1,              // H 桥 IN1
     input  wire               motor_in2,              // H 桥 IN2
     input  wire               motor_stby,             // TB6612 STBY (0 -> 高阻, V=0)
@@ -409,8 +410,13 @@ module furuta_plant_model #(
             in1_hi_cnt <= 32'sd0;
             in2_hi_cnt <= 32'sd0;
         end else begin
-            if (motor_in1 && motor_stby) in1_hi_cnt <= in1_hi_cnt + 32'sd1;
-            if (motor_in2 && motor_stby) in2_hi_cnt <= in2_hi_cnt + 32'sd1;
+            if (motor_stby) begin
+                if (motor_in1 && !motor_in2) begin
+                    if (motor_pwm) in1_hi_cnt <= in1_hi_cnt + 32'sd1;
+                end else if (!motor_in1 && motor_in2) begin
+                    if (motor_pwm) in2_hi_cnt <= in2_hi_cnt + 32'sd1;
+                end
+            end
         end
     end
 

@@ -136,13 +136,13 @@ module motor_pwm_driver #(
             dir_out <= dir_reg;
 
             if (dir_reg == 1'b0) begin
-                // 正转: IN1 输出 PWM，IN2 置 0 (与 PWMA/PWMB 同步斩波调速)
-                in1_out <= pwm_active;
+                // 正转 (CW): IN1 置高，IN2 置低，由 PWMA/PWMB 引脚输出斩波调速 (标准 TB6612 短路能耗制动拓扑)
+                in1_out <= 1'b1;
                 in2_out <= 1'b0;
             end else begin
-                // 反转: IN1 置 0，IN2 输出 PWM (与 PWMA/PWMB 同步斩波调速)
+                // 反转 (CCW): IN1 置低，IN2 置高，由 PWMA/PWMB 引脚输出斩波调速 (标准 TB6612 短路能耗制动拓扑)
                 in1_out <= 1'b0;
-                in2_out <= pwm_active;
+                in2_out <= 1'b1;
             end
         end
     end

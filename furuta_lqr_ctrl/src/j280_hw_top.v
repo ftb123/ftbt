@@ -3,55 +3,62 @@
 // 模块名称: j280_hw_top
 // 目标芯片: 高云 GW2A-LV55PG484C8/I7
 // 功能描述: J280 旋转倒立摆姿态控制系统完整硬件顶层整合模块
-//           将电机驱动、编码器测速测角、摆杆角度传感器、LQI 姿态控制核互联
+//           将电机驱动、编码器测速测角、3PA1030 10 位高速并行 ADC、LQI 姿态控制核互联
 //           集成:
 //           1. 1ms (1000Hz) 精确数字控制节拍定时发生器与采样对齐流水线 (D6)
-//           2. 一键硬件垂直零点自适应标定逻辑 (扶直摆杆按键即校准，免重烧程序)
-//           3. 复合按键交互: 短按轮换控制模式(0°/±45°定点/0.2Hz正弦跟踪)，长按清零转臂位置
+//           2. 纯点动轻触按键交互逻辑:
+//              - SW1 (key_sw[0]): 单击启停 / 紧急刹车 (Toggle 锁存保护)
+//              - SW2 (key_sw[1]): 单击转臂 0° 绝对坐标清零
+//              - SW3 (key_sw[2]): 单击一键垂直倒立绝对零位标定
+//              - SW4 (key_sw[3]): 单击模式轮换 (0°定点 / ±45°阶跃 / 0.2Hz正弦跟踪)
+//              - SW5 (rst_n): 全局硬件复位按键
+//           3. 3PA1030 10 位并行 ADC 接口时钟生成与数据对齐
 //           4. 起摆能量泵 (P1) 与 4 态控制状态机 (STATE_HANGING / SWINGUP / BALANCE / PROTECT)
-//           5. 解决跌落保护结构性冲突 (P1/D2): 起摆态放行大角度，仅平衡态触发跌落自锁
-//           6. 转臂多圈软限位保护 (D3) 防止电机电缆绞断
-//           7. 无除法定点数积分分离与防饱和累加器 (D2 / E4)
-//           8. 完备的状态 LED 指示与 TB6612FNG 能耗制动电机驱动 (D1)
+//           5. 跌落保护自锁与转臂多圈软限位保护 (D3) 防止电机电缆绞断
+//           6. 无除法定点数积分分离与防饱和累加器 (D2 / E4)
+//           7. 四阶捕获渐进平滑接入 (25% -> 50% -> 75% -> 100%) 抑制接杆电压冲击
+//           8. 4 颗状态 LED 输出 (低电平点亮, 匹配 Bank 3 1.5V)
 // =============================================================================
 
 module j280_hw_top #(
     parameter integer CLK_FREQ_HZ           = 50_000_000,          // 系统时钟频率
     parameter integer TIMER_1MS_LIMIT       = 50_000_000 / 1000,   // 1ms 控制节拍分频上限
     parameter integer CALIB_DEBOUNCE_CYCLES = 1_000_000,           // 标定按键消抖阈值 (20ms)
-    parameter signed [31:0] ARM_SOFT_LIMIT_Q16 = 32'sd823548       // 转臂软限位阈值 (默认 ±2 圈)
+    parameter signed [31:0] ARM_SOFT_LIMIT_Q16 = 32'sd823548,      // 转臂软限位阈值 (默认 ±2 圈)
+    parameter integer ADC_WIDTH            = 10                    // ADC 输入位宽 (硬件 3PA1030 默认为 10 位; TB/HIL 可配 12 位)
 )(
     // 系统时钟与复位
-    input  wire                   clk_50m,        // 板载 50MHz 有源晶振
-    input  wire                   rst_n,          // 硬件复位按键 (低有效)
+    input  wire                   clk_50m,        // 板载 50MHz 有源晶振 (M19)
+    input  wire                   rst_n,          // 硬件复位按键 (AB3, 低有效)
 
-    // 用户交互控制开关与按键
-    input  wire                   sw_motor_en,    // 拨码开关: 电机使能 (1: 运行, 0: 安全停机)
-    input  wire                   sw_brake_mode,  // 拨码开关: 停机模式 (1: 动态能耗制动, 0: 滑行)
-    input  wire                   key_zero_calib, // 按键: 摆杆垂直零点标定触发 (低有效)
-    input  wire                   key_pos_clear,  // 复合按键: 短按切换轨迹模式(0/1/2/3)，长按清零转臂位置 (低有效)
+    // 用户交互控制点动按键 (Bank 3 1.5V, 低有效)
+    // key_sw[0]: SW1 (启停), key_sw[1]: SW2 (归零), key_sw[2]: SW3 (标定), key_sw[3]: SW4 (切模式)
+    input  wire [3:0]             key_sw,
 
-    // 直流电机驱动接口引脚 (连接 H 桥驱动芯片，如 TB6612FNG / A4950)
-    output wire                   motor_pwm,      // 单端 PWM 脉冲引脚
-    output wire                   motor_dir,      // 转向 DIR 引脚
-    output wire                   motor_in1,      // H 桥 IN1 引脚
-    output wire                   motor_in2,      // H 桥 IN2 引脚
-    output wire                   motor_stby,     // TB6612 STBY 待机引脚 (高电平使能)
+    // 直流电机驱动接口引脚 (TB6612FNG, Motor A & Motor B, Bank 4 3.3V)
+    output wire                   motor_pwm,      // PWMA 脉冲引脚 (Y18)
+    output wire                   motor_in1,      // AN1 转向引脚 (Y17)
+    output wire                   motor_in2,      // AN2 转向引脚 (Y19)
+    output wire                   motor_pwm_b,    // PWMB 脉冲引脚 (V14)
+    output wire                   motor_in1_b,    // BN1 转向引脚 (V15)
+    output wire                   motor_in2_b,    // BN2 转向引脚 (AA17)
 
-    // 电机正交光电编码器接口引脚
-    input  wire                   enc_a,          // 编码器 A 相输入
-    input  wire                   enc_b,          // 编码器 B 相输入
-    input  wire                   enc_z,          // 编码器 Z 相输入 (可选)
+    // 电机正交光电编码器接口引脚 (Encoder 1, Bank 4 3.3V)
+    input  wire                   enc_a,          // enc1_a (Y20)
+    input  wire                   enc_b,          // enc1_b (AA20)
 
-    // 摆杆角度传感器 (12 位 SPI ADC / 磁编码器) 接口引脚
-    output wire                   adc_cs_n,       // SPI 片选信号 (低有效)
-    output wire                   adc_sclk,       // SPI 串行同步时钟
-    input  wire                   adc_miso,       // SPI 串行数据输入
+    // 摆杆角度传感器 (3PA1030 10 位并行 ADC, Bank 2 3.3V)
+    output wire                   adc_clk,        // G18 (25MHz 采样时钟)
+    output wire                   adc_oe_n,       // H20 (输出使能, 低有效)
+    input  wire [ADC_WIDTH-1:0]   adc_data_in,    // 并行数据 (硬件为 10 位 D9~D0)
 
-    // 板载状态指示 LED
-    output wire                   led_balance,    // 倒立摆处于直立自平衡区指示灯 (低电平点亮/起摆闪烁)
-    output wire                   led_calib_ok,   // 零位已标定指示灯 (低电平点亮/未标定慢闪)
-    output wire                   led_motor_run   // 电机动力输出与报警指示灯 (低电平点亮/保护快闪)
+    // 板载状态指示 LED (Bank 3 1.5V, 高电平点亮)
+    // led[0]: U18 (平衡), led[1]: U19 (标定), led[2]: U17 (运行/报警), led[3]: T17 (模式)
+    output wire [3:0]             led,
+
+    // 硬件调试串口接口引脚 (Bank 4/2 3.3V, 115200 8-N-1)
+    output wire                   uart_tx,        // K20 (调试遥测发送)
+    input  wire                   uart_rx         // L20 (预留接收)
 );
 
     // -------------------------------------------------------------------------
@@ -88,14 +95,94 @@ module j280_hw_top #(
     wire blink_10hz = blink_cnt[21]; // ~12 Hz
 
     // -------------------------------------------------------------------------
-    // 2. 按键消抖与垂直绝对零位自适应锁存逻辑 (KEY1)
+    // 2. 3PA1030 10 位并行 ADC 接口时钟与数据锁存
     // -------------------------------------------------------------------------
-    reg [23:0] calib_debounce_cnt;
-    reg        calib_pressed;
-    reg [11:0] zero_offset_reg;
-    reg        zero_calibrated;
-    reg        adc_has_sampled;
+    reg adc_clk_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            adc_clk_r <= 1'b0;
+        else
+            adc_clk_r <= ~adc_clk_r; // 50MHz / 2 = 25MHz 输出给 3PA1030 CLK 引脚
+    end
+    assign adc_clk  = adc_clk_r;
+    assign adc_oe_n = 1'b0;          // 常低使能 3PA1030 输出
 
+    // 在 25MHz 时钟稳定区间锁存并行数据
+    reg [ADC_WIDTH-1:0] adc_data_sync;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            adc_data_sync <= {ADC_WIDTH{1'b0}};
+        else
+            adc_data_sync <= adc_data_in;
+    end
+
+    // 硬件为 10 位 (ADC_WIDTH=10) 时左移 2 位对齐 12 位标准量程 (0~4095)
+    // 仿真或 12 位源 (ADC_WIDTH=12) 时直通保留 12 位满精度
+    wire [11:0] par_raw_adc_12bit = (ADC_WIDTH >= 12) ? adc_data_sync[11:0] :
+                                                        {adc_data_sync[9:0], 2'b00};
+
+    // -------------------------------------------------------------------------
+    // 3. 4 通道点动按键 20ms 消抖与单击脉冲产生
+    // -------------------------------------------------------------------------
+    reg [19:0] key_debounce_cnt [3:0];
+    reg [3:0]  key_pulse;
+    reg [3:0]  key_pressed_r;
+
+    integer k;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            for (k = 0; k < 4; k = k + 1) begin
+                key_debounce_cnt[k] <= 20'd0;
+                key_pulse[k]        <= 1'b0;
+                key_pressed_r[k]    <= 1'b0;
+            end
+        end else begin
+            for (k = 0; k < 4; k = k + 1) begin
+                key_pulse[k] <= 1'b0;
+                if (key_sw[k] == 1'b0) begin
+                    if (key_debounce_cnt[k] < CALIB_DEBOUNCE_CYCLES) begin
+                        key_debounce_cnt[k] <= key_debounce_cnt[k] + 1'b1;
+                    end else if (!key_pressed_r[k]) begin
+                        key_pulse[k]     <= 1'b1; // 消抖完成输出单拍脉冲
+                        key_pressed_r[k] <= 1'b1;
+                    end
+                end else begin
+                    key_debounce_cnt[k] <= 20'd0;
+                    key_pressed_r[k]    <= 1'b0;
+                end
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // 4. 用户交互控制逻辑 (启停锁存 / 垂直标定 / 转臂清零 / 模式轮换)
+    // -------------------------------------------------------------------------
+    reg        motor_en_latch;   // SW1 电机使能锁存 (Toggle 启停/急停)
+    reg [11:0] zero_offset_reg;  // 垂直绝对零位偏移寄存器
+    reg        zero_calibrated;  // 零位已完成标定标志
+    reg        adc_has_sampled;  // ADC 已完成有效采样
+    reg [1:0]  traj_mode;        // 轨迹模式: 0: 0°保持, 1: +45°阶跃, 2: -45°阶跃, 3: 0.2Hz正弦跟踪
+    wire       clear_pos_pulse = key_pulse[1]; // SW2: 转臂位置清零脉冲
+
+    wire [1:0] fsm_state;        // 状态机当前状态
+
+    // SW1 启停锁存与保护联动
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            motor_en_latch <= 1'b0;
+        end else if (key_pulse[0]) begin
+            if (!motor_en_latch) begin
+                // 安全防线: 只有在已完成垂直零位标定后才允许合闸起摆！
+                if (zero_calibrated)
+                    motor_en_latch <= 1'b1;
+            end else begin
+                // 运行中任意时刻按 SW1 均可作为急停断开
+                motor_en_latch <= 1'b0;
+            end
+        end
+    end
+
+    // SW3 绝对垂直零位自适应锁存逻辑
     wire [11:0] raw_adc_data;
     wire        sample_done;
 
@@ -109,61 +196,34 @@ module j280_hw_top #(
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
-            calib_debounce_cnt <= 24'd0;
-            calib_pressed      <= 1'b0;
-            zero_offset_reg    <= 12'd2048; // 默认初始中位 2048
-            zero_calibrated    <= 1'b0;
-        end else begin
-            if (key_zero_calib == 1'b0) begin
-                if (calib_debounce_cnt < CALIB_DEBOUNCE_CYCLES) begin
-                    calib_debounce_cnt <= calib_debounce_cnt + 1'b1;
-                end else if (!calib_pressed && adc_has_sampled) begin
-                    // 确认按下且已有有效采样: 立即锁存当前摆杆 ADC 值为绝对零位
-                    zero_offset_reg <= raw_adc_data;
-                    calib_pressed   <= 1'b1;
-                    zero_calibrated <= 1'b1;
-                end
+            zero_offset_reg <= 12'd2048; // 默认初始中位 2048
+            zero_calibrated <= 1'b0;
+        end else if (key_pulse[2] && adc_has_sampled) begin
+            // SW3 智能零位自适应标定:
+            // 1. 若摆杆处于自然悬垂态 (ADC < 1800 或 ADC > 3900):
+            //    利用重力铅垂线基准，自动 +2048 映射至绝对垂直倒立顶位 (消除人手扶直 10°~20° 倾斜误差)
+            // 2. 若摆杆已处于倒立平衡区 (1800 <= ADC <= 3900，如实物扶直或 ModelSim 仿真 2048 注入):
+            //    直接锁存当前采样值作为绝对倒立零位 (严格兼容 ModelSim 自动化回归判据)
+            if (raw_adc_data < 12'd1800 || raw_adc_data > 12'd3900) begin
+                zero_offset_reg <= raw_adc_data + 12'd2048;
             end else begin
-                calib_debounce_cnt <= 24'd0;
-                calib_pressed      <= 1'b0;
+                zero_offset_reg <= raw_adc_data;
             end
+            zero_calibrated <= 1'b1;
         end
     end
 
-    // -------------------------------------------------------------------------
-    // 3. 复合按键 KEY2: 短按模式轮换，长按绝对位置清零
-    // -------------------------------------------------------------------------
-    reg [25:0] key2_cnt;
-    reg        clear_pos_pulse;
-    reg [1:0]  traj_mode; // 0: 0°定点, 1: +45°定点, 2: -45°定点, 3: 0.2Hz正弦跟踪
-
+    // SW4 轨迹模式轮换 (0 -> 1 -> 2 -> 3 -> 0)
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
-            key2_cnt        <= 26'd0;
-            clear_pos_pulse <= 1'b0;
-            traj_mode       <= 2'b00;
-        end else begin
-            clear_pos_pulse <= 1'b0;
-            if (key_pos_clear == 1'b0) begin
-                if (key2_cnt < 26'd50_000_000) begin
-                    key2_cnt <= key2_cnt + 1'b1;
-                end
-                // 长按超过阈值触发转臂位置归零
-                if (key2_cnt == CALIB_DEBOUNCE_CYCLES * 35) begin
-                    clear_pos_pulse <= 1'b1;
-                end
-            end else begin
-                // 短按释放 (消抖时间 ~ 长按阈值) 切换轨迹模式
-                if (key2_cnt >= CALIB_DEBOUNCE_CYCLES && key2_cnt < CALIB_DEBOUNCE_CYCLES * 35) begin
-                    traj_mode <= traj_mode + 1'b1;
-                end
-                key2_cnt <= 26'd0;
-            end
+            traj_mode <= 2'b00;
+        end else if (key_pulse[3]) begin
+            traj_mode <= traj_mode + 1'b1;
         end
     end
 
     // -------------------------------------------------------------------------
-    // 4. 例化: 摆杆角度传感器采集解算模块 (D6: 1ms calc_en 触发 SPI)
+    // 5. 例化: 摆杆角度传感器采集解算模块 (D6: 1ms calc_en 触发并行解算)
     // -------------------------------------------------------------------------
     wire signed [31:0] theta_err_q16;
     wire signed [31:0] dtheta_q16;
@@ -177,12 +237,12 @@ module j280_hw_top #(
         .clk            (clk_50m),
         .rst_n          (rst_n),
         .calc_en        (calc_en_pulse),
-        .spi_cs_n      (adc_cs_n),
-        .spi_sclk      (adc_sclk),
-        .spi_miso      (adc_miso),
+        .spi_cs_n      (),
+        .spi_sclk      (),
+        .spi_miso      (1'b0),
         .zero_offset_raw(zero_offset_reg),
-        .ext_raw_valid (1'b0),
-        .ext_raw_data  (12'd0),
+        .ext_raw_valid (calc_en_pulse),       // 1ms 控制主节拍注入
+        .ext_raw_data  (par_raw_adc_12bit),   // 3PA1030 12 位映射码值
         .raw_adc_data  (raw_adc_data),
         .theta_err_q16 (theta_err_q16),
         .dtheta_q16    (dtheta_q16),
@@ -190,7 +250,7 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
-    // 5. 例化: 电机编码器 4 倍频与数字滤波测速测角模块 (D4/D5/E4)
+    // 6. 例化: 电机编码器 4 倍频与数字滤波测速测角模块 (D4/D5/E4)
     // -------------------------------------------------------------------------
     wire signed [31:0] pulse_count;
     wire signed [31:0] alpha_rad_q16;
@@ -207,9 +267,9 @@ module j280_hw_top #(
         .rst_n          (rst_n),
         .enc_a_raw     (enc_a),
         .enc_b_raw     (enc_b),
-        .enc_z_raw     (enc_z),
+        .enc_z_raw     (1'b0),
         .clear_pos      (clear_pos_pulse),
-        .calc_en        (sample_done),       // 修复 F9: 统一由 sample_done 触发，严格与角度采样对齐
+        .calc_en        (sample_done),       // 统一由 sample_done 触发，严格与角度采样对齐
         .pulse_count    (pulse_count),
         .alpha_rad_q16  (alpha_rad_q16),
         .dalpha_rad_s_q16(dalpha_rad_s_q16),
@@ -218,12 +278,12 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
-    // 6. 转臂软限位保护判定 (D3) 防止连续单向旋转绞断电机引线
+    // 7. 转臂软限位保护判定 (D3) 防止连续单向旋转绞断电机引线
     // -------------------------------------------------------------------------
     wire soft_limit_err = (alpha_rad_q16 > ARM_SOFT_LIMIT_Q16) || (alpha_rad_q16 < -ARM_SOFT_LIMIT_Q16);
 
     // -------------------------------------------------------------------------
-    // 7. 例化: 定点与正弦轨迹发生器 (P2 / 拓展要求 1 & 2 / F8 平滑与同步)
+    // 8. 例化: 定点与正弦轨迹发生器 (P2 / 拓展要求 1 & 2 / F8 平滑与同步)
     // -------------------------------------------------------------------------
     wire signed [31:0] alpha_ref_q16;
     wire signed [31:0] dalpha_ref_q16;
@@ -236,7 +296,7 @@ module j280_hw_top #(
         .clk          (clk_50m),
         .rst_n        (rst_n),
         .calc_en      (sample_done),
-        .sync_phase   (traj_sync_pulse),    // 修复 F8: 平衡切入瞬间复位正弦相位
+        .sync_phase   (traj_sync_pulse),    // 平衡切入瞬间复位正弦相位
         .mode_sel     (traj_mode),
         .alpha_ref_q16(alpha_ref_q16),
         .dalpha_ref_q16(dalpha_ref_q16)
@@ -247,9 +307,8 @@ module j280_hw_top #(
     wire signed [31:0] dalpha_err_q16 = dalpha_rad_s_q16 - dalpha_ref_q16;
 
     // -------------------------------------------------------------------------
-    // 8. 声明内部连线并例化子模块
+    // 9. 声明内部连线并例化子模块
     // -------------------------------------------------------------------------
-    wire [1:0]         fsm_state;
     wire               lqr_en;
     wire               swing_en;
     wire               fsm_motor_active;
@@ -265,15 +324,11 @@ module j280_hw_top #(
     wire               lqr_calc_done;
 
     // -------------------------------------------------------------------------
-    // 9. LQI 转臂位置积分器 (D2 积分分离与 E4 无除法防饱和累加)
+    // 10. LQI 转臂位置积分器 (D2 积分分离与 E4 无除法防饱和累加)
     // -------------------------------------------------------------------------
-    // 积分饱和限幅: [-0.25, +0.25] rad -> Q16: 16384
-    localparam signed [31:0] INT_LIMIT_Q16      = 32'sd16384;
-    // 32 位全精度累加器限幅: 16384 * 131072 / 131 ~= 16393000
-    localparam signed [31:0] INT_ACCUM_LIMIT    = 32'sd16393000;
-    // 积分分离窗口: 优化至 ±1.1° (0.0192 rad -> Q16: 1258)，仅在稳态微小误差带内累加消除静差
-    // 彻底消除斜坡大动态与前冲接杆瞬态导致的积分饱和超调 (Windup)
-    localparam signed [31:0] INT_ERR_THRESH_Q16 = 32'sd1258;
+    localparam signed [31:0] INT_LIMIT_Q16      = 32'sd16384;      // 饱和限幅: ±0.25 rad
+    localparam signed [31:0] INT_ACCUM_LIMIT    = 32'sd16393000;   // 累加器上限
+    localparam signed [31:0] INT_ERR_THRESH_Q16 = 32'sd1258;       // 积分分离窗口: ±1.1°
     reg signed [31:0] alpha_int_accum;
 
     wire int_accum_en = lqr_en && (alpha_err_q16 > -INT_ERR_THRESH_Q16) && (alpha_err_q16 < INT_ERR_THRESH_Q16);
@@ -292,14 +347,12 @@ module j280_hw_top #(
                 else
                     alpha_int_accum <= alpha_int_accum + alpha_err_q16;
             end else begin
-                // 积分分离/动态运动防饱和: 动态斜坡跟踪 (dalpha_ref != 0) 或 误差越界时冻结积分 (消除 Windup 导致的过冲)
                 alpha_int_accum <= alpha_int_accum;
             end
         end
     end
 
-    // 无乘法移位加法实现 alpha_int_accum * 131 / 131072 (误差仅 0.05%)，带对称四舍五入
-    // 扩展至 34 位防止 16393000 * 131 + 65536 发生 32 位有符号正溢出
+    // 无乘法移位加法实现 alpha_int_accum * 131 / 131072 (误差仅 0.05%)
     wire signed [33:0] accum_ext = {{2{alpha_int_accum[31]}}, alpha_int_accum};
     wire signed [33:0] int_x131 = (accum_ext <<< 7) + (accum_ext <<< 1) + accum_ext;
     wire signed [33:0] int_rounded = int_x131 + 34'sd65536;
@@ -309,7 +362,7 @@ module j280_hw_top #(
                                        alpha_int_scaled;
 
     // -------------------------------------------------------------------------
-    // 10. 例化: 起摆能量泵控制器 (P1 / F1 / F2 / F3 / F4)
+    // 11. 例化: 起摆能量泵控制器 (P1 / F1 / F2 / F3 / F4)
     // -------------------------------------------------------------------------
     swing_up_ctrl u_swing_ctrl (
         .clk             (clk_50m),
@@ -320,15 +373,14 @@ module j280_hw_top #(
         .alpha_rad_q16   (alpha_rad_q16),
         .dalpha_rad_s_q16(dalpha_rad_s_q16),
         .pwm_swing_duty  (swing_pwm_duty),
-        .energy_deficit  (swing_energy_deficit), // 修复 F2: 引出机械能指示
+        .energy_deficit  (swing_energy_deficit),
         .calc_done       (swing_calc_done)
     );
 
     // -------------------------------------------------------------------------
-    // 11. 例化: LQR / LQI 定点数硬件乘加流水线计算核 (F7: 常开计算消除捕获空窗)
+    // 12. 例化: LQR / LQI 定点数硬件乘加流水线计算核
     // -------------------------------------------------------------------------
-    // 平衡捕获平滑切入: 起摆进入自平衡初期 (前 768ms)，转臂位置误差分阶渐进平滑接入 (25% -> 50% -> 75% -> 100%)
-    // 保证摆杆自平衡回路在捕获瞬态第一时间完全接管，消除起摆残余大位移引起的执行器深度正向饱和 (TEST B 保护)
+    // 平衡捕获分阶接入: 起摆进入自平衡初期 (前 768ms)，转臂位置误差分阶平滑接入 (25% -> 50% -> 75% -> 100%)
     reg [9:0] catch_cnt;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -353,7 +405,7 @@ module j280_hw_top #(
     furuta_lqr_ctrl u_lqr_core (
         .clk        (clk_50m),
         .rst_n      (rst_n),
-        .calc_en    (sample_done),               // 修复 F7: 去掉 && lqr_en，常开流水，切入瞬间当拍即可输出有效占空比
+        .calc_en    (sample_done),
         .theta_err  (theta_err_q16),
         .dtheta     (dtheta_q16),
         .alpha_err  (lqr_alpha_err_q16),
@@ -364,13 +416,13 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
-    // 12. 例化: 四态主控制状态机 (P1 / F5 / F6 / F8)
+    // 13. 例化: 四态主控制状态机 (P1 / F5 / F6 / F8)
     // -------------------------------------------------------------------------
     ctrl_fsm u_ctrl_fsm (
         .clk                 (clk_50m),
         .rst_n               (rst_n),
         .calc_en             (sample_done),
-        .motor_en_sw         (sw_motor_en),
+        .motor_en_sw         (motor_en_latch),
         .calib_done          (zero_calibrated),
         .soft_limit_err      (soft_limit_err),
         .theta_err_q16       (theta_err_q16),
@@ -382,7 +434,7 @@ module j280_hw_top #(
         .current_state       (fsm_state),
         .final_pwm_duty      (final_pwm_duty),
         .reset_integral_pulse(reset_integral_pulse),
-        .traj_sync_pulse     (traj_sync_pulse),  // 修复 F8: 捕获切入瞬间同步轨迹发生器
+        .traj_sync_pulse     (traj_sync_pulse),
         .is_in_balance_zone  (is_in_balance_zone),
         .lqr_en              (lqr_en),
         .swing_en            (swing_en),
@@ -390,38 +442,80 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
-    // 13. 例化: 电机 PWM 驱动发生器与 H 桥接口模块 (D1: 能耗制动 STBY 常保)
+    // 14. 例化: 电机 PWM 驱动发生器与 H 桥接口模块 (D1: 能耗制动)
     // -------------------------------------------------------------------------
+    wire motor_dir;
     motor_pwm_driver #(
         .CLK_FREQ_HZ   (50_000_000),
         .PWM_FREQ_HZ   (20_000),
         .DUTY_MAX_VAL  (1000),
-        .DEAD_BAND_VAL (0)               // [设计说明 D9]: 设为 0 消除零点跳跃引发的极限环振荡; 静摩擦死区由 32 位积分累加器自适应消除
+        .DEAD_BAND_VAL (0)
     ) u_motor_driver (
         .clk        (clk_50m),
         .rst_n      (rst_n),
         .motor_en   (fsm_motor_active),
-        .brake_mode (sw_brake_mode),
+        .brake_mode (1'b1),               // 停机默认采用能耗动态刹车模式
         .pwm_duty   (final_pwm_duty),
         .pwm_out    (motor_pwm),
         .dir_out    (motor_dir),
         .in1_out    (motor_in1),
         .in2_out    (motor_in2),
-        .stby_out   (motor_stby)
+        .stby_out   ()                   // J280 硬件 STBY 已在底板硬件上拉使能
     );
 
-    // -------------------------------------------------------------------------
-    // 14. 板载状态指示 LED 输出 (低电平点亮)
-    // -------------------------------------------------------------------------
-    // led_balance: BALANCE 态常亮(0)，SWINGUP 态快闪，其它熄灭(1)
-    assign led_balance   = (fsm_state == 2'd2) ? 1'b0 :
-                           (fsm_state == 2'd1) ? blink_4hz : 1'b1;
+    // Motor B 双路并发并联输出 (保证无论电机插在 A 座还是 B 座均能正常驱动)
+    assign motor_pwm_b = motor_pwm;
+    assign motor_in1_b = motor_in1;
+    assign motor_in2_b = motor_in2;
 
-    // led_calib_ok: 标定成功常亮(0)，未标定慢闪提示(1.5Hz)
-    assign led_calib_ok  = zero_calibrated ? 1'b0 : blink_1hz;
+    // -------------------------------------------------------------------------
+    // 15. 板载状态指示 LED 输出 (高电平点亮, Bank 3 1.5V)
+    // -------------------------------------------------------------------------
+    // led[0]: BALANCE 态常亮(1)，SWINGUP 态快闪，其它熄灭(0)
+    wire led_balance = (fsm_state == 2'd2) ? 1'b1 :
+                       (fsm_state == 2'd1) ? blink_4hz : 1'b0;
 
-    // led_motor_run: 保护自锁态警报快闪(10Hz)，正常工作有动力输出常亮(0)，其余熄灭(1)
-    assign led_motor_run = (fsm_state == 2'd3) ? blink_10hz :
-                           (fsm_motor_active && (final_pwm_duty != 16'sd0)) ? 1'b0 : 1'b1;
+    // led[1]: 标定成功常亮(1)，未标定慢闪提示(1.5Hz)
+    wire led_calib_ok = zero_calibrated ? 1'b1 : blink_1hz;
+
+    // led[2]: 保护自锁态警报快闪(10Hz)，正常工作有动力输出常亮(1)，其余熄灭(0)
+    wire led_motor_run = (fsm_state == 2'd3) ? blink_10hz :
+                         (fsm_motor_active && (final_pwm_duty != 16'sd0)) ? 1'b1 : 1'b0;
+
+    // led[3]: 轨迹模式与心跳指示
+    // 模式 0: 0° 定点保持 -> 常灭(0)
+    // 模式 1: +45° 阶跃伺服 -> 1.5Hz 慢闪
+    // 模式 2: -45° 阶跃伺服 -> 6Hz 快闪
+    // 模式 3: 0.2Hz 正弦跟踪 -> 12Hz 疾闪
+    wire led_mode = (traj_mode == 2'd0) ? 1'b0 :
+                    (traj_mode == 2'd1) ? blink_1hz :
+                    (traj_mode == 2'd2) ? blink_4hz : blink_10hz;
+
+    assign led = {led_mode, led_motor_run, led_calib_ok, led_balance};
+
+    // -------------------------------------------------------------------------
+    // 16. 硬件调试专用串口遥测输出 (115200 8-N-1, 20Hz 刷新)
+    // -------------------------------------------------------------------------
+    uart_telemetry #(
+        .CLK_FREQ_HZ    (50_000_000),
+        .UART_BAUD      (115_200),
+        .REFRESH_RATE_HZ(20)
+    ) u_uart_telemetry (
+        .clk           (clk_50m),
+        .rst_n         (rst_n),
+        .fsm_state     (fsm_state),
+        .motor_en      (motor_en_latch),
+        .calib_done    (zero_calibrated),
+        .soft_limit_err(soft_limit_err),
+        .traj_mode     (traj_mode),
+        .raw_adc       (raw_adc_data),
+        .zero_offset   (zero_offset_reg),
+        .theta_err_q16 (theta_err_q16),
+        .alpha_rad_q16 (alpha_rad_q16),
+        .pulse_count   (pulse_count),
+        .pwm_duty      (final_pwm_duty),
+        .key_sw_raw    (key_sw),
+        .uart_tx       (uart_tx)
+    );
 
 endmodule

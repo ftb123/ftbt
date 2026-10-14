@@ -14,6 +14,7 @@ furuta_lqr_ctrl/sim_modelsim/*.ini
 !furuta_lqr_ctrl/sim_modelsim/modelsim.ini
 furuta_lqr_ctrl/sim_modelsim/*.vstf
 furuta_lqr_ctrl/*.fs
+*.fs
 furuta_lqr_ctrl/*.bin
 furuta_lqr_ctrl/*.log
 furuta_lqr_ctrl/*.gprj.user

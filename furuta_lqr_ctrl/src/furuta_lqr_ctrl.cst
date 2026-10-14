@@ -3,103 +3,141 @@
 // 物理约束文件 (Physical Constraints File: .cst)
 // 目标器件: 高云半导体 (Gowin) GW2A-55C (GW2A-LV55PG484C8/I7)
 // 顶层模块: j280_hw_top
-// 数据手册参考: DS102-2.7.8_GW2A系列FPGA产品数据手册.pdf
+// 硬件基准: 严格对标 J280 姿态控制系统竞赛套件官方实物引脚
 // =============================================================================
 
 // -----------------------------------------------------------------------------
 // 1. 系统时钟与硬件复位
 // -----------------------------------------------------------------------------
-// 板载 50MHz 有源晶振输入 (专用全局时钟 GCLK 引脚，Bank 2)
+// 板载 50MHz 有源晶振 (专用全局时钟 GCLK_2, Bank 2, 3.3V)
 IO_LOC "clk_50m" M19;
-IO_PORT "clk_50m" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_PORT "clk_50m" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
 
-// 硬件复位按键 (低电平有效，Bank 6)
-IO_LOC "rst_n" U1;
-IO_PORT "rst_n" IO_TYPE=LVCMOS33 PULL_MODE=UP HYSTERESIS=HIGH;
-
-// -----------------------------------------------------------------------------
-// 2. 核心板拨码开关与按键 (用户交互通道)
-// -----------------------------------------------------------------------------
-// 拨码开关 SW1: 电机使能 (1: 运行, 0: 安全停机)
-IO_LOC "sw_motor_en" T2;
-IO_PORT "sw_motor_en" IO_TYPE=LVCMOS33 PULL_MODE=UP;
-
-// 拨码开关 SW2: 停机刹车模式 (1: 动态能耗制动, 0: 自由滑行)
-IO_LOC "sw_brake_mode" R2;
-IO_PORT "sw_brake_mode" IO_TYPE=LVCMOS33 PULL_MODE=UP;
-
-// 独立按键 KEY1: 摆杆垂直零点自适应标定 (低电平有效)
-IO_LOC "key_zero_calib" V5;
-IO_PORT "key_zero_calib" IO_TYPE=LVCMOS33 PULL_MODE=UP HYSTERESIS=HIGH;
-
-// 独立按键 KEY2: 转臂绝对位置积分清零 (低电平有效)
-IO_LOC "key_pos_clear" V4;
-IO_PORT "key_pos_clear" IO_TYPE=LVCMOS33 PULL_MODE=UP HYSTERESIS=HIGH;
+// 硬件复位按键 SW5 / sys_rstn (低电平有效, Bank 5, 3.3V)
+IO_LOC "rst_n" AB3;
+IO_PORT "rst_n" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
 
 // -----------------------------------------------------------------------------
-// 3. 核心板状态指示 LED (低电平点亮)
+// 2. 核心板点动按键 SW1 ~ SW4 (Bank 3, 1.5V, 低电平有效)
 // -----------------------------------------------------------------------------
-// LED1: 倒立摆进入垂直自平衡区指示灯 (倾角误差 < 22度)
-IO_LOC "led_balance" N4;
-IO_PORT "led_balance" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
+// SW1: 电机启停切换 / 急停 (点按启动 / 再次点按急停)
+IO_LOC "key_sw[0]" T18;
+IO_PORT "key_sw[0]" IO_TYPE=LVCMOS15 PULL_MODE=UP BANK_VCCIO=1.5;
 
-// LED2: 摆杆零位已完成标定指示灯
-IO_LOC "led_calib_ok" N3;
-IO_PORT "led_calib_ok" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
+// SW2: 转臂 0° 绝对坐标清零
+IO_LOC "key_sw[1]" R18;
+IO_PORT "key_sw[1]" IO_TYPE=LVCMOS15 PULL_MODE=UP BANK_VCCIO=1.5;
 
-// LED3: 电机动力输出指示灯 (PWM 输出有效)
-IO_LOC "led_motor_run" M5;
-IO_PORT "led_motor_run" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
+// SW3: 摆杆垂直绝对零点自适应标定
+IO_LOC "key_sw[2]" U20;
+IO_PORT "key_sw[2]" IO_TYPE=LVCMOS15 PULL_MODE=UP BANK_VCCIO=1.5;
 
-// -----------------------------------------------------------------------------
-// 4. 直流电机驱动接口 (TB6612FNG / A4950 H桥)
-// -----------------------------------------------------------------------------
-// 20kHz PWM 调速脉冲输出
-IO_LOC "motor_pwm" H19;
-IO_PORT "motor_pwm" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
-
-// 电机旋转方向 DIR 输出
-IO_LOC "motor_dir" H18;
-IO_PORT "motor_dir" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
-
-// H 桥驱动 IN1 控制信号
-IO_LOC "motor_in1" G17;
-IO_PORT "motor_in1" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
-
-// H 桥驱动 IN2 控制信号
-IO_LOC "motor_in2" G18;
-IO_PORT "motor_in2" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
-
-// TB6612 STBY 待机使能引脚 (高电平使能工作)
-IO_LOC "motor_stby" F18;
-IO_PORT "motor_stby" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
+// SW4: 轨迹模式轮换 (0°保持 -> +45° -> -45° -> 0.2Hz正弦)
+IO_LOC "key_sw[3]" T20;
+IO_PORT "key_sw[3]" IO_TYPE=LVCMOS15 PULL_MODE=UP BANK_VCCIO=1.5;
 
 // -----------------------------------------------------------------------------
-// 5. 电机正交光电编码器接口 (1000 线 / 4000 CPR)
+// 3. 核心板状态指示 LED (Bank 3, 1.5V, 低电平点亮)
 // -----------------------------------------------------------------------------
-// 编码器 A 相输入 (内部弱上拉，施密特迟滞消抖)
-IO_LOC "enc_a" J19;
-IO_PORT "enc_a" IO_TYPE=LVCMOS33 PULL_MODE=UP HYSTERESIS=HIGH;
+// LED0: 倒立自平衡指示灯 (平衡常亮, 起摆快闪)
+IO_LOC "led[0]" U18;
+IO_PORT "led[0]" IO_TYPE=LVCMOS15 DRIVE=8 PULL_MODE=UP BANK_VCCIO=1.5;
 
-// 编码器 B 相输入 (内部弱上拉，施密特迟滞消抖)
-IO_LOC "enc_b" K19;
-IO_PORT "enc_b" IO_TYPE=LVCMOS33 PULL_MODE=UP HYSTERESIS=HIGH;
+// LED1: 摆杆零位已标定指示灯 (未标定慢闪, 已标定常亮)
+IO_LOC "led[1]" U19;
+IO_PORT "led[1]" IO_TYPE=LVCMOS15 DRIVE=8 PULL_MODE=UP BANK_VCCIO=1.5;
 
-// 编码器 Z 相零位脉冲输入 (可选索引)
-IO_LOC "enc_z" L19;
-IO_PORT "enc_z" IO_TYPE=LVCMOS33 PULL_MODE=UP HYSTERESIS=HIGH;
+// LED2: 电机运行与保护报警指示灯 (运行常亮, 保护疾闪)
+IO_LOC "led[2]" U17;
+IO_PORT "led[2]" IO_TYPE=LVCMOS15 DRIVE=8 PULL_MODE=UP BANK_VCCIO=1.5;
+
+// LED3: 轨迹模式指示灯
+IO_LOC "led[3]" T17;
+IO_PORT "led[3]" IO_TYPE=LVCMOS15 DRIVE=8 PULL_MODE=UP BANK_VCCIO=1.5;
 
 // -----------------------------------------------------------------------------
-// 6. 摆杆角度传感器 SPI 接口 (12位高精度 ADC / 磁编码器)
+// 4. 直流电机驱动接口 (TB6612FNG, Motor A, Bank 4, 3.3V)
 // -----------------------------------------------------------------------------
-// SPI 片选信号 CS_N (低有效，空闲上拉)
-IO_LOC "adc_cs_n" E19;
-IO_PORT "adc_cs_n" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP;
+// 20kHz PWM 调速脉冲输出 (PWMA)
+IO_LOC "motor_pwm" Y18;
+IO_PORT "motor_pwm" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
 
-// SPI 串行同步时钟 SCLK (2.5MHz)
-IO_LOC "adc_sclk" E20;
-IO_PORT "adc_sclk" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=NONE;
+// H 桥驱动 IN1 控制信号 (AN1)
+IO_LOC "motor_in1" Y17;
+IO_PORT "motor_in1" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
 
-// SPI 串行数据输入 MISO (内部弱上拉防浮空，施密特迟滞)
-IO_LOC "adc_miso" F19;
-IO_PORT "adc_miso" IO_TYPE=LVCMOS33 PULL_MODE=UP HYSTERESIS=HIGH;
+// H 桥驱动 IN2 控制信号 (AN2)
+IO_LOC "motor_in2" Y19;
+IO_PORT "motor_in2" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// Motor B 接口引脚 (双路并发输出)
+IO_LOC "motor_pwm_b" V14;
+IO_PORT "motor_pwm_b" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "motor_in1_b" V15;
+IO_PORT "motor_in1_b" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "motor_in2_b" AA17;
+IO_PORT "motor_in2_b" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// -----------------------------------------------------------------------------
+// 5. 电机正交光电编码器接口 (4000 CPR, Encoder 1, Bank 4, 3.3V)
+// -----------------------------------------------------------------------------
+// 编码器 A 相输入 (enc1_a)
+IO_LOC "enc_a" Y20;
+IO_PORT "enc_a" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// 编码器 B 相输入 (enc1_b)
+IO_LOC "enc_b" AA20;
+IO_PORT "enc_b" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// -----------------------------------------------------------------------------
+// 6. 摆杆角度传感器 (3PA1030 10 位并行 ADC, Bank 2, 3.3V)
+// -----------------------------------------------------------------------------
+// 25MHz 采样时钟输出
+IO_LOC "adc_clk" G18;
+IO_PORT "adc_clk" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// ADC 输出使能信号 (低电平使能)
+IO_LOC "adc_oe_n" H20;
+IO_PORT "adc_oe_n" IO_TYPE=LVCMOS33 DRIVE=8 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// 10 位并行数据输入 D9 ~ D0
+IO_LOC "adc_data_in[9]" E19;
+IO_PORT "adc_data_in[9]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[8]" G17;
+IO_PORT "adc_data_in[8]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[7]" G19;
+IO_PORT "adc_data_in[7]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[6]" H19;
+IO_PORT "adc_data_in[6]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[5]" H18;
+IO_PORT "adc_data_in[5]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[4]" D19;
+IO_PORT "adc_data_in[4]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[3]" J19;
+IO_PORT "adc_data_in[3]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[2]" J20;
+IO_PORT "adc_data_in[2]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[1]" M21;
+IO_PORT "adc_data_in[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "adc_data_in[0]" L21;
+IO_PORT "adc_data_in[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+// -----------------------------------------------------------------------------
+// 7. 硬件调试串口接口 (Bank 4/2, 3.3V)
+// -----------------------------------------------------------------------------
+IO_LOC "uart_tx" K20;
+IO_PORT "uart_tx" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;
+
+IO_LOC "uart_rx" L20;
+IO_PORT "uart_rx" IO_TYPE=LVCMOS33 PULL_MODE=UP BANK_VCCIO=3.3;

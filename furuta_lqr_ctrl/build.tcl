@@ -28,5 +28,7 @@
 
 set proj_dir [file dirname [info script]]
 open_project "$proj_dir/furuta_lqr_ctrl.gprj"
+set_option -use_sspi_as_gpio 1
+set_option -use_mspi_as_gpio 1
 run all
 exit

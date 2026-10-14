@@ -136,11 +136,11 @@ module motor_pwm_driver #(
             dir_out <= dir_reg;
 
             if (dir_reg == 1'b0) begin
-                // 正转: IN1 输出 PWM，IN2 置 0
+                // 正转: IN1 输出 PWM，IN2 置 0 (与 PWMA/PWMB 同步斩波调速)
                 in1_out <= pwm_active;
                 in2_out <= 1'b0;
             end else begin
-                // 反转: IN1 置 0，IN2 输出 PWM
+                // 反转: IN1 置 0，IN2 输出 PWM (与 PWMA/PWMB 同步斩波调速)
                 in1_out <= 1'b0;
                 in2_out <= pwm_active;
             end

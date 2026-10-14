@@ -118,28 +118,24 @@ module furuta_hil_tb;
     // -------------------------------------------------------------------------
     reg  clk_50m;
     reg  rst_n;
-    reg  sw_motor_en;
-    reg  sw_brake_mode;
-    reg  key_zero_calib;
-    reg  key_pos_clear;
-    reg  enc_z;                 // 恒 0: 见 furuta_plant_model.v 头部 S4 说明
+    reg  [3:0] key_sw;
 
     wire motor_pwm;
-    wire motor_dir;
     wire motor_in1;
     wire motor_in2;
-    wire motor_stby;
 
     wire enc_a;                 // 由 PLANT 驱动
     wire enc_b;                 // 由 PLANT 驱动
 
-    wire adc_cs_n;
-    wire adc_sclk;
-    reg  adc_miso;              // 由 SPI 从机行为模型驱动
+    wire adc_clk;
+    wire adc_oe_n;
+    wire [11:0] plant_raw_adc;
 
-    wire led_balance;
-    wire led_calib_ok;
-    wire led_motor_run;
+    wire [3:0] led;
+    wire led_balance  = led[0];
+    wire led_calib_ok = led[1];
+    wire led_motor_run= led[2];
+    wire led_mode     = led[3];
 
     // -------------------------------------------------------------------------
     // DUT: j280_hw_top (真实 1ms 控制周期, 仅缩小按键消抖)
@@ -147,29 +143,27 @@ module furuta_hil_tb;
     j280_hw_top #(
         .CLK_FREQ_HZ          (50_000_000),
         .TIMER_1MS_LIMIT      (50_000),      // 真实 1ms —— 闭环有效性前提, 不得缩小
-        .CALIB_DEBOUNCE_CYCLES(CALIB_DEB)    // 仿真加速: 2us 按键消抖
+        .CALIB_DEBOUNCE_CYCLES(CALIB_DEB),   // 仿真加速: 2us 按键消抖
+        .ADC_WIDTH            (12)           // HIL 动力学仿真采用 12 位满位宽直通
         // ARM_SOFT_LIMIT_Q16 采用硬件默认 32'sd823548 (±2 圈), 验证真实阈值
     ) u_dut (
         .clk_50m       (clk_50m),
         .rst_n         (rst_n),
-        .sw_motor_en   (sw_motor_en),
-        .sw_brake_mode (sw_brake_mode),
-        .key_zero_calib(key_zero_calib),
-        .key_pos_clear (key_pos_clear),
+        .key_sw        (key_sw),
         .motor_pwm     (motor_pwm),
-        .motor_dir     (motor_dir),
         .motor_in1     (motor_in1),
         .motor_in2     (motor_in2),
-        .motor_stby    (motor_stby),
+        .motor_pwm_b   (),
+        .motor_in1_b   (),
+        .motor_in2_b   (),
         .enc_a         (enc_a),
         .enc_b         (enc_b),
-        .enc_z         (enc_z),
-        .adc_cs_n      (adc_cs_n),
-        .adc_sclk      (adc_sclk),
-        .adc_miso      (adc_miso),
-        .led_balance   (led_balance),
-        .led_calib_ok  (led_calib_ok),
-        .led_motor_run (led_motor_run)
+        .adc_clk       (adc_clk),
+        .adc_oe_n      (adc_oe_n),
+        .adc_data_in   (plant_raw_adc),
+        .led           (led),
+        .uart_tx       (),
+        .uart_rx       (1'b1)
     );
 
     // -------------------------------------------------------------------------
@@ -184,7 +178,6 @@ module furuta_hil_tb;
     reg  signed [31:0] disturb_arm_uNm;
     reg  signed [31:0] sensor_noise_urad;
 
-    wire [11:0]        plant_raw_adc;
     wire signed [31:0] plant_theta_q16;
     wire signed [31:0] plant_dtheta_q16;
     wire signed [31:0] plant_alpha_q16;
@@ -210,7 +203,7 @@ module furuta_hil_tb;
         .rst_n                (rst_n),
         .motor_in1            (motor_in1),
         .motor_in2            (motor_in2),
-        .motor_stby           (motor_stby),
+        .motor_stby           (1'b1),
         .disturb_tau_pend_uNm (disturb_pend_uNm),
         .disturb_tau_arm_uNm  (disturb_arm_uNm),
         .sensor_noise_urad    (sensor_noise_urad),
@@ -233,28 +226,6 @@ module furuta_hil_tb;
         .diverged             (plant_diverged),
         .rk4_step_count       (plant_rk4_steps)
     );
-
-    // -------------------------------------------------------------------------
-    // SPI 从机行为模型 (直接复用 j280_hw_top_tb.v 中已验证的移位发送逻辑)
-    //   16 位帧, 12 位 ADC 数据置于低 12 位, 与 angle_sensor_reader.v 的
-    //   adc_latch <= shift_reg[11:0] 提取方式配套; negedge adc_cs_n 处采样保持,
-    //   等效真实 ADC 的 sample-and-hold, 一帧内码值恒定。
-    // -------------------------------------------------------------------------
-    reg [15:0] spi_tx_word;
-    reg [15:0] spi_slave_shift;
-
-    always @(negedge adc_cs_n) begin
-        spi_tx_word     = {4'b0000, plant_raw_adc};
-        adc_miso        <= spi_tx_word[15];
-        spi_slave_shift <= {spi_tx_word[14:0], 1'b0};
-    end
-
-    always @(negedge adc_sclk) begin
-        if (!adc_cs_n) begin
-            adc_miso        <= spi_slave_shift[15];
-            spi_slave_shift <= {spi_slave_shift[14:0], 1'b0};
-        end
-    end
 
     // -------------------------------------------------------------------------
     // 50MHz 系统时钟
@@ -640,12 +611,7 @@ module furuta_hil_tb;
 
         // ---------------- 初始化 ----------------
         rst_n          = 1'b0;
-        sw_motor_en    = 1'b0;
-        sw_brake_mode  = 1'b1;   // 能耗制动: 停机时 IN1=IN2=1 -> V=0, 与 b_emf 阻尼自洽
-        key_zero_calib = 1'b1;
-        key_pos_clear  = 1'b1;
-        enc_z          = 1'b0;   // 严禁 Z 脉冲 (USE_Z_INDEX=1 会清零 pulse_count)
-        adc_miso       = 1'b0;
+        key_sw         = 4'b1111;
 
         state_load        = 1'b1;
         init_alpha_q16    = 32'sd0;
@@ -670,18 +636,18 @@ module furuta_hil_tb;
                  plant_raw_adc);
         wait_ctrl_ticks(3);              // 等 3 个控制周期, 确保 adc_has_sampled = 1
         setup_ticks = setup_ticks + 3;
-        key_zero_calib = 1'b0;
+        key_sw[2] = 1'b0;
         #KEY_PRESS_NS;                   // 1000 clk = 20us >> CALIB_DEB(100 clk)
-        key_zero_calib = 1'b1;
+        key_sw[2] = 1'b1;
         wait_ctrl_ticks(2);
         setup_ticks = setup_ticks + 2;
 
-        $display("  zero_offset_reg = %0d (期望 2048), zero_calibrated = %b, led_calib_ok = %b (0=点亮)",
+        $display("  zero_offset_reg = %0d (期望 2048), zero_calibrated = %b, led_calib_ok = %b (1=点亮)",
                  u_dut.zero_offset_reg, u_dut.zero_calibrated, led_calib_ok);
         $display("  DUT 解算 theta_err_q16 = %0d (期望 ~0), dtheta_q16 = %0d",
                  u_dut.theta_err_q16, u_dut.dtheta_q16);
         n_checks = n_checks + 1;
-        if (led_calib_ok === 1'b0 && u_dut.zero_calibrated === 1'b1 &&
+        if (led_calib_ok === 1'b1 && u_dut.zero_calibrated === 1'b1 &&
             u_dut.zero_offset_reg === 12'd2048) begin
             test_cal_pass = 1;
             $display("  [PASS] 零点标定成功, ctrl_fsm 的 calib_done 前置条件已满足");
@@ -737,10 +703,12 @@ module furuta_hil_tb;
         // =====================================================================
         // PHASE A: 起摆测试 (基础要求 1)
         // =====================================================================
-        $display("\n[PHASE A / TEST A] 闭合电机使能, 观测能量泵起摆 -> 倒立捕获...");
+        $display("\n[PHASE A / TEST A] 点按 SW1 开启电机使能, 观测能量泵起摆 -> 倒立捕获...");
         reset_stats;
-        mon_en      = 1'b1;
-        sw_motor_en = 1'b1;
+        mon_en    = 1'b1;
+        key_sw[0] = 1'b0;
+        #KEY_PRESS_NS;
+        key_sw[0] = 1'b1;
 
         avail   = hil_ctrl_cycles - ticks_used - setup_ticks;
         n_ticks = (SWING_MAX < avail) ? SWING_MAX : avail;
@@ -836,9 +804,9 @@ module furuta_hil_tb;
             wait_ctrl_ticks(5);                 // 等 A/B 电平与 ADC 码值稳定
             ticks_used   = ticks_used + 5;
             freeze_ticks = freeze_ticks + 5;
-            key_pos_clear = 1'b0;
-            #KEY_LONG_NS;                       // 长按: 清零编码器 pulse_count
-            key_pos_clear = 1'b1;
+            key_sw[1] = 1'b0;
+            #KEY_LONG_NS;                       // 点按 SW2: 清零编码器 pulse_count
+            key_sw[1] = 1'b1;
             wait_ctrl_ticks(60);                // 让 DUT 的 IIR 角速度从码值阶跃中收敛
             ticks_used   = ticks_used + 60;
             freeze_ticks = freeze_ticks + 60;
@@ -979,9 +947,9 @@ module furuta_hil_tb;
                 traj_ss_sum_th       = 0.0;
                 traj_ss_cnt          = 0;
 
-                key_pos_clear = 1'b0;
-                #KEY_PRESS_NS;                       // 1000 clk, 落在短按窗口 [100,3500) 内
-                key_pos_clear = 1'b1;
+                key_sw[3] = 1'b0;
+                #KEY_PRESS_NS;                       // 点按 SW4: 切换轨迹模式
+                key_sw[3] = 1'b1;
 
                 // 轮询等待 alpha_ref 真正到达 +45°，不用固定等待时长 (修复 B2)。
                 // 原写法 wait_ctrl_ticks(150) 隐含假设 RAMP_STEP_Q16=572 (90ms 走完)；
@@ -1051,19 +1019,19 @@ module furuta_hil_tb;
         if (u_dut.fsm_state === 2'd2) begin
             phase_start_tick = tick_idx;
             $display("\n[PHASE D-ret] 按键切换 traj_mode 1 -> 2 -> 3 -> 0，平滑回正至 0° 定点...");
-            // 连按 3 次 KEY2，切回 mode 0 (0° 定点)
+            // 连按 3 次 SW4，切回 mode 0 (0° 定点)
             repeat (3) begin
-                key_pos_clear = 1'b0;
+                key_sw[3] = 1'b0;
                 #KEY_PRESS_NS;
-                key_pos_clear = 1'b1;
+                key_sw[3] = 1'b1;
                 wait_ctrl_ticks(5);
             end
             if (u_dut.traj_mode !== 2'd0) begin
                 $display("  [WARN] 连按后 traj_mode = %0d != 0, 步进切换至 0...", u_dut.traj_mode);
                 while (u_dut.traj_mode !== 2'd0) begin
-                    key_pos_clear = 1'b0;
+                    key_sw[3] = 1'b0;
                     #KEY_PRESS_NS;
-                    key_pos_clear = 1'b1;
+                    key_sw[3] = 1'b1;
                     wait_ctrl_ticks(5);
                 end
             end
@@ -1098,11 +1066,11 @@ module furuta_hil_tb;
                 sine_ss_sum_sq       = 0.0;
                 sine_ss_cnt          = 0;
 
-                // 连按 3 次 KEY2 切入 mode 3 (正弦模式)
+                // 连按 3 次 SW4 切入 mode 3 (正弦模式)
                 repeat (3) begin
-                    key_pos_clear = 1'b0;
+                    key_sw[3] = 1'b0;
                     #KEY_PRESS_NS;
-                    key_pos_clear = 1'b1;
+                    key_sw[3] = 1'b1;
                     wait_ctrl_ticks(5);
                 end
                 $display("  切入完成: traj_mode = %0d (期望 3)", u_dut.traj_mode);

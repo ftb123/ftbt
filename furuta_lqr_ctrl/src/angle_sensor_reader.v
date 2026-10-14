@@ -15,7 +15,8 @@ module angle_sensor_reader #(
     parameter integer CLK_FREQ_HZ   = 50_000_000, // 主系统时钟 (50MHz)
     parameter integer SPI_SCLK_HZ   = 2_500_000,  // SPI 时钟频率 (2.5MHz, 周期 400ns)
     parameter integer ADC_RESOLUTION= 12,         // 采样位数 (默认 12 位: 0~4095)
-    parameter integer INVERT_DIR    = 0           // 角度极性反转控制 (0: 正常, 1: 软取反)
+    parameter integer INVERT_DIR    = 0,          // 角度极性反转控制 (0: 正常, 1: 软取反)
+    parameter integer USE_SPI_ADC   = 0           // 1: SPI 接口, 0: 3PA1030 并行直接输入 (默认 0 并行模式)
 )(
     input  wire                   clk,            // 系统时钟 (50MHz)
     input  wire                   rst_n,          // 异步低电平复位
@@ -139,10 +140,10 @@ module angle_sensor_reader #(
     end
 
     // -------------------------------------------------------------------------
-    // 3. 原始数据选择 (支持内部 SPI 采集或外部直接输入)
+    // 3. 原始数据选择 (根据 USE_SPI_ADC 选择内部 SPI 还是外部 3PA1030 并行直接输入)
     // -------------------------------------------------------------------------
-    wire        process_trigger = adc_valid_internal | ext_raw_valid;
-    wire [11:0] active_raw_adc  = ext_raw_valid ? ext_raw_data : adc_latch;
+    wire        process_trigger = USE_SPI_ADC ? adc_valid_internal : ext_raw_valid;
+    wire [11:0] active_raw_adc  = USE_SPI_ADC ? adc_latch : ext_raw_data;
 
     // -------------------------------------------------------------------------
     // 4. 角度绝对零点扣减与 360° 全圆周越界解卷绕 (Unwrapping)

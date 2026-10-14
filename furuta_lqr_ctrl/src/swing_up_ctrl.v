@@ -30,8 +30,11 @@ module swing_up_ctrl #(
 );
 
     // 参数派生与规范化 (修复 B5: 消除硬编码, 规范接入 MAX_ACC_PUMP 与 VOLT_TO_PWM_K)
-    localparam signed [31:0] ACC_LIMIT_Q16 = MAX_ACC_PUMP * 32'sd65536;      // ±MAX_ACC_PUMP rad/s^2 (Q16: 30*65536 = 1966080)
-    localparam signed [31:0] PWM_MAX_SWING = MAX_ACC_PUMP * VOLT_TO_PWM_K;   // 占空比饱和上限 (30*15 = 450)
+    localparam signed [31:0] ACC_LIMIT_Q16     = MAX_ACC_PUMP * 32'sd65536;      // ±MAX_ACC_PUMP rad/s^2 (Q16: 30*65536 = 1966080)
+    localparam signed [31:0] PWM_MAX_SWING     = MAX_ACC_PUMP * VOLT_TO_PWM_K;   // 占空比饱和上限 (30*18 = 540)
+    localparam signed [31:0] DEAD_ZONE_VEL_Q16 = 32'sd163840;                    // ±2.5 rad/s (覆盖 10 位 ADC 离散速度量化底噪)
+    localparam signed [31:0] DEAD_ZONE_ANG_Q16 = 32'sd150000;                    // 131 度 (2.29 rad * 65536)
+    localparam signed [31:0] KICK_ACC_Q16      = 32'sd917504;                    // +14.0 rad/s^2 (换算 PWM ≈ +252, 对应 3.0V 标准起摆推力)
 
     // -------------------------------------------------------------------------
     // 流水线 Stage 0: 角度预处理与余弦查找表读出 (F1 & 切断乘法器级联 F11)
@@ -116,8 +119,8 @@ module swing_up_ctrl #(
             alpha_s0     <= alpha_rad_q16;
             dalpha_s0    <= dalpha_rad_s_q16;
             dth_sq_s0    <= dth_in_q12 * dth_in_q12;
-            is_dead_s0   <= (dtheta_rad_s_q16 > -32'sd3276 && dtheta_rad_s_q16 < 32'sd3276) &&
-                            (abs_theta_q16 > 32'sd163840);
+            is_dead_s0   <= (dtheta_rad_s_q16 > -DEAD_ZONE_VEL_Q16 && dtheta_rad_s_q16 < DEAD_ZONE_VEL_Q16) &&
+                            (abs_theta_q16 > DEAD_ZONE_ANG_Q16);
             pipe_valid0  <= 1'b1;
         end else begin
             pipe_valid0  <= 1'b0;
@@ -242,7 +245,7 @@ module swing_up_ctrl #(
 
     // F2: 机械能门控
     wire signed [31:0] pump_gated_q16   = energy_deficit_r2 ? pump_acc_q16 : 32'sd0;
-    wire signed [31:0] base_acc_q16     = is_dead_center_r2 ? 32'sd327680 : pump_gated_q16;
+    wire signed [31:0] base_acc_q16     = is_dead_center_r2 ? KICK_ACC_Q16 : pump_gated_q16;
 
     reg signed [31:0] base_acc_q16_r3;
     reg signed [31:0] arm_limit_q16_r3;

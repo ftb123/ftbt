@@ -32,6 +32,7 @@ module swing_up_ctrl_tb;
         .dtheta_rad_s_q16(dtheta_rad_s_q16),
         .alpha_rad_q16   (alpha_rad_q16),
         .dalpha_rad_s_q16(dalpha_rad_s_q16),
+        .kick_acc_q16_in (32'sd1179648),
         .pwm_swing_duty  (pwm_swing_duty),
         .energy_deficit  (energy_deficit),
         .calc_done       (calc_done)

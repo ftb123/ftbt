@@ -1,0 +1,277 @@
+// =============================================================================
+// 全国大学生嵌入式芯片与系统设计竞赛 - 选题一 (J280 姿态控制系统竞赛套件)
+// 模块名称: uart_cmd_rx
+// 功能描述: 硬件高速调试串口指令与参数接收器 (115200 bps, 8-N-1)
+//           支持双模式控制:
+//           1. 单字符即时控制 ('S':启停, 'Z':归零, 'C':标定, 'M':模式, 'R':重置参数)
+//           2. 二进制带校验在线调参协议 (免重新编译，毫秒级原子更新 LQR/起摆增益)
+//
+// 协议帧格式 (23 字节):
+//   [0] 0xAA (同步字 1)
+//   [1] 0x55 (同步字 2)
+//   [2] 0x01 (CMD_SET_PARAMS)
+//   [3..6]   K1 (int32 big-endian, Q10 定点)
+//   [7..10]  K2 (int32 big-endian, Q10 定点)
+//   [11..14] K3 (int32 big-endian, Q10 定点)
+//   [15..18] K4 (int32 big-endian, Q10 定点)
+//   [19..22] KICK_ACC_Q16 (int32 big-endian, Q16 起摆踢摆推力)
+//   [23]     CHECKSUM = (CMD + b0 + ... + b19) & 0xFF
+// =============================================================================
+
+module uart_cmd_rx #(
+    parameter integer CLK_FREQ_HZ = 50_000_000,
+    parameter integer UART_BAUD   = 115_200,
+    // 默认基准控制参数 (对标官方 FAQ 90g 模型最佳实测常数)
+    parameter signed [17:0] DEF_K1 = -18'sd35843,
+    parameter signed [17:0] DEF_K2 = -18'sd3279,
+    parameter signed [17:0] DEF_K3 = -18'sd9996,
+    parameter signed [17:0] DEF_K4 = -18'sd5932,
+    parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd1179648 // 18.0 rad/s^2 * 65536
+)(
+    input  wire                   clk,
+    input  wire                   rst_n,
+    input  wire                   uart_rx,
+
+    // 单拍按键脉冲模拟输出 (1 时钟周期高有效脉冲)
+    output reg                    cmd_sw1_pulse,       // 'S'/'s': 电机启停切换
+    output reg                    cmd_sw2_pulse,       // 'Z'/'z': 水平转臂归零
+    output reg                    cmd_sw3_pulse,       // 'C'/'c': 垂直绝对零位标定
+    output reg                    cmd_sw4_pulse,       // 'M'/'m': 轨迹模式轮换
+    output reg                    cmd_reset_pulse,     // 'R'/'r': 恢复默认参数
+
+    // 动态在线调参寄存器输出
+    output reg  signed [17:0]     param_k1_18,
+    output reg  signed [17:0]     param_k2_18,
+    output reg  signed [17:0]     param_k3_18,
+    output reg  signed [17:0]     param_k4_18,
+    output reg  signed [31:0]     param_kick_acc_q16,
+    output reg                    param_updated_pulse  // 参数更新单拍脉冲
+);
+
+    // -------------------------------------------------------------------------
+    // 1. 物理引脚双级同步器与边沿检测
+    // -------------------------------------------------------------------------
+    reg [1:0] rx_sync;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            rx_sync <= 2'b11;
+        else
+            rx_sync <= {rx_sync[0], uart_rx};
+    end
+    wire rx_bit = rx_sync[1];
+
+    // -------------------------------------------------------------------------
+    // 2. UART 8-N-1 字节级接收状态机
+    // -------------------------------------------------------------------------
+    localparam integer BIT_CNT_MAX   = CLK_FREQ_HZ / UART_BAUD; // 434
+    localparam integer HALF_BIT_CNT  = BIT_CNT_MAX / 2;         // 217
+
+    localparam [1:0] RX_IDLE  = 2'd0;
+    localparam [1:0] RX_START = 2'd1;
+    localparam [1:0] RX_DATA  = 2'd2;
+    localparam [1:0] RX_STOP  = 2'd3;
+
+    reg [1:0]  rx_state;
+    reg [15:0] baud_cnt;
+    reg [2:0]  bit_idx;
+    reg [7:0]  rx_shift;
+    reg [7:0]  rx_byte;
+    reg        rx_byte_valid;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rx_state      <= RX_IDLE;
+            baud_cnt      <= 16'd0;
+            bit_idx       <= 3'd0;
+            rx_shift      <= 8'd0;
+            rx_byte       <= 8'd0;
+            rx_byte_valid <= 1'b0;
+        end else begin
+            rx_byte_valid <= 1'b0;
+            case (rx_state)
+                RX_IDLE: begin
+                    baud_cnt <= 16'd0;
+                    bit_idx  <= 3'd0;
+                    if (rx_bit == 1'b0) // 检测到起始位下降沿
+                        rx_state <= RX_START;
+                end
+
+                RX_START: begin
+                    if (baud_cnt >= HALF_BIT_CNT - 1) begin
+                        baud_cnt <= 16'd0;
+                        if (rx_bit == 1'b0) // 起始位中点采样依然为 0，确认有效
+                            rx_state <= RX_DATA;
+                        else
+                            rx_state <= RX_IDLE; // 噪声干扰，放弃
+                    end else begin
+                        baud_cnt <= baud_cnt + 1'b1;
+                    end
+                end
+
+                RX_DATA: begin
+                    if (baud_cnt >= BIT_CNT_MAX - 1) begin
+                        baud_cnt           <= 16'd0;
+                        rx_shift[bit_idx]  <= rx_bit; // 采样数据位 (LSB 先出)
+                        if (bit_idx == 3'd7) begin
+                            bit_idx  <= 3'd0;
+                            rx_state <= RX_STOP;
+                        end else begin
+                            bit_idx  <= bit_idx + 1'b1;
+                        end
+                    end else begin
+                        baud_cnt <= baud_cnt + 1'b1;
+                    end
+                end
+
+                RX_STOP: begin
+                    if (baud_cnt >= BIT_CNT_MAX - 1) begin
+                        baud_cnt <= 16'd0;
+                        if (rx_bit == 1'b1) begin // 停止位验证
+                            rx_byte       <= rx_shift;
+                            rx_byte_valid <= 1'b1;
+                        end
+                        rx_state <= RX_IDLE;
+                    end else begin
+                        baud_cnt <= baud_cnt + 1'b1;
+                    end
+                end
+
+                default: rx_state <= RX_IDLE;
+            endcase
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // 3. 指令与调参协议解析状态机 (带 50ms 帧超时保护)
+    // -------------------------------------------------------------------------
+    localparam [2:0] PKT_IDLE  = 3'd0;
+    localparam [2:0] PKT_SYNC2 = 3'd1;
+    localparam [2:0] PKT_CMD   = 3'd2;
+    localparam [2:0] PKT_DATA  = 3'd3;
+    localparam [2:0] PKT_CHK   = 3'd4;
+
+    reg [2:0]  pkt_state;
+    reg [4:0]  byte_idx;
+    reg [7:0]  chk_sum;
+    reg [7:0]  pkt_buf [19:0];
+    reg [23:0] timeout_cnt;
+
+    localparam integer TIMEOUT_LIMIT = CLK_FREQ_HZ / 20; // 50ms 超时
+
+    wire [31:0] full_k1   = {pkt_buf[0],  pkt_buf[1],  pkt_buf[2],  pkt_buf[3]};
+    wire [31:0] full_k2   = {pkt_buf[4],  pkt_buf[5],  pkt_buf[6],  pkt_buf[7]};
+    wire [31:0] full_k3   = {pkt_buf[8],  pkt_buf[9],  pkt_buf[10], pkt_buf[11]};
+    wire [31:0] full_k4   = {pkt_buf[12], pkt_buf[13], pkt_buf[14], pkt_buf[15]};
+    wire [31:0] full_kick = {pkt_buf[16], pkt_buf[17], pkt_buf[18], pkt_buf[19]};
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cmd_sw1_pulse       <= 1'b0;
+            cmd_sw2_pulse       <= 1'b0;
+            cmd_sw3_pulse       <= 1'b0;
+            cmd_sw4_pulse       <= 1'b0;
+            cmd_reset_pulse     <= 1'b0;
+            param_k1_18         <= DEF_K1;
+            param_k2_18         <= DEF_K2;
+            param_k3_18         <= DEF_K3;
+            param_k4_18         <= DEF_K4;
+            param_kick_acc_q16  <= DEF_KICK_ACC_Q16;
+            param_updated_pulse <= 1'b0;
+            pkt_state           <= PKT_IDLE;
+            byte_idx            <= 5'd0;
+            chk_sum             <= 8'd0;
+            timeout_cnt         <= 24'd0;
+        end else begin
+            // 默认单拍脉冲清零
+            cmd_sw1_pulse       <= 1'b0;
+            cmd_sw2_pulse       <= 1'b0;
+            cmd_sw3_pulse       <= 1'b0;
+            cmd_sw4_pulse       <= 1'b0;
+            cmd_reset_pulse     <= 1'b0;
+            param_updated_pulse <= 1'b0;
+
+            // 超时计数
+            if (pkt_state != PKT_IDLE) begin
+                if (timeout_cnt >= TIMEOUT_LIMIT) begin
+                    pkt_state   <= PKT_IDLE;
+                    timeout_cnt <= 24'd0;
+                end else begin
+                    timeout_cnt <= timeout_cnt + 1'b1;
+                end
+            end else begin
+                timeout_cnt <= 24'd0;
+            end
+
+            if (rx_byte_valid) begin
+                timeout_cnt <= 24'd0; // 收到有效字节，刷新超时计数器
+                case (pkt_state)
+                    PKT_IDLE: begin
+                        // 1. 优先判定单字节 ASCII 快捷指令
+                        if (rx_byte == 8'h53 || rx_byte == 8'h73) begin       // 'S' / 's'
+                            cmd_sw1_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h5A || rx_byte == 8'h7A) begin // 'Z' / 'z'
+                            cmd_sw2_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h43 || rx_byte == 8'h63) begin // 'C' / 'c'
+                            cmd_sw3_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h4D || rx_byte == 8'h6D) begin // 'M' / 'm'
+                            cmd_sw4_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h52 || rx_byte == 8'h72) begin // 'R' / 'r'
+                            param_k1_18        <= DEF_K1;
+                            param_k2_18        <= DEF_K2;
+                            param_k3_18        <= DEF_K3;
+                            param_k4_18        <= DEF_K4;
+                            param_kick_acc_q16 <= DEF_KICK_ACC_Q16;
+                            cmd_reset_pulse    <= 1'b1;
+                        end else if (rx_byte == 8'hAA) begin
+                            // 2. 检测到二进制调参帧同步字 1
+                            pkt_state <= PKT_SYNC2;
+                        end
+                    end
+
+                    PKT_SYNC2: begin
+                        if (rx_byte == 8'h55)
+                            pkt_state <= PKT_CMD;
+                        else if (rx_byte != 8'hAA)
+                            pkt_state <= PKT_IDLE;
+                    end
+
+                    PKT_CMD: begin
+                        if (rx_byte == 8'h01) begin // CMD_SET_PARAMS (0x01)
+                            byte_idx  <= 5'd0;
+                            chk_sum   <= 8'h01;
+                            pkt_state <= PKT_DATA;
+                        end else begin
+                            pkt_state <= PKT_IDLE;
+                        end
+                    end
+
+                    PKT_DATA: begin
+                        pkt_buf[byte_idx] <= rx_byte;
+                        chk_sum           <= chk_sum + rx_byte;
+                        if (byte_idx == 5'd19) begin
+                            pkt_state <= PKT_CHK;
+                        end else begin
+                            byte_idx <= byte_idx + 1'b1;
+                        end
+                    end
+
+                    PKT_CHK: begin
+                        if (rx_byte == chk_sum) begin
+                            // 校验通过，原子装载全部 5 项控制参数
+                            param_k1_18         <= full_k1[17:0];
+                            param_k2_18         <= full_k2[17:0];
+                            param_k3_18         <= full_k3[17:0];
+                            param_k4_18         <= full_k4[17:0];
+                            param_kick_acc_q16  <= full_kick;
+                            param_updated_pulse <= 1'b1;
+                        end
+                        pkt_state <= PKT_IDLE;
+                    end
+
+                    default: pkt_state <= PKT_IDLE;
+                endcase
+            end
+        end
+    end
+
+endmodule

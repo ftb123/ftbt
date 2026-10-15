@@ -43,7 +43,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('build', 'regress', 'doctor', 'path')]
+    [ValidateSet('build', 'regress', 'doctor', 'path', 'program')]
     [string]$Command = 'doctor'
 )
 
@@ -51,6 +51,7 @@ $ErrorActionPreference = 'Stop'
 
 # --- 工具链位置（如安装路径不同，改这两行或用环境变量覆盖）--------------------
 $GowinBin   = if ($env:GOWIN_BIN)     { $env:GOWIN_BIN }     else { 'D:\Gowin_fpga\Gowin\Gowin_V1.9.12.03_x64\IDE\bin' }
+$GowinProgBin = if ($env:GOWIN_PROG_BIN) { $env:GOWIN_PROG_BIN } else { 'D:\Gowin_fpga\Gowin\Gowin_V1.9.12.03_x64\Programmer\bin' }
 $ModelSimBin= if ($env:MODELSIM_BIN)  { $env:MODELSIM_BIN }  else { 'D:\modelsim\win64' }
 $LinkPath   = if ($env:FPGA_ASCII_LINK){ $env:FPGA_ASCII_LINK } else { 'C:\fpga_build' }
 
@@ -168,9 +169,33 @@ function Invoke-Doctor {
 # -----------------------------------------------------------------------------
 $Work = Initialize-AsciiLink
 
+
+# -----------------------------------------------------------------------------
+function Invoke-Program {
+    param([string]$Work)
+    $fs = Join-Path $Work 'impl\pnr\furuta_lqr_ctrl.fs'
+    if (-not (Test-Path $fs)) {
+        Write-Host "[ERROR] Bitstream not found: $fs. Run .\eda.ps1 build first." -ForegroundColor Red
+        return 1
+    }
+    $progCli = Join-Path $GowinProgBin 'programmer_cli.exe'
+    if (-not (Test-Path $progCli)) {
+        Write-Host "[ERROR] programmer_cli.exe not found: $progCli" -ForegroundColor Red
+        return 1
+    }
+    Write-Host "`n=== Gowin Programmer CLI (SRAM Fast Program) ===" -ForegroundColor Cyan
+    Write-Host "Device   : GW2A-55C"
+    Write-Host "Bitstream: $fs"
+    & $progCli --device GW2A-55C --operation_index 2 --fsFile $fs | Out-Host
+    $code = $LASTEXITCODE
+    Write-Host "`nprogrammer_cli exit code = $code" -ForegroundColor $(if ($code -eq 0) { 'Green' } else { 'Red' })
+    return $code
+}
+
 switch ($Command) {
     'path'    { Write-Output $Work; exit 0 }
     'build'   { exit (Invoke-Build   -Work $Work) }
     'regress' { exit (Invoke-Regress -Work $Work) }
     'doctor'  { exit (Invoke-Doctor  -Work $Work) }
+    'program' { exit (Invoke-Program -Work $Work) }
 }

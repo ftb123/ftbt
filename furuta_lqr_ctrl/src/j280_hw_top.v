@@ -162,7 +162,45 @@ module j280_hw_top #(
     reg        zero_calibrated;  // 零位已完成标定标志
     reg        adc_has_sampled;  // ADC 已完成有效采样
     reg [1:0]  traj_mode;        // 轨迹模式: 0: 0°保持, 1: +45°阶跃, 2: -45°阶跃, 3: 0.2Hz正弦跟踪
-    wire       clear_pos_pulse = key_pulse[1]; // SW2: 转臂位置清零脉冲
+
+    // 硬件调试串口调参及指令接收器 (L20)
+    wire        cmd_sw1_pulse;
+    wire        cmd_sw2_pulse;
+    wire        cmd_sw3_pulse;
+    wire        cmd_sw4_pulse;
+    wire        cmd_reset_pulse;
+    wire signed [17:0] param_k1_18;
+    wire signed [17:0] param_k2_18;
+    wire signed [17:0] param_k3_18;
+    wire signed [17:0] param_k4_18;
+    wire signed [31:0] param_kick_acc_q16;
+    wire        param_updated_pulse;
+
+    uart_cmd_rx #(
+        .CLK_FREQ_HZ(CLK_FREQ_HZ),
+        .UART_BAUD  (115_200)
+    ) u_cmd_rx (
+        .clk                (clk_50m),
+        .rst_n              (rst_n),
+        .uart_rx            (uart_rx),
+        .cmd_sw1_pulse      (cmd_sw1_pulse),
+        .cmd_sw2_pulse      (cmd_sw2_pulse),
+        .cmd_sw3_pulse      (cmd_sw3_pulse),
+        .cmd_sw4_pulse      (cmd_sw4_pulse),
+        .cmd_reset_pulse    (cmd_reset_pulse),
+        .param_k1_18        (param_k1_18),
+        .param_k2_18        (param_k2_18),
+        .param_k3_18        (param_k3_18),
+        .param_k4_18        (param_k4_18),
+        .param_kick_acc_q16 (param_kick_acc_q16),
+        .param_updated_pulse(param_updated_pulse)
+    );
+
+    // 双通道控制融合: 板载轻触点动按键与串口指令单拍脉冲等效并联
+    wire sw1_trigger     = key_pulse[0] | cmd_sw1_pulse;
+    wire clear_pos_pulse = key_pulse[1] | cmd_sw2_pulse; // SW2: 转臂位置清零脉冲
+    wire sw3_trigger     = key_pulse[2] | cmd_sw3_pulse;
+    wire sw4_trigger     = key_pulse[3] | cmd_sw4_pulse;
 
     wire [1:0] fsm_state;        // 状态机当前状态
 
@@ -170,7 +208,7 @@ module j280_hw_top #(
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             motor_en_latch <= 1'b0;
-        end else if (key_pulse[0]) begin
+        end else if (sw1_trigger) begin
             if (!motor_en_latch) begin
                 // 安全防线: 只有在已完成垂直零位标定后才允许合闸起摆！
                 if (zero_calibrated)
@@ -198,7 +236,7 @@ module j280_hw_top #(
         if (!rst_n) begin
             zero_offset_reg <= 12'd2048; // 默认初始中位 2048
             zero_calibrated <= 1'b0;
-        end else if (key_pulse[2] && adc_has_sampled) begin
+        end else if (sw3_trigger && adc_has_sampled) begin
             // SW3 智能零位自适应标定:
             // 1. 若摆杆处于自然悬垂态 (ADC < 1800 或 ADC > 3900):
             //    利用重力铅垂线基准，自动 +2048 映射至绝对垂直倒立顶位 (消除人手扶直 10°~20° 倾斜误差)
@@ -217,7 +255,7 @@ module j280_hw_top #(
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             traj_mode <= 2'b00;
-        end else if (key_pulse[3]) begin
+        end else if (sw4_trigger) begin
             traj_mode <= traj_mode + 1'b1;
         end
     end
@@ -372,6 +410,7 @@ module j280_hw_top #(
         .dtheta_rad_s_q16(dtheta_q16),
         .alpha_rad_q16   (alpha_rad_q16),
         .dalpha_rad_s_q16(dalpha_rad_s_q16),
+        .kick_acc_q16_in (param_kick_acc_q16),
         .pwm_swing_duty  (swing_pwm_duty),
         .energy_deficit  (swing_energy_deficit),
         .calc_done       (swing_calc_done)
@@ -406,6 +445,10 @@ module j280_hw_top #(
         .clk        (clk_50m),
         .rst_n      (rst_n),
         .calc_en    (sample_done),
+        .k1_in      (param_k1_18),
+        .k2_in      (param_k2_18),
+        .k3_in      (param_k3_18),
+        .k4_in      (param_k4_18),
         .theta_err  (theta_err_q16),
         .dtheta     (dtheta_q16),
         .alpha_err  (lqr_alpha_err_q16),

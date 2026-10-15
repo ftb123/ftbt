@@ -15,6 +15,12 @@ module furuta_lqr_ctrl (
     input  wire        rst_n,          // 异步复位 (低电平有效)
     input  wire        calc_en,        // 1ms 控制节拍计算使能脉冲
 
+    // 动态在线调参增益输入 (Q10 格式, 18-bit 有符号数)
+    input  wire signed [17:0] k1_in,   // 摆杆倾角刚度
+    input  wire signed [17:0] k2_in,   // 摆杆角速度阻尼
+    input  wire signed [17:0] k3_in,   // 转臂位置刚度
+    input  wire signed [17:0] k4_in,   // 转臂速度阻尼
+
     // 状态输入 (Q12.16 定点数，已由传感器采集与滤波模块处理好)
     input  wire signed [31:0] theta_err,   // 摆杆倾角偏差 (rad)
     input  wire signed [31:0] dtheta,      // 摆杆角速度 (rad/s)
@@ -33,19 +39,7 @@ module furuta_lqr_ctrl (
     // [设计说明 D1]:
     // 连续 CARE 理论解为: K=[-98.1984, -10.5681, -9.7622, -5.7926, -4.0000]
     // 实机调优值采用:     K=[-87.1845,  -9.6412, -9.7622, -5.7926, -4.0000]
-    // 理由: 适度降低摆角刚度 K1(降11.2%)与阻尼 K2(降8.8%), 配合四阶软启动接入,
-    //      有效消除 90g 大惯量接杆瞬间电机的正向深度饱和, 极点阻尼比 ζ=0.399, 系统保持绝对稳定。
-    // K1 = -87.1845 * 1024 = -89277 (18-bit, 误差 0.0001%)
-    // K2 =  -9.6412 * 1024 =  -9873 (14-bit, 误差 0.003%)
-    // K3 =  -9.7622 * 1024 =  -9996 (14-bit, 误差 0.005%)
-    // K4 =  -5.7926 * 1024 =  -5932 (13-bit, 误差 0.002%)
-    // K5 =  -4.0000 * 1024 =  -4096 (移位 <<< 12 即可实现，0 DSP)
     // -------------------------------------------------------------------------
-    localparam signed [17:0] K1_18 = -18'sd35843; // K1 = -35.003 * 1024 (奇数常数强制映射 MULT18X18 DSP，杜绝 LUT 级联违例)
-    localparam signed [17:0] K2_18 = -18'sd3279;  // K2 =  -3.202 * 1024 (奇数常数强制映射 MULT18X18 DSP，杜绝 LUT 级联违例)
-    localparam signed [17:0] K3_18 = -18'sd9996;  // K3 =  -9.7622 * 1024 (标准 DSP 映射)
-    localparam signed [17:0] K4_18 = -18'sd5932;  // K4 =  -5.7926 * 1024 (标准 DSP 映射)
-
     // 电压到 PWM 占空比缩放因子 (1000/12 = 83.3333; 83.3333 * 1024 = 85333, 18-bit, 误差 0.0004%)
     localparam signed [17:0] VOLT_TO_PWM_18 = 18'sd85333;
     localparam signed [15:0] PWM_MAX        = 16'sd1000;
@@ -66,10 +60,10 @@ module furuta_lqr_ctrl (
             prod5        <= 50'sd0;
             stage1_valid <= 1'b0;
         end else if (calc_en) begin
-            prod1        <= $signed(theta_err) * K1_18;
-            prod2        <= $signed(dtheta)    * K2_18;
-            prod3        <= $signed(alpha_err) * K3_18;
-            prod4        <= $signed(dalpha)    * K4_18;
+            prod1        <= $signed(theta_err) * k1_in;
+            prod2        <= $signed(dtheta)    * k2_in;
+            prod3        <= $signed(alpha_err) * k3_in;
+            prod4        <= $signed(dalpha)    * k4_in;
             prod5        <= - ($signed({{18{alpha_int[31]}}, alpha_int}) <<< 12); // K5 = -4.0, Q16*Q10 -> Q26
             stage1_valid <= 1'b1;
         end else begin

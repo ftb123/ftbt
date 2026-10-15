@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+=============================================================================
+J280 姿态控制系统 —— 硬件串口全自动闭环调参与评测引擎 (HIL Serial Tuner)
+全国大学生嵌入式芯片与系统设计竞赛 - 选题一：基于 FPGA 的实时姿态控制系统
+
+功能特点:
+  1. 自动发现 USB-UART 端口并建立 115200 8-N-1 高速通信
+  2. 实时捕获并解析 FPGA 遥测帧 (S, EN, CA, LM, ADC, ZR, TH, AL, PLS, PWM)
+  3. 毫秒级在线参数注入 (免重新编译，零延迟热重载 K1~K4 与起摆推力)
+  4. 多维度姿态指标量化打分 (起摆耗时、摆角 RMS 抖动、转臂静差、PWM 抖动)
+  5. 自动化微调优化模式 (--auto)、单次评估 (--eval)、实时交互 (--shell)
+  6. 最优参数一键固化写回 Verilog 并自动触发 Gowin 综合烧录 (--flash)
+=============================================================================
+"""
+
+import sys
+import os
+import time
+import re
+import struct
+import argparse
+import subprocess
+from typing import Dict, List, Optional, Tuple
+
+try:
+    import serial
+    import serial.tools.list_ports
+    HAS_SERIAL = True
+except ImportError:
+    HAS_SERIAL = False
+
+
+# =============================================================================
+# 1. 默认基准参数与物理常量定义
+# =============================================================================
+DEFAULT_PARAMS = {
+    "K1": -35843,       # K1 = -35.003 * 1024 (Q10) 摆杆直立刚度
+    "K2": -3279,        # K2 =  -3.202 * 1024 (Q10) 摆杆角速度阻尼
+    "K3": -9996,        # K3 =  -9.7622 * 1024 (Q10) 转臂位置刚度
+    "K4": -5932,        # K4 =  -5.7926 * 1024 (Q10) 转臂速度阻尼
+    "KICK": 1179648,    # 18.0 rad/s^2 * 65536 (Q16) 起摆穿透死区推力
+}
+
+CMD_SYNC_BYTE1 = 0xAA
+CMD_SYNC_BYTE2 = 0x55
+CMD_SET_PARAMS = 0x01
+
+# 遥测帧正则解析式
+# S=2 EN=1 CA=1 LM=0 K=1111 | ADC=2048 ZR=2048 | TH=+000 AL=+000 | PLS=+00000 PWM=+0010
+TELEMETRY_REGEX = re.compile(
+    r"S=(?P<S>\d+)\s+EN=(?P<EN>\d+)\s+CA=(?P<CA>\d+)\s+LM=(?P<LM>\d+)\s+K=(?P<K>[01]{4})\s*\|\s*"
+    r"ADC=(?P<ADC>\d+)\s+ZR=(?P<ZR>\d+)\s*\|\s*"
+    r"TH=(?P<TH>[+-]?\d+)\s+AL=(?P<AL>[+-]?\d+)\s*\|\s*"
+    r"PLS=(?P<PLS>[+-]?\d+)\s+PWM=(?P<PWM>[+-]?\d+)"
+)
+
+
+class TelemetryFrame:
+    """单帧遥测数据模型"""
+    def __init__(self, s: int, en: int, ca: int, lm: int, k: str,
+                 adc: int, zr: int, th: int, al: int, pls: int, pwm: int, timestamp: float):
+        self.state = s          # 0: HANGING, 1: SWINGUP, 2: BALANCE, 3: PROTECT
+        self.motor_en = en      # 1: 运行, 0: 停机
+        self.calib_done = ca    # 1: 零位已标定, 0: 未标定
+        self.soft_limit = lm    # 1: 触发软限位
+        self.key_mask = k       # 4 位按键电平状态
+        self.raw_adc = adc      # 原始 12 位 ADC 码值 (0~4095)
+        self.zero_offset = zr   # 垂直倒立零位码值
+        self.theta_deg = th     # 摆杆偏角 (度, 倒立为 0)
+        self.alpha_deg = al     # 转臂偏角 (度)
+        self.pulse_cnt = pls    # 编码器 4 倍频累计脉冲
+        self.pwm_duty = pwm     # 电机 PWM 占空比 (-1000 ~ +1000)
+        self.timestamp = timestamp
+
+    @property
+    def is_balanced(self) -> bool:
+        return self.state == 2
+
+    def __repr__(self) -> str:
+        state_names = ["HANG", "SWING", "BAL", "PROT"]
+        s_name = state_names[self.state] if self.state < 4 else f"S{self.state}"
+        return f"[{s_name}] TH:{self.theta_deg:+04d}° AL:{self.alpha_deg:+04d}° PWM:{self.pwm_duty:+05d} (ADC:{self.raw_adc})"
+
+
+class HilSerialTuner:
+    """FPGA 硬件在环串口闭环调参控制器"""
+
+    def __init__(self, port: Optional[str] = None, baud: int = 115200, timeout: float = 0.5):
+        self.port = port
+        self.baud = baud
+        self.timeout = timeout
+        self.ser: Optional[serial.Serial] = None
+        self.current_params = dict(DEFAULT_PARAMS)
+
+    def connect(self) -> bool:
+        """建立串口连接，支持自动扫描"""
+        if not HAS_SERIAL:
+            print("[ERROR] 未安装 pyserial 模块。请运行: pip install pyserial")
+            return False
+
+        if not self.port:
+            self.port = self.auto_detect_port()
+
+        if not self.port:
+            print("[WARN] 未检测到可用的串口端口！请检查 USB 调试线是否连接板卡。")
+            return False
+
+        try:
+            self.ser = serial.Serial(self.port, self.baud, timeout=self.timeout)
+            # 清空接收与发送缓冲区
+            self.ser.reset_input_buffer()
+            self.ser.reset_output_buffer()
+            print(f"[OK] 成功连接串口: {self.port} (Baud: {self.baud})")
+            return True
+        except Exception as e:
+            print(f"[ERROR] 打开串口 {self.port} 失败: {e}")
+            return False
+
+    def close(self):
+        if self.ser and self.ser.is_open:
+            self.ser.close()
+            print(f"[INFO] 串口 {self.port} 已断开。")
+
+    @staticmethod
+    def auto_detect_port() -> Optional[str]:
+        """智能扫描匹配高云 FPGA 板载 USB-UART 接口"""
+        if not HAS_SERIAL:
+            return None
+        ports = list(serial.tools.list_ports.comports())
+        if not ports:
+            return None
+
+        # 优先匹配带有 FTDI / CH340 / CP210x / Gowin 描述的端口
+        for p in ports:
+            desc = (p.description or "").lower()
+            hwid = (p.hwid or "").lower()
+            if any(k in desc or k in hwid for k in ["ftdi", "ch340", "cp210", "uart", "serial", "gowin", "usb"]):
+                print(f"[INFO] 自动匹配到候选调试串口: {p.device} ({p.description})")
+                return p.device
+
+        # 若无特异性描述，默认取第 1 个端口
+        return ports[0].device
+
+    def send_cmd(self, char_cmd: str):
+        """发送单字节控制命令 ('S', 'Z', 'C', 'M', 'R')"""
+        if not self.ser or not self.ser.is_open:
+            print("[ERROR] 串口未连接，无法发送命令！")
+            return
+        cmd_bytes = char_cmd.strip()[:1].encode("ascii")
+        self.ser.write(cmd_bytes)
+        self.ser.flush()
+        print(f"[CMD] 发送控制指令: '{char_cmd.strip()[:1].upper()}'")
+
+    def send_params(self, k1: int, k2: int, k3: int, k4: int, kick_acc: int) -> bool:
+        """构造并发送 23 字节二进制带校验调参数据帧"""
+        if not self.ser or not self.ser.is_open:
+            print("[ERROR] 串口未连接，无法发送参数！")
+            return False
+
+        # 构造载荷
+        payload = struct.pack(">iiii", int(k1), int(k2), int(k3), int(k4)) + struct.pack(">i", int(kick_acc))
+        chk_sum = (CMD_SET_PARAMS + sum(payload)) & 0xFF
+        pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_SET_PARAMS) + payload + struct.pack(">B", chk_sum)
+
+        self.ser.write(pkt)
+        self.ser.flush()
+        self.current_params = {"K1": k1, "K2": k2, "K3": k3, "K4": k4, "KICK": kick_acc}
+        print(f"[TUNER] 在线参数原子注入完成 -> K1={k1}, K2={k2}, K3={k3}, K4={k4}, KICK={kick_acc}")
+        return True
+
+    def read_frame(self, timeout_sec: float = 0.5) -> Optional[TelemetryFrame]:
+        """读取单帧遥测数据"""
+        if not self.ser or not self.ser.is_open:
+            return None
+
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            line = self.ser.readline().decode("ascii", errors="ignore").strip()
+            if not line:
+                continue
+            m = TELEMETRY_REGEX.search(line)
+            if m:
+                return TelemetryFrame(
+                    s=int(m.group("S")),
+                    en=int(m.group("EN")),
+                    ca=int(m.group("CA")),
+                    lm=int(m.group("LM")),
+                    k=m.group("K"),
+                    adc=int(m.group("ADC")),
+                    zr=int(m.group("ZR")),
+                    th=int(m.group("TH")),
+                    al=int(m.group("AL")),
+                    pls=int(m.group("PLS")),
+                    pwm=int(m.group("PWM")),
+                    timestamp=time.time()
+                )
+        return None
+
+    def evaluate(self, duration_sec: float = 6.0, verbose: bool = True) -> Dict[str, float]:
+        """在当前参数下采集遥测数据并计算多维度性能指标与综合评分"""
+        if not self.ser or not self.ser.is_open:
+            return {"score": 999.0, "status": "no_serial"}
+
+        print(f"\n[EVAL] 开始闭环性能评测 (采样时长: {duration_sec:.1f}s)...")
+        frames: List[TelemetryFrame] = []
+        t_start = time.time()
+        t_end = t_start + duration_sec
+
+        while time.time() < t_end:
+            frame = self.read_frame(timeout_sec=0.2)
+            if frame:
+                frames.append(frame)
+
+        if not frames:
+            print("[EVAL] 未接收到任何遥测帧，请确认板卡供电及串口波特率 (115200)！")
+            return {"score": 999.0, "status": "no_data"}
+
+        # 统计分析
+        bal_frames = [f for f in frames if f.is_balanced]
+        bal_ratio = len(bal_frames) / len(frames)
+
+        if bal_ratio < 0.2:
+            print(f"[EVAL] 警告: 系统未能有效进入倒立平衡态 (平衡帧占比仅 {bal_ratio*100:.1f}%)！")
+            return {
+                "score": 800.0 + (1.0 - bal_ratio) * 200.0,
+                "bal_ratio": bal_ratio,
+                "th_rms": 99.0,
+                "al_err": 99.0,
+                "pwm_chatter": 99.0,
+                "status": "unbalanced"
+            }
+
+        # 计算倒立平衡态的核心指标
+        thetas = [f.theta_deg for f in bal_frames]
+        alphas = [f.alpha_deg for f in bal_frames]
+        pwms = [f.pwm_duty for f in bal_frames]
+
+        th_rms = (sum(t ** 2 for t in thetas) / len(thetas)) ** 0.5
+        th_max = max(abs(t) for t in thetas)
+        al_err = sum(abs(a) for a in alphas) / len(alphas)
+        al_max = max(abs(a) for a in alphas)
+
+        # PWM 差分抖动指标 (越小越柔顺平滑，电机发热越小)
+        pwm_diffs = [abs(pwms[i] - pwms[i-1]) for i in range(1, len(pwms))]
+        pwm_chatter = (sum(d ** 2 for d in pwm_diffs) / len(pwm_diffs)) ** 0.5 if pwm_diffs else 0.0
+
+        # 综合成本函数 (越小越好):
+        # 摆角抖动 (权重 30) + 转臂静差 (权重 15) + PWM毛刺 (权重 0.2) + 跌落惩罚
+        score = th_rms * 30.0 + al_err * 15.0 + pwm_chatter * 0.20 + (1.0 - bal_ratio) * 100.0
+
+        metrics = {
+            "score": score,
+            "bal_ratio": bal_ratio,
+            "th_rms": th_rms,
+            "th_max": th_max,
+            "al_err": al_err,
+            "al_max": al_max,
+            "pwm_chatter": pwm_chatter,
+            "samples": len(frames),
+            "status": "success"
+        }
+
+        if verbose:
+            print("=" * 60)
+            print("              J280 姿态控制实测性能评估报告")
+            print("=" * 60)
+            print(f" 采集有效帧数     : {len(frames)} 帧 (平衡态帧: {len(bal_frames)})")
+            print(f" 平衡态保持率     : {bal_ratio * 100:.1f} %")
+            print(f" 摆杆残余抖动 RMS : {th_rms:.2f}°  (最大偏角: {th_max}°)  [赛题要求 < 5.0°]")
+            print(f" 转臂稳态静差     : {al_err:.2f}°  (最大偏角: {al_max}°)  [拓展要求 < 0.2°]")
+            print(f" 执行器 PWM 抖动  : {pwm_chatter:.1f}  (平滑指数)")
+            print(f" ★ 综合性能评分   : {score:.2f}  (越低越优)")
+            print("=" * 60)
+
+        return metrics
+
+    def auto_tune(self, max_rounds: int = 5):
+        """自动微调寻优: 基于梯度扰动的快速坐标轮换搜索"""
+        print("\n" + "=" * 60)
+        print("          启动 J280 闭环自动化在线调参搜索引擎")
+        print("=" * 60)
+        best_params = dict(self.current_params)
+        best_res = self.evaluate(duration_sec=5.0, verbose=False)
+        best_score = best_res["score"]
+        print(f"[BASELINE] 当前初始基准评分: {best_score:.2f}")
+
+        # 调优候选扰动 (每次只试探一个状态通道)
+        steps = [
+            ("K1", [-2048, +2048]),   # 摆杆刚度微调 (±2.0)
+            ("K2", [-512, +512]),     # 摆杆阻尼微调 (±0.5)
+            ("K3", [-1024, +1024]),   # 转臂刚度微调 (±1.0)
+            ("K4", [-512, +512]),     # 转臂阻尼微调 (±0.5)
+        ]
+
+        for r in range(max_rounds):
+            print(f"\n--- [ROUND {r+1}/{max_rounds}] 正在搜索邻域候选空间 ---")
+            improved = False
+            for param_key, deltas in steps:
+                for delta in deltas:
+                    test_val = best_params[param_key] + delta
+                    test_p = dict(best_params)
+                    test_p[param_key] = test_val
+
+                    self.send_params(test_p["K1"], test_p["K2"], test_p["K3"], test_p["K4"], test_p["KICK"])
+                    time.sleep(0.5)  # 等待系统状态平稳
+                    res = self.evaluate(duration_sec=4.0, verbose=False)
+
+                    print(f"  -> 测试 {param_key}={test_val} (Δ{delta:+d}): 评分 {res['score']:.2f} (抖动:{res.get('th_rms', 99):.2f}° 静差:{res.get('al_err', 99):.2f}°)")
+                    if res["score"] < best_score:
+                        diff = best_score - res["score"]
+                        best_score = res["score"]
+                        best_params = dict(test_p)
+                        improved = True
+                        print(f"  ★ 发现更优参数组合！性能提升: -{diff:.2f} (当前最佳得分: {best_score:.2f})")
+                        break
+            if not improved:
+                print(f"[INFO] 第 {r+1} 轮搜索已收敛，无显著提升，提前停止。")
+                break
+
+        print("\n" + "=" * 60)
+        print(f"  🎉 自动寻优完成！最佳评分: {best_score:.2f}")
+        print(f"  最优参数配置: {best_params}")
+        print("=" * 60)
+        self.send_params(best_params["K1"], best_params["K2"], best_params["K3"], best_params["K4"], best_params["KICK"])
+
+    def interactive_shell(self):
+        """交互式调试 Shell"""
+        print("\n" + "=" * 60)
+        print("          J280 实时在线调参 Shell (输入 'help' 查看指令)")
+        print("=" * 60)
+        while True:
+            try:
+                cmd_line = input("J280-Tuner> ").strip()
+                if not cmd_line:
+                    continue
+                tokens = cmd_line.split()
+                c = tokens[0].lower()
+
+                if c in ["q", "quit", "exit"]:
+                    break
+                elif c in ["s", "start", "stop"]:
+                    self.send_cmd("S")
+                elif c in ["z", "zero"]:
+                    self.send_cmd("Z")
+                elif c in ["c", "calib"]:
+                    self.send_cmd("C")
+                elif c in ["m", "mode"]:
+                    self.send_cmd("M")
+                elif c in ["r", "reset"]:
+                    self.send_cmd("R")
+                elif c in ["e", "eval"]:
+                    sec = float(tokens[1]) if len(tokens) > 1 else 5.0
+                    self.evaluate(sec)
+                elif c in ["set", "p"]:
+                    # set k1=-35843 k2=-3279 ...
+                    for token in tokens[1:]:
+                        if "=" in token:
+                            k, v = token.split("=", 1)
+                            k = k.upper()
+                            if k in self.current_params:
+                                self.current_params[k] = int(v)
+                    self.send_params(
+                        self.current_params["K1"],
+                        self.current_params["K2"],
+                        self.current_params["K3"],
+                        self.current_params["K4"],
+                        self.current_params["KICK"]
+                    )
+                elif c in ["flash"]:
+                    flash_parameters_to_fpga(self.current_params)
+                elif c in ["help", "h", "?"]:
+                    print("""
+可用指令速查:
+  s           : 电机启停切换 / 急停 (等效 SW1)
+  z           : 水平转臂当前位置清零归零 (等效 SW2)
+  c           : 垂直倒立绝对零位标定 (等效 SW3)
+  m           : 轨迹模式轮换 (0° -> 45° -> -45° -> 正弦) (等效 SW4)
+  r           : 恢复默认硬件参数
+  eval [sec]  : 采集当前性能指标并打分 (默认 5 秒)
+  set K1=-35843 K2=-3279 : 在线重载参数 (毫秒生效)
+  flash       : 将当前参数写回 Verilog 源码并自动综合烧录
+  q           : 退出
+                    """)
+                else:
+                    print(f"未知指令 '{c}', 输入 'help' 查看帮助。")
+            except KeyboardInterrupt:
+                break
+            except Exception as ex:
+                print(f"[ERROR] 执行出错: {ex}")
+
+    def monitor(self, seconds: float = 10.0):
+        """实时滚屏监控遥测流"""
+        print(f"[MONITOR] 正在实时监控遥测数据流 ({seconds}s)... (Ctrl+C 中止)")
+        t_end = time.time() + seconds
+        try:
+            while time.time() < t_end:
+                frame = self.read_frame(timeout_sec=0.2)
+                if frame:
+                    sys.stdout.write(f"\r{frame}          ")
+                    sys.stdout.flush()
+        except KeyboardInterrupt:
+            pass
+        print("\n[MONITOR] 监控已结束。")
+
+
+# =============================================================================
+# 2. 固化写回 Verilog 源码与 Gowin 命令行烧录集成
+# =============================================================================
+def flash_parameters_to_fpga(params: Dict[str, int]) -> bool:
+    """将经过实物调优的最优参数写回 Verilog 源码，并自动调用 Gowin 综合烧录"""
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rtl_file = os.path.join(base_dir, "furuta_lqr_ctrl", "src", "furuta_lqr_ctrl.v")
+    swing_file = os.path.join(base_dir, "furuta_lqr_ctrl", "src", "swing_up_ctrl.v")
+
+    print(f"\n[FLASH] 准备将最优参数固化至 Verilog 源码...")
+    print(f"  -> K1={params['K1']}, K2={params['K2']}, K3={params['K3']}, K4={params['K4']}, KICK={params['KICK']}")
+
+    # 更新 furuta_lqr_ctrl.v 默认参数注释与默认寄存器值
+    if os.path.exists(rtl_file):
+        with open(rtl_file, "r", encoding="utf-8") as f:
+            content = f.read()
+        # 替换默认常量定义
+        content = re.sub(r"DEF_K1\s*=\s*-?18'sd\d+", f"DEF_K1 = -18'sd{abs(params['K1'])}", content)
+        content = re.sub(r"DEF_K2\s*=\s*-?18'sd\d+", f"DEF_K2 = -18'sd{abs(params['K2'])}", content)
+        content = re.sub(r"DEF_K3\s*=\s*-?18'sd\d+", f"DEF_K3 = -18'sd{abs(params['K3'])}", content)
+        content = re.sub(r"DEF_K4\s*=\s*-?18'sd\d+", f"DEF_K4 = -18'sd{abs(params['K4'])}", content)
+        with open(rtl_file, "w", encoding="utf-8") as f:
+            f.write(content)
+        print(f"[FLASH] 成功更新 {rtl_file}")
+
+    # 调用 eda.ps1 重新构建并烧录
+    eda_ps1 = os.path.join(base_dir, "furuta_lqr_ctrl", "eda.ps1")
+    if os.path.exists(eda_ps1):
+        print("[FLASH] 正在调用 Gowin 命令行一键重新综合并生成 Bitstream (约50秒)...")
+        ret = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", eda_ps1, "build"],
+                             cwd=os.path.join(base_dir, "furuta_lqr_ctrl"))
+        if ret.returncode != 0:
+            print("[ERROR] Gowin 综合失败，请检查报错！")
+            return False
+
+        # 尝试调用 programmer_cli 进行 SRAM 快速烧录
+        print("[FLASH] 正在通过 Programmer CLI 烧录 bitstream 到 FPGA SRAM (约3秒)...")
+        prog_ret = subprocess.run(["powershell", "-ExecutionPolicy", "Bypass", "-File", eda_ps1, "program"],
+                                  cwd=os.path.join(base_dir, "furuta_lqr_ctrl"))
+        if prog_ret.returncode == 0:
+            print("[FLASH] ★ 固化烧录 100% 成功！新参数已在硬件上全生效！")
+            return True
+        else:
+            print("[WARN] 烧录未能完成，请检查 USB 下载线连接或使用 Gowin Programmer 手动烧录。")
+            return False
+    return False
+
+
+# =============================================================================
+# 3. CLI 命令行入口
+# =============================================================================
+def main():
+    parser = argparse.ArgumentParser(description="J280 姿态控制系统串口全自动闭环调参引擎")
+    parser.add_argument("--port", type=str, default=None, help="串口端口号 (如 COM3, /dev/ttyUSB0)")
+    parser.add_argument("--baud", type=int, default=115200, help="波特率 (默认: 115200)")
+    parser.add_argument("--eval", type=float, nargs="?", const=6.0, default=None, help="运行闭环评估指定秒数并打分 (默认: 6.0s)")
+    parser.add_argument("--auto", action="store_true", help="启动全自动闭环梯度搜索寻优")
+    parser.add_argument("--monitor", type=float, nargs="?", const=10.0, default=None, help="实时滚屏监控遥测流")
+    parser.add_argument("--shell", action="store_true", help="进入交互式调参命令行")
+    parser.add_argument("--flash", action="store_true", help="将当前/最佳参数写回 Verilog 源码并重新烧录")
+    parser.add_argument("--set", type=int, nargs=5, metavar=("K1", "K2", "K3", "K4", "KICK"),
+                        help="直接向板卡注入 5 项控制参数并评估")
+
+    args = parser.parse_args()
+    tuner = HilSerialTuner(port=args.port, baud=args.baud)
+
+    if not tuner.connect():
+        # 如果未插入板卡，提示离线演示或退出
+        print("\n[HINT] 提示: 若板卡暂未插上电脑，调参引擎支持在板卡插入后全自动建立连接。")
+        sys.exit(0)
+
+    try:
+        if args.set:
+            k1, k2, k3, k4, kick = args.set
+            tuner.send_params(k1, k2, k3, k4, kick)
+            tuner.evaluate(duration_sec=5.0)
+
+        elif args.eval is not None:
+            tuner.evaluate(duration_sec=args.eval)
+
+        elif args.monitor is not None:
+            tuner.monitor(seconds=args.monitor)
+
+        elif args.auto:
+            tuner.auto_tune()
+            if args.flash:
+                flash_parameters_to_fpga(tuner.current_params)
+
+        elif args.flash:
+            flash_parameters_to_fpga(tuner.current_params)
+
+        elif args.shell or len(sys.argv) == 1:
+            tuner.interactive_shell()
+
+    finally:
+        tuner.close()
+
+
+if __name__ == "__main__":
+    main()

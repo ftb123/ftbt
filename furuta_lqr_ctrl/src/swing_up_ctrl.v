@@ -23,6 +23,7 @@ module swing_up_ctrl #(
     input  wire signed [31:0]     dtheta_rad_s_q16, // 摆杆当前角速度 (rad/s, Q12.16)
     input  wire signed [31:0]     alpha_rad_q16,    // 转臂当前角度 (rad, Q12.16)
     input  wire signed [31:0]     dalpha_rad_s_q16, // 转臂当前角速度 (rad/s, Q12.16)
+    input  wire signed [31:0]     kick_acc_q16_in,  // 动态起摆踢摆推力 (Q16, 默认 1179648 = 18.0 rad/s^2)
 
     output reg  signed [15:0]     pwm_swing_duty,   // 起摆输出 PWM 占空比 (±450)
     output reg                    energy_deficit,   // 机械能亏损标志 (E < 0 时为 1, 供状态机监控)
@@ -245,7 +246,7 @@ module swing_up_ctrl #(
 
     // F2: 机械能门控
     wire signed [31:0] pump_gated_q16   = energy_deficit_r2 ? pump_acc_q16 : 32'sd0;
-    wire signed [31:0] base_acc_q16     = is_dead_center_r2 ? KICK_ACC_Q16 : pump_gated_q16;
+    wire signed [31:0] base_acc_q16     = is_dead_center_r2 ? kick_acc_q16_in : pump_gated_q16;
 
     reg signed [31:0] base_acc_q16_r3;
     reg signed [31:0] arm_limit_q16_r3;

@@ -2,6 +2,11 @@
 
 > **给接手本项目的 AI agent 的入口文档。**
 > 目标：让一个从未接触本项目的 agent 在十分钟内知道代码在哪、怎么验证、现在什么状态、什么绝对不能做。
+> 
+> ⚡ **实物闭环调参特别通道 (AI 调参请直达)**:
+> 若当前处于实物调参阶段，**请勿阅读 `doc/` 历史文档，严禁每轮跑 5 分钟 ModelSim 仿真！**
+> 请直接阅读并执行 [`TUNING_GUIDE.md`](TUNING_GUIDE.md)，使用 `python tools/hil_serial_tuner.py` 进行毫秒级串口闭环调参、自动打分与一键烧录！
+> 
 > 人类读者请从 [`doc/README.md`](doc/README.md) 开始。
 
 ---

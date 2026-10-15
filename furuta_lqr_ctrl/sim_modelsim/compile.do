@@ -18,6 +18,7 @@ vlog -work work ../src/swing_up_ctrl.v
 vlog -work work ../src/traj_gen.v
 vlog -work work ../src/ctrl_fsm.v
 vlog -work work ../src/uart_telemetry.v
+vlog -work work ../src/uart_cmd_rx.v
 vlog -work work ../src/j280_hw_top.v
 
 # ---- Testbench 文件 (3 个: 开环单元/集成激励) ----

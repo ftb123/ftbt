@@ -24,4 +24,5 @@ furuta_lqr_ctrl/*.gprj.user
 *.zip
 ic coder/
 furuta_lqr_ctrl/.git*/
+.venv/
 

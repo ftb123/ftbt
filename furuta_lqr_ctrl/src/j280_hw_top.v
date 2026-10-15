@@ -169,6 +169,8 @@ module j280_hw_top #(
     wire        cmd_sw3_pulse;
     wire        cmd_sw4_pulse;
     wire        cmd_reset_pulse;
+    wire        cmd_motor_start_pulse;
+    wire        cmd_motor_stop_pulse;
     wire signed [17:0] param_k1_18;
     wire signed [17:0] param_k2_18;
     wire signed [17:0] param_k3_18;
@@ -180,43 +182,55 @@ module j280_hw_top #(
         .CLK_FREQ_HZ(CLK_FREQ_HZ),
         .UART_BAUD  (115_200)
     ) u_cmd_rx (
-        .clk                (clk_50m),
-        .rst_n              (rst_n),
-        .uart_rx            (uart_rx),
-        .cmd_sw1_pulse      (cmd_sw1_pulse),
-        .cmd_sw2_pulse      (cmd_sw2_pulse),
-        .cmd_sw3_pulse      (cmd_sw3_pulse),
-        .cmd_sw4_pulse      (cmd_sw4_pulse),
-        .cmd_reset_pulse    (cmd_reset_pulse),
-        .param_k1_18        (param_k1_18),
-        .param_k2_18        (param_k2_18),
-        .param_k3_18        (param_k3_18),
-        .param_k4_18        (param_k4_18),
-        .param_kick_acc_q16 (param_kick_acc_q16),
-        .param_updated_pulse(param_updated_pulse)
+        .clk                  (clk_50m),
+        .rst_n                (rst_n),
+        .uart_rx              (uart_rx),
+        .cmd_sw1_pulse        (cmd_sw1_pulse),
+        .cmd_sw2_pulse        (cmd_sw2_pulse),
+        .cmd_sw3_pulse        (cmd_sw3_pulse),
+        .cmd_sw4_pulse        (cmd_sw4_pulse),
+        .cmd_reset_pulse      (cmd_reset_pulse),
+        .cmd_motor_start_pulse(cmd_motor_start_pulse),
+        .cmd_motor_stop_pulse (cmd_motor_stop_pulse),
+        .param_k1_18          (param_k1_18),
+        .param_k2_18          (param_k2_18),
+        .param_k3_18          (param_k3_18),
+        .param_k4_18          (param_k4_18),
+        .param_kick_acc_q16   (param_kick_acc_q16),
+        .param_updated_pulse  (param_updated_pulse)
     );
 
-    // 双通道控制融合: 板载轻触点动按键与串口指令单拍脉冲等效并联
-    wire sw1_trigger     = key_pulse[0] | cmd_sw1_pulse;
+    // 双通道控制融合与安全启停仲裁:
+    // 物理轻触按键 SW1 (key_pulse[0]) 具备随时手动急停的最高硬件安全优先级！
+    // 1. 运行中点按物理按键 SW1，无论任何情况均立即断开电机使能 (急停)
+    // 2. 串口急停指令 ('E'/'e'/'X'/'x'/'Q'/'q'/'0') 随时立即关断电机
+    // 3. 运行中再次发送 'S' 串口切换指令，等效点按 SW1 关断电机
+    // 4. 转臂软限位保护报警 (soft_limit_err) 强制断开使能自锁，防绞线
     wire clear_pos_pulse = key_pulse[1] | cmd_sw2_pulse; // SW2: 转臂位置清零脉冲
-    wire sw3_trigger     = key_pulse[2] | cmd_sw3_pulse;
-    wire sw4_trigger     = key_pulse[3] | cmd_sw4_pulse;
+    wire sw3_trigger     = key_pulse[2] | cmd_sw3_pulse; // SW3: 零位标定脉冲
+    wire sw4_trigger     = key_pulse[3] | cmd_sw4_pulse; // SW4: 轨迹模式脉冲
+
+    wire motor_stop_event  = (key_pulse[0] && motor_en_latch) ||
+                             (cmd_sw1_pulse && motor_en_latch) ||
+                             cmd_motor_stop_pulse;
+
+    wire motor_start_event = (key_pulse[0] && !motor_en_latch) ||
+                             (cmd_sw1_pulse && !motor_en_latch) ||
+                             cmd_motor_start_pulse;
 
     wire [1:0] fsm_state;        // 状态机当前状态
 
-    // SW1 启停锁存与保护联动
+    // SW1 启停锁存与安全保护联动
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             motor_en_latch <= 1'b0;
-        end else if (sw1_trigger) begin
-            if (!motor_en_latch) begin
-                // 安全防线: 只有在已完成垂直零位标定后才允许合闸起摆！
-                if (zero_calibrated)
-                    motor_en_latch <= 1'b1;
-            end else begin
-                // 运行中任意时刻按 SW1 均可作为急停断开
-                motor_en_latch <= 1'b0;
-            end
+        end else if (motor_stop_event) begin
+            // 最高优先级: 立即断开使能，进入能耗制动刹车，严禁任何冲突绕过
+            motor_en_latch <= 1'b0;
+        end else if (motor_start_event) begin
+            // 次优先级: 只有在严格完成垂直绝对零位标定后才允许合闸起摆！
+            if (zero_calibrated)
+                motor_en_latch <= 1'b1;
         end
     end
 

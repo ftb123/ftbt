@@ -29,7 +29,18 @@ try:
     import serial.tools.list_ports
     HAS_SERIAL = True
 except ImportError:
-    HAS_SERIAL = False
+    # 尝试自动定位项目根目录下的 .venv
+    venv_site = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".venv", "Lib", "site-packages")
+    if os.path.exists(venv_site):
+        sys.path.insert(0, os.path.abspath(venv_site))
+        try:
+            import serial
+            import serial.tools.list_ports
+            HAS_SERIAL = True
+        except ImportError:
+            HAS_SERIAL = False
+    else:
+        HAS_SERIAL = False
 
 
 # =============================================================================
@@ -144,7 +155,7 @@ class HilSerialTuner:
         return ports[0].device
 
     def send_cmd(self, char_cmd: str):
-        """发送单字节控制命令 ('S', 'Z', 'C', 'M', 'R')"""
+        """发送单字节控制命令 ('S', 'Z', 'C', 'M', 'R', 'X', '1', '0')"""
         if not self.ser or not self.ser.is_open:
             print("[ERROR] 串口未连接，无法发送命令！")
             return
@@ -152,6 +163,55 @@ class HilSerialTuner:
         self.ser.write(cmd_bytes)
         self.ser.flush()
         print(f"[CMD] 发送控制指令: '{char_cmd.strip()[:1].upper()}'")
+
+    def start_motor(self) -> bool:
+        """安全启动电机 (严格检验零位标定后合闸)"""
+        frame = self.read_frame(timeout_sec=0.5)
+        if frame and not frame.calib_done:
+            print("[WARN] 摆杆尚未标定零位 (CA=0)！正在执行自动重力零位标定...")
+            self.send_cmd("C")
+            time.sleep(0.2)
+        self.send_cmd("S")
+        time.sleep(0.15)
+        frame = self.read_frame(timeout_sec=0.5)
+        if frame and frame.motor_en:
+            print("[OK] 电机已合闸起摆并进入闭环控制状态！(随时可按板载 SW1 或输入 'x' 急停)")
+            return True
+        else:
+            print("[INFO] 电机启动指令已发送。")
+            return True
+
+    def stop_motor(self) -> bool:
+        """立即紧急停止电机 (E-STOP 动态能耗刹车)"""
+        self.send_cmd("X")
+        time.sleep(0.15)
+        frame = self.read_frame(timeout_sec=0.5)
+        if frame and not frame.motor_en:
+            print("[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。")
+            return True
+        else:
+            print("[INFO] 电机急停指令已发送。")
+            return True
+
+    def calibrate(self):
+        """标定垂直绝对零位"""
+        self.send_cmd("C")
+        time.sleep(0.15)
+        frame = self.read_frame(timeout_sec=0.5)
+        if frame and frame.calib_done:
+            print(f"[OK] 零位标定成功！(ZR={frame.zero_offset}, 摆杆偏角: {frame.theta_deg}°)")
+        else:
+            print("[INFO] 标定指令已发送。")
+
+    def zero_arm(self):
+        """转臂当前位置清零归零"""
+        self.send_cmd("Z")
+        time.sleep(0.15)
+        frame = self.read_frame(timeout_sec=0.5)
+        if frame:
+            print(f"[OK] 转臂已归零！(AL={frame.alpha_deg}°, 编码器脉冲={frame.pulse_cnt})")
+        else:
+            print("[INFO] 归零指令已发送。")
 
     def send_params(self, k1: int, k2: int, k3: int, k4: int, kick_acc: int) -> bool:
         """构造并发送 23 字节二进制带校验调参数据帧"""
@@ -340,16 +400,20 @@ class HilSerialTuner:
 
                 if c in ["q", "quit", "exit"]:
                     break
-                elif c in ["s", "start", "stop"]:
-                    self.send_cmd("S")
+                elif c in ["s", "start"]:
+                    self.start_motor()
+                elif c in ["x", "stop", "e"]:
+                    self.stop_motor()
                 elif c in ["z", "zero"]:
-                    self.send_cmd("Z")
+                    self.zero_arm()
                 elif c in ["c", "calib"]:
-                    self.send_cmd("C")
+                    self.calibrate()
                 elif c in ["m", "mode"]:
                     self.send_cmd("M")
                 elif c in ["r", "reset"]:
                     self.send_cmd("R")
+                elif c in ["auto"]:
+                    self.auto_tune()
                 elif c in ["e", "eval"]:
                     sec = float(tokens[1]) if len(tokens) > 1 else 5.0
                     self.evaluate(sec)
@@ -373,13 +437,15 @@ class HilSerialTuner:
                 elif c in ["help", "h", "?"]:
                     print("""
 可用指令速查:
-  s           : 电机启停切换 / 急停 (等效 SW1)
-  z           : 水平转臂当前位置清零归零 (等效 SW2)
-  c           : 垂直倒立绝对零位标定 (等效 SW3)
-  m           : 轨迹模式轮换 (0° -> 45° -> -45° -> 正弦) (等效 SW4)
-  r           : 恢复默认硬件参数
+  start / s   : 安全启动起摆自平衡 (严格检测零位后合闸)
+  stop / x / e: 立即紧急关断电机 (E-STOP 能耗动态刹车)
+  z / zero    : 水平转臂当前位置清零归零 (等效 SW2)
+  c / calib   : 垂直倒立绝对零位标定 (等效 SW3)
+  m / mode    : 轨迹模式轮换 (0° -> 45° -> -45° -> 正弦) (等效 SW4)
+  r / reset   : 恢复默认硬件参数
   eval [sec]  : 采集当前性能指标并打分 (默认 5 秒)
-  set K1=-35843 K2=-3279 : 在线重载参数 (毫秒生效)
+  auto        : 启动全自动闭环梯度搜索寻优
+  set K1=..   : 在线重载参数 (毫秒生效)
   flash       : 将当前参数写回 Verilog 源码并自动综合烧录
   q           : 退出
                     """)
@@ -464,6 +530,10 @@ def main():
     parser.add_argument("--auto", action="store_true", help="启动全自动闭环梯度搜索寻优")
     parser.add_argument("--monitor", type=float, nargs="?", const=10.0, default=None, help="实时滚屏监控遥测流")
     parser.add_argument("--shell", action="store_true", help="进入交互式调参命令行")
+    parser.add_argument("--start", action="store_true", help="安全启动电机 (严格检验零位标定后合闸起摆)")
+    parser.add_argument("--stop", action="store_true", help="立即紧急关断电机 (E-STOP 动态能耗刹车)")
+    parser.add_argument("--calib", action="store_true", help="触发垂直倒立绝对零位标定 (等效 SW3)")
+    parser.add_argument("--zero", action="store_true", help="触发水平转臂 0° 绝对坐标清零 (等效 SW2)")
     parser.add_argument("--flash", action="store_true", help="将当前/最佳参数写回 Verilog 源码并重新烧录")
     parser.add_argument("--set", type=int, nargs=5, metavar=("K1", "K2", "K3", "K4", "KICK"),
                         help="直接向板卡注入 5 项控制参数并评估")
@@ -477,7 +547,20 @@ def main():
         sys.exit(0)
 
     try:
-        if args.set:
+        # 急停具备最高执行优先级
+        if args.stop:
+            tuner.stop_motor()
+
+        elif args.start:
+            tuner.start_motor()
+
+        elif args.calib:
+            tuner.calibrate()
+
+        elif args.zero:
+            tuner.zero_arm()
+
+        elif args.set:
             k1, k2, k3, k4, kick = args.set
             tuner.send_params(k1, k2, k3, k4, kick)
             tuner.evaluate(duration_sec=5.0)

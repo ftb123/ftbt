@@ -38,6 +38,8 @@ module uart_cmd_rx #(
     output reg                    cmd_sw3_pulse,       // 'C'/'c': 垂直绝对零位标定
     output reg                    cmd_sw4_pulse,       // 'M'/'m': 轨迹模式轮换
     output reg                    cmd_reset_pulse,     // 'R'/'r': 恢复默认参数
+    output reg                    cmd_motor_start_pulse,// 'S'/'s'/'1': 显式启动电机脉冲
+    output reg                    cmd_motor_stop_pulse, // 'E'/'e'/'X'/'x'/'Q'/'q'/'0': 显式急停电机脉冲
 
     // 动态在线调参寄存器输出
     output reg  signed [17:0]     param_k1_18,
@@ -166,29 +168,33 @@ module uart_cmd_rx #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            cmd_sw1_pulse       <= 1'b0;
-            cmd_sw2_pulse       <= 1'b0;
-            cmd_sw3_pulse       <= 1'b0;
-            cmd_sw4_pulse       <= 1'b0;
-            cmd_reset_pulse     <= 1'b0;
-            param_k1_18         <= DEF_K1;
-            param_k2_18         <= DEF_K2;
-            param_k3_18         <= DEF_K3;
-            param_k4_18         <= DEF_K4;
-            param_kick_acc_q16  <= DEF_KICK_ACC_Q16;
-            param_updated_pulse <= 1'b0;
-            pkt_state           <= PKT_IDLE;
-            byte_idx            <= 5'd0;
-            chk_sum             <= 8'd0;
-            timeout_cnt         <= 24'd0;
+            cmd_sw1_pulse         <= 1'b0;
+            cmd_sw2_pulse         <= 1'b0;
+            cmd_sw3_pulse         <= 1'b0;
+            cmd_sw4_pulse         <= 1'b0;
+            cmd_reset_pulse       <= 1'b0;
+            cmd_motor_start_pulse <= 1'b0;
+            cmd_motor_stop_pulse  <= 1'b0;
+            param_k1_18           <= DEF_K1;
+            param_k2_18           <= DEF_K2;
+            param_k3_18           <= DEF_K3;
+            param_k4_18           <= DEF_K4;
+            param_kick_acc_q16    <= DEF_KICK_ACC_Q16;
+            param_updated_pulse   <= 1'b0;
+            pkt_state             <= PKT_IDLE;
+            byte_idx              <= 5'd0;
+            chk_sum               <= 8'd0;
+            timeout_cnt           <= 24'd0;
         end else begin
             // 默认单拍脉冲清零
-            cmd_sw1_pulse       <= 1'b0;
-            cmd_sw2_pulse       <= 1'b0;
-            cmd_sw3_pulse       <= 1'b0;
-            cmd_sw4_pulse       <= 1'b0;
-            cmd_reset_pulse     <= 1'b0;
-            param_updated_pulse <= 1'b0;
+            cmd_sw1_pulse         <= 1'b0;
+            cmd_sw2_pulse         <= 1'b0;
+            cmd_sw3_pulse         <= 1'b0;
+            cmd_sw4_pulse         <= 1'b0;
+            cmd_reset_pulse       <= 1'b0;
+            cmd_motor_start_pulse <= 1'b0;
+            cmd_motor_stop_pulse  <= 1'b0;
+            param_updated_pulse   <= 1'b0;
 
             // 超时计数
             if (pkt_state != PKT_IDLE) begin
@@ -207,15 +213,23 @@ module uart_cmd_rx #(
                 case (pkt_state)
                     PKT_IDLE: begin
                         // 1. 优先判定单字节 ASCII 快捷指令
-                        if (rx_byte == 8'h53 || rx_byte == 8'h73) begin       // 'S' / 's'
-                            cmd_sw1_pulse <= 1'b1;
-                        end else if (rx_byte == 8'h5A || rx_byte == 8'h7A) begin // 'Z' / 'z'
+                        if (rx_byte == 8'h53 || rx_byte == 8'h73) begin          // 'S' / 's' (启停切换/启动)
+                            cmd_sw1_pulse         <= 1'b1;
+                            cmd_motor_start_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h31) begin                     // '1' (显式强制启动)
+                            cmd_motor_start_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h45 || rx_byte == 8'h65 ||    // 'E' / 'e' (Emergency Stop)
+                                   rx_byte == 8'h58 || rx_byte == 8'h78 ||    // 'X' / 'x' (Exit / Stop)
+                                   rx_byte == 8'h51 || rx_byte == 8'h71 ||    // 'Q' / 'q' (Quit / Stop)
+                                   rx_byte == 8'h30) begin                    // '0' (显式停机)
+                            cmd_motor_stop_pulse  <= 1'b1;
+                        end else if (rx_byte == 8'h5A || rx_byte == 8'h7A) begin // 'Z' / 'z' (归零)
                             cmd_sw2_pulse <= 1'b1;
-                        end else if (rx_byte == 8'h43 || rx_byte == 8'h63) begin // 'C' / 'c'
+                        end else if (rx_byte == 8'h43 || rx_byte == 8'h63) begin // 'C' / 'c' (标定)
                             cmd_sw3_pulse <= 1'b1;
-                        end else if (rx_byte == 8'h4D || rx_byte == 8'h6D) begin // 'M' / 'm'
+                        end else if (rx_byte == 8'h4D || rx_byte == 8'h6D) begin // 'M' / 'm' (模式)
                             cmd_sw4_pulse <= 1'b1;
-                        end else if (rx_byte == 8'h52 || rx_byte == 8'h72) begin // 'R' / 'r'
+                        end else if (rx_byte == 8'h52 || rx_byte == 8'h72) begin // 'R' / 'r' (重置参数)
                             param_k1_18        <= DEF_K1;
                             param_k2_18        <= DEF_K2;
                             param_k3_18        <= DEF_K3;

@@ -186,7 +186,8 @@ function Invoke-Program {
     Write-Host "`n=== Gowin Programmer CLI (SRAM Fast Program) ===" -ForegroundColor Cyan
     Write-Host "Device   : GW2A-55C"
     Write-Host "Bitstream: $fs"
-    & $progCli --device GW2A-55C --operation_index 2 --fsFile $fs | Out-Host
+    # 优先指定 GWU2X 下载器 (cable-index 0)
+    & $progCli --device GW2A-55C --operation_index 2 --fsFile $fs --cable-index 0 | Out-Host
     $code = $LASTEXITCODE
     Write-Host "`nprogrammer_cli exit code = $code" -ForegroundColor $(if ($code -eq 0) { 'Green' } else { 'Red' })
     return $code

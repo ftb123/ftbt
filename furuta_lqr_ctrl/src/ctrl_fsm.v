@@ -43,8 +43,8 @@ module ctrl_fsm (
     localparam [1:0] STATE_PROTECT = 2'd3;
 
     // 状态切换阈值 (Q12.16)
-    localparam signed [31:0] BAL_ANG_THRESH = 32'sd16014;   // 14 度 (0.244 rad * 65536, 收窄捕获窗杜绝大角度接杆过饱和跌落)
-    localparam signed [31:0] BAL_OMG_THRESH = 32'sd262144;  // 4.0 rad/s * 65536
+    localparam signed [31:0] BAL_ANG_THRESH = 32'sd9151;    // 8.0 度 (0.1396 rad * 65536, 彻底杜绝 165° 提前切入保持态，确保摆至 172°~180° 顶位)
+    localparam signed [31:0] BAL_OMG_THRESH = 32'sd163840;  // 2.5 rad/s * 65536 (原 4.0 rad/s, 确保摆杆在顶点自然减速时平稳接杆)
     localparam signed [31:0] FALL_THRESH    = 32'sd51472;   // 45 度 (0.785 rad * 65536)
 
     // 绝对值计算

@@ -246,7 +246,7 @@ module j280_hw_top #(
         end
     end
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3184; // 实物真机绝对垂直倒立标定零位 (J280 套件实测最佳值)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd2986; // 实物真机绝对垂直倒立标定零位 (J280 套件实测自然下垂 938 + 2048 = 2986)
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -451,25 +451,36 @@ module j280_hw_top #(
         end
     end
 
+    // 转臂外环控制裕量保护限幅 (Headroom Protection):
+    // 将转臂位置误差限幅至 ±15° (Q16: ±17157)，角速度限幅至 ±1.5 rad/s (Q16: ±98304)
+    // 确保转臂外环任何时刻请求的恢复电压不超过 ±2.5V，无条件为摆杆内环保留 80% 电机动力裕量
+    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd17157; // ±15.0° (0.2618 rad * 65536)
+    localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd98304; // ±1.5 rad/s (1.5 * 65536)
+
+    wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :
+                                           ((alpha_err_q16 < -ARM_ERR_SAT_Q16) ? -ARM_ERR_SAT_Q16 : alpha_err_q16);
+    wire signed [31:0] dalpha_err_clamped = (dalpha_err_q16 > ARM_VEL_SAT_Q16) ? ARM_VEL_SAT_Q16 :
+                                            ((dalpha_err_q16 < -ARM_VEL_SAT_Q16) ? -ARM_VEL_SAT_Q16 : dalpha_err_q16);
+
     reg signed [31:0] lqr_alpha_err_q16;
     reg signed [31:0] lqr_dalpha_err_q16;
     always @(*) begin
         case (catch_cnt[9:8])
             2'b00: begin // 0 ~ 255 ms: 25% 位置误差与速度阻尼接入，100% 算力保障摆杆垂直稳定
-                lqr_alpha_err_q16  = alpha_err_q16 >>> 2;
-                lqr_dalpha_err_q16 = dalpha_err_q16 >>> 2;
+                lqr_alpha_err_q16  = alpha_err_clamped >>> 2;
+                lqr_dalpha_err_q16 = dalpha_err_clamped >>> 2;
             end
             2'b01: begin // 256 ~ 511 ms: 50% 位置误差与速度阻尼接入
-                lqr_alpha_err_q16  = alpha_err_q16 >>> 1;
-                lqr_dalpha_err_q16 = dalpha_err_q16 >>> 1;
+                lqr_alpha_err_q16  = alpha_err_clamped >>> 1;
+                lqr_dalpha_err_q16 = dalpha_err_clamped >>> 1;
             end
             2'b10: begin // 512 ~ 767 ms: 75% 位置误差与速度阻尼接入
-                lqr_alpha_err_q16  = (alpha_err_q16 >>> 1) + (alpha_err_q16 >>> 2);
-                lqr_dalpha_err_q16 = (dalpha_err_q16 >>> 1) + (dalpha_err_q16 >>> 2);
+                lqr_alpha_err_q16  = (alpha_err_clamped >>> 1) + (alpha_err_clamped >>> 2);
+                lqr_dalpha_err_q16 = (dalpha_err_clamped >>> 1) + (dalpha_err_clamped >>> 2);
             end
             default: begin // >= 768 ms: 100% 刚度与阻尼
-                lqr_alpha_err_q16  = alpha_err_q16;
-                lqr_dalpha_err_q16 = dalpha_err_q16;
+                lqr_alpha_err_q16  = alpha_err_clamped;
+                lqr_dalpha_err_q16 = dalpha_err_clamped;
             end
         endcase
     end

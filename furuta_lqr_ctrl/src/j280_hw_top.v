@@ -246,7 +246,7 @@ module j280_hw_top #(
         end
     end
 
-    parameter [11:0] DEF_ZERO_OFFSET = 12'd3184; // 实物真机绝对垂直倒立标定零位 (J280 套件实测最佳值)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3184; // 实物真机绝对垂直倒立标定零位 (J280 套件实测最佳值)
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin

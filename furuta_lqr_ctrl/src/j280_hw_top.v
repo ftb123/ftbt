@@ -246,7 +246,7 @@ module j280_hw_top #(
         end
     end
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3228; // 实物真机绝对垂直倒立平衡点 (严密代数回归解算之 0 漂移黄金中位)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3216; // 实物真机绝对垂直倒立平衡点 (大样本实测摆杆真实重心物理零点)
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -255,11 +255,11 @@ module j280_hw_top #(
         end else if (sw3_trigger && adc_has_sampled) begin
             // SW3 智能零位自适应标定:
             // 1. 若摆杆处于自然悬垂态 (ADC < 1800 或 ADC > 3900):
-            //    利用重力铅垂线基准，自动 +2312 映射至绝对垂直倒立顶位 (916 + 2312 = 3228，消除人手扶直倾斜误差)
+            //    利用重力铅垂线基准，自动 +2300 映射至绝对垂直倒立顶位 (916 + 2300 = 3216，消除人手扶直倾斜误差)
             // 2. 若摆杆已处于倒立平衡区 (1800 <= ADC <= 3900，如实物扶直或 ModelSim 仿真 2048 注入):
             //    直接锁存当前采样值作为绝对倒立零位 (严格兼容 ModelSim 自动化回归判据)
             if (raw_adc_data < 12'd1800 || raw_adc_data > 12'd3900) begin
-                zero_offset_reg <= raw_adc_data + 12'd2312;
+                zero_offset_reg <= raw_adc_data + 12'd2300;
             end else begin
                 zero_offset_reg <= raw_adc_data;
             end
@@ -379,14 +379,19 @@ module j280_hw_top #(
     wire               lqr_calc_done;
 
     // -------------------------------------------------------------------------
-    // 10. LQI 转臂位置积分器 (D2 积分分离与 E4 无除法防饱和累加)
+    // 10. LQI 转臂位置积分器 (恢复带抗饱和 Freeze Anti-Windup 的条件积分)
     // -------------------------------------------------------------------------
-    localparam signed [31:0] INT_LIMIT_Q16      = 32'sd16384;      // 饱和限幅: ±0.25 rad
-    localparam signed [31:0] INT_ACCUM_LIMIT    = 32'sd16393000;   // 累加器上限
-    localparam signed [31:0] INT_ERR_THRESH_Q16 = 32'sd11438;      // 积分分离窗口: ±10.0° (对标 Python 黄金模型，自适应消除稳态静差与机械零点偏差)
+    localparam signed [31:0] INT_LIMIT_Q16        = 32'sd32768;      // 饱和限幅: ±0.50 rad (对应 K5*0.50=2.0V ~166 PWM，提供充沛积分回拉力且杜绝过冲)
+    localparam signed [31:0] INT_ACCUM_LIMIT      = 32'sd32786000;   // 累加器上限 (对应 ±0.50 rad 饱和量)
+    localparam signed [31:0] INT_THETA_THRESH_Q16 = 32'sd6863;       // 摆杆高精度自平衡核心区门限: ±6.0° (0.1047 rad * 65536)
     reg signed [31:0] alpha_int_accum;
 
-    wire int_accum_en = lqr_en && (alpha_err_q16 > -INT_ERR_THRESH_Q16) && (alpha_err_q16 < INT_ERR_THRESH_Q16);
+    // 恢复带抗饱和的条件 LQI 积分:
+    // 彻底废除按转臂误差截断积分的死穴，改为根据【摆杆直立稳定度】作为条件接入积分。
+    // 当摆杆处于高精度自平衡核心区 (|theta_err_q16| < 6.0°) 且处于 lqr_en 状态时开启累加；
+    // 当摆杆由于外力扰动偏角超过 6.0° 时保持冻结 (Freeze Anti-Windup)，杜绝大幅抖动期积分恶性饱和；
+    // 仅在停机、跌落脱离平衡态、重新捕获切入瞬间或超限时清零积分。
+    wire int_accum_en = lqr_en && (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16);
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -402,7 +407,7 @@ module j280_hw_top #(
                 else
                     alpha_int_accum <= alpha_int_accum + alpha_err_q16;
             end else begin
-                alpha_int_accum <= alpha_int_accum;
+                alpha_int_accum <= alpha_int_accum; // 冻结累加值 (Freeze Anti-Windup)
             end
         end
     end
@@ -452,10 +457,11 @@ module j280_hw_top #(
     end
 
     // 转臂外环控制裕量保护限幅 (Headroom Protection):
-    // 将转臂位置误差限幅至 ±18° (Q16: ±20588)，角速度限幅至 ±2.0 rad/s (Q16: ±131072)
-    // 确保转臂外环任何时刻请求的恢复电压不超过 ±2.0V，无条件为摆杆内环保留 80% 以上电机动力裕量
-    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd20588;  // ±18.0° (0.3142 rad * 65536)
-    localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd131072; // ±2.0 rad/s (2.0 * 65536)
+    // 放宽转臂位置误差限幅至 ±45.0° (Q16: ±51472)，角速度限幅至 ±3.5 rad/s (Q16: ±229376)
+    // 允许外环在转臂偏离时提供高达约 2.75V (~230 PWM) 的反向拉回动力与更强的速度阻尼制动，
+    // 外环即便拉满，摆杆内环仍拥有 >= 600 PWM (60% 以上) 的绝对防倾倒支配权
+    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd51472;  // ±45.0° (0.7854 rad * 65536)
+    localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
 
     wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :
                                            ((alpha_err_q16 < -ARM_ERR_SAT_Q16) ? -ARM_ERR_SAT_Q16 : alpha_err_q16);

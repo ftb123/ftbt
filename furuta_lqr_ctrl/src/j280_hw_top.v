@@ -246,10 +246,12 @@ module j280_hw_top #(
         end
     end
 
+    parameter [11:0] DEF_ZERO_OFFSET = 12'd3184; // 实物真机绝对垂直倒立标定零位 (J280 套件实测最佳值)
+
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
-            zero_offset_reg <= 12'd2048; // 默认初始中位 2048
-            zero_calibrated <= 1'b0;
+            zero_offset_reg <= DEF_ZERO_OFFSET;
+            zero_calibrated <= 1'b1;
         end else if (sw3_trigger && adc_has_sampled) begin
             // SW3 智能零位自适应标定:
             // 1. 若摆杆处于自然悬垂态 (ADC < 1800 或 ADC > 3900):

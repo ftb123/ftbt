@@ -417,44 +417,9 @@ module j280_hw_top #(
     wire signed [33:0] int_x131 = (accum_ext <<< 7) + (accum_ext <<< 1) + accum_ext;
     wire signed [33:0] int_rounded = int_x131 + 34'sd65536;
     wire signed [31:0] alpha_int_scaled = int_rounded >>> 17;
-    wire signed [31:0] alpha_int_clamped = (alpha_int_scaled > INT_LIMIT_Q16)  ? INT_LIMIT_Q16 :
-                                           ((alpha_int_scaled < -INT_LIMIT_Q16) ? -INT_LIMIT_Q16 :
-                                           alpha_int_scaled);
-
-    // 拍 1: 锁存寄存 alpha_int_q16，切断累加器长组合路径
-    reg signed [31:0] alpha_int_q16;
-    always @(posedge clk_50m or negedge rst_n) begin
-        if (!rst_n)
-            alpha_int_q16 <= 32'sd0;
-        else
-            alpha_int_q16 <= alpha_int_clamped;
-    end
-
-    // -------------------------------------------------------------------------
-    // 10b. 姿态修偏 (Tilt-Trim) 解耦计算 (方案 B):
-    // 物理本质: 在非最小相位倒立摆系统中，为消除转臂稳态位置漂移，不直接向电机注入硬碰硬的
-    // 积分力矩，而是将转臂位置积分量转换为摆杆目标倾角参考修偏量 theta_trim。
-    // 当转臂漂移 (alpha > 0, alpha_int > 0) 时，让摆杆设定点微倾 (theta_ref = -theta_trim < 0)，
-    // 刚性内环主动跟踪该微小倾斜，利用重力自身产生的反向达朗贝尔加速度优雅刹停转臂，消除静差！
-    // K_trim = 0.05 (18'sd3276 in Q16): 1.0 rad 对应 2.8°，满积分 0.5 rad 时修偏 1.43°；
-    // 增加硬件安全钳位: 严格限幅在 safe 门限 ±2.0° (32'sd2287) 以内，确保摆杆绝不翻倒。
-    // -------------------------------------------------------------------------
-    localparam signed [31:0] THETA_TRIM_SAFE_LIMIT_Q16 = 32'sd2287; // ±2.0° (0.0349 rad * 65536)
-    wire signed [49:0] theta_trim_full    = $signed(alpha_int_q16) * 18'sd3276;
-    wire signed [33:0] theta_trim_shifted = theta_trim_full >>> 16;
-    wire signed [31:0] theta_trim_raw     = theta_trim_shifted[31:0];
-    wire signed [31:0] theta_trim_clamped = (theta_trim_raw > THETA_TRIM_SAFE_LIMIT_Q16)  ? THETA_TRIM_SAFE_LIMIT_Q16 :
-                                            ((theta_trim_raw < -THETA_TRIM_SAFE_LIMIT_Q16) ? -THETA_TRIM_SAFE_LIMIT_Q16 :
-                                            theta_trim_raw);
-
-    // 拍 2: 锁存寄存 theta_trim_q16，彻底切断乘法器到 LQR 输入的组合路径 (Fmax 突破 60MHz)
-    reg signed [31:0] theta_trim_q16;
-    always @(posedge clk_50m or negedge rst_n) begin
-        if (!rst_n)
-            theta_trim_q16 <= 32'sd0;
-        else
-            theta_trim_q16 <= theta_trim_clamped;
-    end
+    wire signed [31:0] alpha_int_q16 = (alpha_int_scaled > INT_LIMIT_Q16)  ? INT_LIMIT_Q16 :
+                                       ((alpha_int_scaled < -INT_LIMIT_Q16) ? -INT_LIMIT_Q16 :
+                                       alpha_int_scaled);
 
     // -------------------------------------------------------------------------
     // 11. 例化: 起摆能量泵控制器 (P1 / F1 / F2 / F3 / F4)
@@ -523,11 +488,6 @@ module j280_hw_top #(
         endcase
     end
 
-    // 构造进入 LQR 计算核的摆杆综合误差 (姿态修偏解耦闭环):
-    // 物理机理: 当转臂顺时针漂移 (alpha > 0, theta_trim > 0) 时，叠加正向偏角促使基座前推将摆杆推向微后仰 (-theta)，
-    // 摆杆后仰后重力自然产生反向达朗贝尔加速度优雅刹停转臂，消除单向加速自转并实现原点悬停
-    wire signed [31:0] lqr_theta_err_q16 = theta_err_q16 + theta_trim_q16;
-
     furuta_lqr_ctrl u_lqr_core (
         .clk        (clk_50m),
         .rst_n      (rst_n),
@@ -536,11 +496,11 @@ module j280_hw_top #(
         .k2_in      (param_k2_18),
         .k3_in      (param_k3_18),
         .k4_in      (param_k4_18),
-        .theta_err  (lqr_theta_err_q16),
+        .theta_err  (theta_err_q16),
         .dtheta     (dtheta_q16),
         .alpha_err  (lqr_alpha_err_q16),
         .dalpha     (lqr_dalpha_err_q16),
-        .alpha_int  (32'sd0),              // 积分作用 100% 优雅转为姿态修偏，消除外环与内环电机的硬力矩死锁
+        .alpha_int  (alpha_int_q16),
         .pwm_duty   (lqr_pwm_duty),
         .calc_done  (lqr_calc_done)
     );

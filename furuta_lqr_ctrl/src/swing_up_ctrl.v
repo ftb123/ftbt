@@ -145,8 +145,9 @@ module swing_up_ctrl #(
     wire signed [47:0] e_pot_shift      = e_pot_mult >>> 14;
     wire signed [31:0] e_pot_q16        = e_pot_shift[31:0];
 
+    localparam signed [31:0] E_TARGET_MARGIN_Q16 = 32'sd450; // 克服轴承与电位器摩擦耗能裕量 (+5% 机械能储备，确保摆杆冲至顶点)
     wire signed [31:0] e_total_q16      = e_kin_q16 + e_pot_q16;
-    wire               e_deficit_calc   = (e_total_q16 < 32'sd0);
+    wire               e_deficit_calc   = (e_total_q16 < E_TARGET_MARGIN_Q16);
 
     // 3. 方向因子: dtheta * cos(theta)
     wire signed [47:0] dth_cos_mult     = $signed(dtheta_s0) * $signed(cos_q14_s0);

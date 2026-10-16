@@ -21,6 +21,7 @@ module traj_gen #(
     input  wire                   calc_en,          // 1ms 控制节拍脉冲
     input  wire                   sync_phase,       // 切入平衡瞬间相位同步脉冲 (F8)
     input  wire [1:0]             mode_sel,         // 模式选择
+    input  wire signed [31:0]     alpha_catch_q16,  // 捕获时刻当前实际转臂角度 (Q12.16)
 
     output reg  signed [31:0]     alpha_ref_q16,    // 目标位置参考 (rad, Q12.16)
     output reg  signed [31:0]     dalpha_ref_q16    // 目标速度前馈 (rad/s, Q12.16)
@@ -55,6 +56,8 @@ module traj_gen #(
     reg        stage1_valid;
     reg        sine_phase_active;
     reg signed [31:0] ramp_pos_q16;
+    reg [11:0]        settle_cnt;
+    reg signed [31:0] captured_alpha_q16;
 
     // 映射至 128 点全周期正弦查找表索引: idx = (time_cnt_5s * 128) / 5000
     // 采用无除法计算: 128 / 5000 = 16 / 625 = 0.0256
@@ -63,17 +66,24 @@ module traj_gen #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            time_cnt_5s       <= 13'd0;
-            lut_idx_r         <= 7'd0;
-            mode_sel_r        <= 2'd0;
-            stage1_valid      <= 1'b0;
-            sine_phase_active <= 1'b0;
+            time_cnt_5s        <= 13'd0;
+            lut_idx_r          <= 7'd0;
+            mode_sel_r         <= 2'd0;
+            stage1_valid       <= 1'b0;
+            sine_phase_active  <= 1'b0;
+            captured_alpha_q16 <= 32'sd0;
+            settle_cnt         <= 12'd2000;
         end else if (sync_phase) begin
             // F8 优化: 平衡捕获瞬间精确复位正弦相位，杜绝相位跳跃突变
-            time_cnt_5s       <= 13'd0;
-            lut_idx_r         <= 7'd0;
-            sine_phase_active <= 1'b0;
+            time_cnt_5s        <= 13'd0;
+            lut_idx_r          <= 7'd0;
+            sine_phase_active  <= 1'b0;
+            captured_alpha_q16 <= alpha_catch_q16;
+            settle_cnt         <= 12'd0;
         end else if (calc_en) begin
+            if (settle_cnt < 12'd2000) begin
+                settle_cnt <= settle_cnt + 12'd1;
+            end
             if (mode_sel != 2'b11) begin
                 time_cnt_5s       <= 13'd0;
                 lut_idx_r         <= 7'd0;
@@ -259,10 +269,10 @@ module traj_gen #(
     reg signed [31:0] target_setpoint;
     always @(*) begin
         case (mode_sel_r)
-            2'b00: target_setpoint = 32'sd0;
-            2'b01: target_setpoint = POS_45DEG_Q16;
-            2'b10: target_setpoint = NEG_45DEG_Q16;
-            default: target_setpoint = 32'sd0;
+            2'b00:   target_setpoint = captured_alpha_q16; // 模式0 (基础自立): 保持在捕获位置自平衡，杜绝归零横向牵引力冲倒摆杆
+            2'b01:   target_setpoint = POS_45DEG_Q16;     // 模式1 (定点伺服): 平滑伺服至 +45°
+            2'b10:   target_setpoint = NEG_45DEG_Q16;     // 模式2 (定点伺服): 平滑伺服至 -45°
+            default: target_setpoint = captured_alpha_q16;
         endcase
     end
 
@@ -275,6 +285,12 @@ module traj_gen #(
             ramp_vel_q16   <= 32'sd0;
             vel_decay_cnt  <= 2'd0;
             alpha_ref_q16  <= 32'sd0;
+            dalpha_ref_q16 <= 32'sd0;
+        end else if (sync_phase) begin
+            ramp_pos_q16   <= alpha_catch_q16;
+            ramp_vel_q16   <= 32'sd0;
+            vel_decay_cnt  <= 2'd0;
+            alpha_ref_q16  <= alpha_catch_q16;
             dalpha_ref_q16 <= 32'sd0;
         end else if (stage1_valid) begin
             if (mode_sel_r == 2'b11 && sine_phase_active) begin

@@ -239,9 +239,12 @@ module swing_up_ctrl #(
 
     // 泵入加速度: a_pump = - A_max * tanh(20*dth*cos) = x_neg ? (MAX_ACC * tanh_abs) : (- MAX_ACC * tanh_abs)
     // 默认 MAX_ACC_PUMP=30 时使用移位减法 (32 - 2 = 30) 避免消耗乘法器 (修复 B5)
+    // 当 MAX_ACC_PUMP=45 时使用移位加法 (32 + 8 + 4 + 1 = 45) 零 DSP 消耗
     wire signed [31:0] pump_mag         = (MAX_ACC_PUMP == 30) ?
                                           ((tanh_abs_q16 <<< 5) - (tanh_abs_q16 <<< 1)) :
-                                          (tanh_abs_q16 * MAX_ACC_PUMP);
+                                          ((MAX_ACC_PUMP == 45) ?
+                                          ((tanh_abs_q16 <<< 5) + (tanh_abs_q16 <<< 3) + (tanh_abs_q16 <<< 2) + tanh_abs_q16) :
+                                          (tanh_abs_q16 * MAX_ACC_PUMP));
     wire signed [31:0] pump_acc_q16     = x_neg_r2 ? pump_mag : (-pump_mag);
 
     // F2: 机械能门控

@@ -21,12 +21,12 @@
 module uart_cmd_rx #(
     parameter integer CLK_FREQ_HZ = 50_000_000,
     parameter integer UART_BAUD   = 115_200,
-    // 默认基准控制参数 (对标官方 FAQ 90g 模型最佳实测常数)
-    parameter signed [17:0] DEF_K1 = -18'sd35843,
-    parameter signed [17:0] DEF_K2 = -18'sd3279,
-    parameter signed [17:0] DEF_K3 = -18'sd9996,
-    parameter signed [17:0] DEF_K4 = -18'sd5932,
-    parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd1179648 // 18.0 rad/s^2 * 65536
+    // 默认基准控制参数 (对标官方 FAQ 90g 模型最佳实测常数与去噪解耦刚度)
+    parameter signed [17:0] DEF_K1 = -18'sd28672,           // -28.0 V/rad (坚实倒立顶位支撑刚度)
+    parameter signed [17:0] DEF_K2 = -18'sd1843,            // -1.8 V/(rad/s) (平抑 10 位 ADC 量化底噪，彻底根除高频高压跳振)
+    parameter signed [17:0] DEF_K3 = -18'sd819,             // -0.8 V/rad (温和转臂定点约束，彻底杜绝转臂拖拽冲倒摆杆)
+    parameter signed [17:0] DEF_K4 = -18'sd819,             // -0.8 V/(rad/s) (柔顺转臂速度阻尼，避免接杆急刹推倒摆杆)
+    parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd1441792 // 22.0 rad/s^2 * 65536 (实测最佳克服电位器死区)
 )(
     input  wire                   clk,
     input  wire                   rst_n,

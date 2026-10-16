@@ -24,7 +24,7 @@ module j280_hw_top #(
     parameter integer CLK_FREQ_HZ           = 50_000_000,          // 系统时钟频率
     parameter integer TIMER_1MS_LIMIT       = 50_000_000 / 1000,   // 1ms 控制节拍分频上限
     parameter integer CALIB_DEBOUNCE_CYCLES = 1_000_000,           // 标定按键消抖阈值 (20ms)
-    parameter signed [31:0] ARM_SOFT_LIMIT_Q16 = 32'sd823548,      // 转臂软限位阈值 (默认 ±2 圈)
+    parameter signed [31:0] ARM_SOFT_LIMIT_Q16 = 32'sd1647096,     // 转臂软限位阈值 (宽限至 ±4 圈 = ±1440°，充足保障倒立平衡裕量)
     parameter integer ADC_WIDTH            = 10                    // ADC 输入位宽 (硬件 3PA1030 默认为 10 位; TB/HIL 可配 12 位)
 )(
     // 系统时钟与复位
@@ -345,13 +345,14 @@ module j280_hw_top #(
         .CLK_FREQ_HZ(50_000_000),
         .UPDATE_HZ  (1000)
     ) u_traj_gen (
-        .clk          (clk_50m),
-        .rst_n        (rst_n),
-        .calc_en      (sample_done),
-        .sync_phase   (traj_sync_pulse),    // 平衡切入瞬间复位正弦相位
-        .mode_sel     (traj_mode),
-        .alpha_ref_q16(alpha_ref_q16),
-        .dalpha_ref_q16(dalpha_ref_q16)
+        .clk            (clk_50m),
+        .rst_n          (rst_n),
+        .calc_en        (sample_done),
+        .sync_phase     (traj_sync_pulse),    // 平衡切入瞬间复位正弦相位并锁存捕获角
+        .mode_sel       (traj_mode),
+        .alpha_catch_q16(alpha_rad_q16),      // 捕获时刻当前实际转臂角度
+        .alpha_ref_q16  (alpha_ref_q16),
+        .dalpha_ref_q16 (dalpha_ref_q16)
     );
 
     // 状态误差解算 (引入轨迹位置与速度前馈偏差)
@@ -380,7 +381,7 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     localparam signed [31:0] INT_LIMIT_Q16      = 32'sd16384;      // 饱和限幅: ±0.25 rad
     localparam signed [31:0] INT_ACCUM_LIMIT    = 32'sd16393000;   // 累加器上限
-    localparam signed [31:0] INT_ERR_THRESH_Q16 = 32'sd1258;       // 积分分离窗口: ±1.1°
+    localparam signed [31:0] INT_ERR_THRESH_Q16 = 32'sd11438;      // 积分分离窗口: ±10.0° (对标 Python 黄金模型，自适应消除稳态静差与机械零点偏差)
     reg signed [31:0] alpha_int_accum;
 
     wire int_accum_en = lqr_en && (alpha_err_q16 > -INT_ERR_THRESH_Q16) && (alpha_err_q16 < INT_ERR_THRESH_Q16);
@@ -416,7 +417,10 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     // 11. 例化: 起摆能量泵控制器 (P1 / F1 / F2 / F3 / F4)
     // -------------------------------------------------------------------------
-    swing_up_ctrl u_swing_ctrl (
+    swing_up_ctrl #(
+        .MAX_ACC_PUMP (45),
+        .VOLT_TO_PWM_K(18)
+    ) u_swing_ctrl (
         .clk             (clk_50m),
         .rst_n           (rst_n),
         .calc_en         (sample_done),
@@ -446,12 +450,25 @@ module j280_hw_top #(
     end
 
     reg signed [31:0] lqr_alpha_err_q16;
+    reg signed [31:0] lqr_dalpha_err_q16;
     always @(*) begin
         case (catch_cnt[9:8])
-            2'b00:   lqr_alpha_err_q16 = alpha_err_q16 >>> 2;                                // 0 ~ 255 ms: 25%
-            2'b01:   lqr_alpha_err_q16 = alpha_err_q16 >>> 1;                                // 256 ~ 511 ms: 50%
-            2'b10:   lqr_alpha_err_q16 = (alpha_err_q16 >>> 1) + (alpha_err_q16 >>> 2);      // 512 ~ 767 ms: 75%
-            default: lqr_alpha_err_q16 = alpha_err_q16;                                      // >= 768 ms: 100%
+            2'b00: begin // 0 ~ 255 ms: 25% 位置误差与速度阻尼接入，100% 算力保障摆杆垂直稳定
+                lqr_alpha_err_q16  = alpha_err_q16 >>> 2;
+                lqr_dalpha_err_q16 = dalpha_err_q16 >>> 2;
+            end
+            2'b01: begin // 256 ~ 511 ms: 50% 位置误差与速度阻尼接入
+                lqr_alpha_err_q16  = alpha_err_q16 >>> 1;
+                lqr_dalpha_err_q16 = dalpha_err_q16 >>> 1;
+            end
+            2'b10: begin // 512 ~ 767 ms: 75% 位置误差与速度阻尼接入
+                lqr_alpha_err_q16  = (alpha_err_q16 >>> 1) + (alpha_err_q16 >>> 2);
+                lqr_dalpha_err_q16 = (dalpha_err_q16 >>> 1) + (dalpha_err_q16 >>> 2);
+            end
+            default: begin // >= 768 ms: 100% 刚度与阻尼
+                lqr_alpha_err_q16  = alpha_err_q16;
+                lqr_dalpha_err_q16 = dalpha_err_q16;
+            end
         endcase
     end
 
@@ -466,7 +483,7 @@ module j280_hw_top #(
         .theta_err  (theta_err_q16),
         .dtheta     (dtheta_q16),
         .alpha_err  (lqr_alpha_err_q16),
-        .dalpha     (dalpha_err_q16),
+        .dalpha     (lqr_dalpha_err_q16),
         .alpha_int  (alpha_int_q16),
         .pwm_duty   (lqr_pwm_duty),
         .calc_done  (lqr_calc_done)

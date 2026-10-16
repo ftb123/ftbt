@@ -19,6 +19,7 @@ import sys
 import os
 import time
 import re
+import json
 import struct
 import argparse
 import subprocess
@@ -261,7 +262,7 @@ class HilSerialTuner:
                 )
         return None
 
-    def evaluate(self, duration_sec: float = 6.0, verbose: bool = True, auto_start: bool = True) -> Dict[str, float]:
+    def evaluate(self, duration_sec: float = 5.0, verbose: bool = True, auto_start: bool = True, auto_stop: bool = True, log_csv: Optional[str] = None) -> Dict[str, float]:
         """在当前参数下采集遥测数据并计算多维度性能指标与综合评分"""
         if not self.ser or not self.ser.is_open:
             return {"score": 999.0, "status": "no_serial"}
@@ -269,23 +270,39 @@ class HilSerialTuner:
         if auto_start:
             chk_frame = self.read_frame(timeout_sec=0.5)
             if chk_frame and not chk_frame.motor_en:
-                print("[EVAL] 检测到电机未启动，正在自动合闸起摆...")
+                if verbose:
+                    print("[EVAL] 检测到电机未启动，正在自动合闸起摆...")
                 self.start_motor()
                 time.sleep(1.0)
 
-        print(f"\n[EVAL] 开始闭环性能评测 (采样时长: {duration_sec:.1f}s)...")
+        if verbose:
+            print(f"\n[EVAL] 开始闭环性能评测 (设定运行时长: {duration_sec:.1f}s，到期自动刹停)...")
         frames: List[TelemetryFrame] = []
         t_start = time.time()
         t_end = t_start + duration_sec
 
-        while time.time() < t_end:
-            frame = self.read_frame(timeout_sec=0.2)
-            if frame:
-                frames.append(frame)
+        try:
+            while time.time() < t_end:
+                frame = self.read_frame(timeout_sec=0.2)
+                if frame:
+                    frames.append(frame)
+        finally:
+            if auto_stop:
+                if verbose:
+                    print(f"[SAFETY] 达到设定的运行评估时长 ({duration_sec:.1f}s)，立即自动关断电机动态刹车！")
+                self.stop_motor()
 
         if not frames:
-            print("[EVAL] 未接收到任何遥测帧，请确认板卡供电及串口波特率 (115200)！")
+            if verbose:
+                print("[EVAL] 未接收到任何遥测帧，请确认板卡供电及串口波特率 (115200)！")
             return {"score": 999.0, "status": "no_data"}
+
+        if log_csv:
+            os.makedirs(os.path.dirname(os.path.abspath(log_csv)), exist_ok=True)
+            with open(log_csv, "w", encoding="utf-8") as f:
+                f.write("timestamp,state,motor_en,calib_done,soft_limit,key_mask,raw_adc,zero_offset,theta_deg,alpha_deg,pulse_cnt,pwm_duty\n")
+                for frm in frames:
+                    f.write(f"{frm.timestamp:.4f},{frm.state},{frm.motor_en},{frm.calib_done},{frm.soft_limit},{frm.key_mask},{frm.raw_adc},{frm.zero_offset},{frm.theta_deg},{frm.alpha_deg},{frm.pulse_cnt},{frm.pwm_duty}\n")
 
         # 统计分析
         bal_frames = [f for f in frames if f.is_balanced]
@@ -293,7 +310,8 @@ class HilSerialTuner:
 
         min_abs_th = min(abs(f.theta_deg) for f in frames)
         if bal_ratio < 0.2:
-            print(f"[EVAL] 提示: 尚未稳定进入倒立平衡态 (平衡帧占比: {bal_ratio*100:.1f}%, 摆杆最高接近倒立点偏角: {min_abs_th}°)")
+            if verbose:
+                print(f"[EVAL] 提示: 尚未稳定进入倒立平衡态 (平衡帧占比: {bal_ratio*100:.1f}%, 摆杆最高接近倒立点偏角: {min_abs_th}°)")
             return {
                 "score": 400.0 + min_abs_th * 3.0 + (1.0 - bal_ratio) * 100.0,
                 "bal_ratio": bal_ratio,
@@ -301,7 +319,8 @@ class HilSerialTuner:
                 "th_rms": 99.0,
                 "al_err": 99.0,
                 "pwm_chatter": 99.0,
-                "status": "unbalanced"
+                "status": "unbalanced",
+                "log_file": log_csv
             }
 
         # 计算倒立平衡态的核心指标
@@ -331,7 +350,8 @@ class HilSerialTuner:
             "al_max": al_max,
             "pwm_chatter": pwm_chatter,
             "samples": len(frames),
-            "status": "success"
+            "status": "success",
+            "log_file": log_csv
         }
 
         if verbose:
@@ -512,18 +532,21 @@ def flash_parameters_to_fpga(params: Dict[str, int]) -> bool:
     print(f"\n[FLASH] 准备将最优参数固化至 Verilog 源码...")
     print(f"  -> K1={params['K1']}, K2={params['K2']}, K3={params['K3']}, K4={params['K4']}, KICK={params['KICK']}")
 
-    # 更新 furuta_lqr_ctrl.v 默认参数注释与默认寄存器值
-    if os.path.exists(rtl_file):
-        with open(rtl_file, "r", encoding="utf-8") as f:
+    # 更新 uart_cmd_rx.v 默认控制与起摆参数
+    cmd_file = os.path.join(base_dir, "furuta_lqr_ctrl", "src", "uart_cmd_rx.v")
+    if os.path.exists(cmd_file):
+        with open(cmd_file, "r", encoding="utf-8") as f:
             content = f.read()
         # 替换默认常量定义
         content = re.sub(r"DEF_K1\s*=\s*-?18'sd\d+", f"DEF_K1 = -18'sd{abs(params['K1'])}", content)
         content = re.sub(r"DEF_K2\s*=\s*-?18'sd\d+", f"DEF_K2 = -18'sd{abs(params['K2'])}", content)
         content = re.sub(r"DEF_K3\s*=\s*-?18'sd\d+", f"DEF_K3 = -18'sd{abs(params['K3'])}", content)
         content = re.sub(r"DEF_K4\s*=\s*-?18'sd\d+", f"DEF_K4 = -18'sd{abs(params['K4'])}", content)
-        with open(rtl_file, "w", encoding="utf-8") as f:
+        if "KICK" in params:
+            content = re.sub(r"DEF_KICK_ACC_Q16\s*=\s*32'sd\d+", f"DEF_KICK_ACC_Q16 = 32'sd{params['KICK']}", content)
+        with open(cmd_file, "w", encoding="utf-8") as f:
             f.write(content)
-        print(f"[FLASH] 成功更新 {rtl_file}")
+        print(f"[FLASH] 成功更新 {cmd_file}")
 
     # 调用 eda.ps1 重新构建并烧录
     eda_ps1 = os.path.join(base_dir, "furuta_lqr_ctrl", "eda.ps1")
@@ -566,16 +589,28 @@ def main():
     parser.add_argument("--flash", action="store_true", help="将当前/最佳参数写回 Verilog 源码并重新烧录")
     parser.add_argument("--set", type=int, nargs=5, metavar=("K1", "K2", "K3", "K4", "KICK"),
                         help="直接向板卡注入 5 项控制参数并评估")
+    parser.add_argument("--save-csv", type=str, default=None, help="保存遥测帧至指定的 CSV 文件")
+    parser.add_argument("--silent", action="store_true", help="静默模式，只在标准输出打印紧凑 JSON 结果，防止终端上下文污染")
+    parser.add_argument("--reset-arm", action="store_true", help="评测前先下发 Z 指令清零转臂编码器软限位计数")
+    parser.add_argument("--no-start", action="store_true", help="不自动合闸起摆")
+    parser.add_argument("--duration", type=float, default=5.0, help="单次测试运行时间(秒)，到期后立即自动急停刹车 (默认: 5.0s)")
 
     args = parser.parse_args()
     tuner = HilSerialTuner(port=args.port, baud=args.baud)
 
     if not tuner.connect():
         # 如果未插入板卡，提示离线演示或退出
-        print("\n[HINT] 提示: 若板卡暂未插上电脑，调参引擎支持在板卡插入后全自动建立连接。")
+        if not args.silent:
+            print("\n[HINT] 提示: 若板卡暂未插上电脑，调参引擎支持在板卡插入后全自动建立连接。")
+        else:
+            print(json.dumps({"status": "no_serial", "score": 999.0}))
         sys.exit(0)
 
     try:
+        if args.reset_arm:
+            tuner.zero_arm()
+            time.sleep(0.1)
+
         # 急停具备最高执行优先级
         if args.stop:
             tuner.stop_motor()
@@ -592,11 +627,18 @@ def main():
         elif args.set:
             k1, k2, k3, k4, kick = args.set
             tuner.send_params(k1, k2, k3, k4, kick)
-            tuner.start_motor()
-            tuner.evaluate(duration_sec=8.0)
+            if not args.no_start:
+                tuner.start_motor()
+            run_dur = args.duration if args.duration else 5.0
+            metrics = tuner.evaluate(duration_sec=run_dur, verbose=not args.silent, auto_start=not args.no_start, auto_stop=True, log_csv=args.save_csv)
+            if args.silent:
+                print(json.dumps(metrics, ensure_ascii=False))
 
         elif args.eval is not None:
-            tuner.evaluate(duration_sec=args.eval)
+            eval_dur = args.eval if (args.eval > 0) else args.duration
+            metrics = tuner.evaluate(duration_sec=eval_dur, verbose=not args.silent, auto_start=not args.no_start, auto_stop=True, log_csv=args.save_csv)
+            if args.silent:
+                print(json.dumps(metrics, ensure_ascii=False))
 
         elif args.monitor is not None:
             tuner.monitor(seconds=args.monitor)
@@ -613,6 +655,11 @@ def main():
             tuner.interactive_shell()
 
     finally:
+        # 退出、完成或异常时无条件断开电机使能 (TB6612 动态能耗刹车)，绝不让电机持续无休止运转！
+        try:
+            tuner.stop_motor()
+        except Exception:
+            pass
         tuner.close()
 
 

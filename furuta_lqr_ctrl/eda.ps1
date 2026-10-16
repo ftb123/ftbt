@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     EDA 工具链统一入口 —— 解决本仓库位于非 ASCII（中文）路径下时 Gowin 与 ModelSim 均无法工作的问题。
 
@@ -34,6 +34,8 @@
     .\eda.ps1 regress    ModelSim 全量回归（5 步），并打印判决摘要
     .\eda.ps1 doctor     自检：junction 状态、路径 ASCII 性、两条工具链是否可用
     .\eda.ps1 path       只打印应当使用的 ASCII 工作路径
+    .\eda.ps1 program    极速烧录位流至 FPGA 易失性 SRAM (用于在线调参调试)
+    .\eda.ps1 flash      固化烧录位流至板载外部 SPI Flash (掉电不丢失，长久保存)
 
 .NOTES
     junction 位置默认 C:\fpga_build，可用环境变量 FPGA_ASCII_LINK 覆盖。
@@ -43,7 +45,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('build', 'regress', 'doctor', 'path', 'program')]
+    [ValidateSet('build', 'regress', 'doctor', 'path', 'program', 'flash')]
     [string]$Command = 'doctor'
 )
 
@@ -193,10 +195,34 @@ function Invoke-Program {
     return $code
 }
 
+# -----------------------------------------------------------------------------
+function Invoke-Flash {
+    param([string]$Work)
+    $fs = Join-Path $Work 'impl\pnr\furuta_lqr_ctrl.fs'
+    if (-not (Test-Path $fs)) {
+        Write-Host "[ERROR] Bitstream not found: $fs. Run .\eda.ps1 build first." -ForegroundColor Red
+        return 1
+    }
+    $progCli = Join-Path $GowinProgBin 'programmer_cli.exe'
+    if (-not (Test-Path $progCli)) {
+        Write-Host "[ERROR] programmer_cli.exe not found: $progCli" -ForegroundColor Red
+        return 1
+    }
+    Write-Host "`n=== Gowin Programmer CLI (SPI Flash Non-Volatile Program) ===" -ForegroundColor Cyan
+    Write-Host "Device   : GW2A-55C (External SPI Flash 0xC84017)"
+    Write-Host "Bitstream: $fs"
+    # 操作 8: exFlash Erase,Program
+    & $progCli --device GW2A-55C --operation_index 8 --fsFile $fs --cable-index 0 | Out-Host
+    $code = $LASTEXITCODE
+    Write-Host "`nprogrammer_cli exit code = $code (0=Flash烧录成功 掉电不丢失)" -ForegroundColor $(if ($code -eq 0) { 'Green' } else { 'Red' })
+    return $code
+}
+
 switch ($Command) {
     'path'    { Write-Output $Work; exit 0 }
     'build'   { exit (Invoke-Build   -Work $Work) }
     'regress' { exit (Invoke-Regress -Work $Work) }
     'doctor'  { exit (Invoke-Doctor  -Work $Work) }
     'program' { exit (Invoke-Program -Work $Work) }
+    'flash'   { exit (Invoke-Flash   -Work $Work) }
 }

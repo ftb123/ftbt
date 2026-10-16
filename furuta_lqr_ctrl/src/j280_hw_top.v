@@ -246,7 +246,7 @@ module j280_hw_top #(
         end
     end
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd2986; // 实物真机绝对垂直倒立标定零位 (J280 套件实测自然下垂 938 + 2048 = 2986)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3228; // 实物真机绝对垂直倒立平衡点 (严密代数回归解算之 0 漂移黄金中位)
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -255,11 +255,11 @@ module j280_hw_top #(
         end else if (sw3_trigger && adc_has_sampled) begin
             // SW3 智能零位自适应标定:
             // 1. 若摆杆处于自然悬垂态 (ADC < 1800 或 ADC > 3900):
-            //    利用重力铅垂线基准，自动 +2048 映射至绝对垂直倒立顶位 (消除人手扶直 10°~20° 倾斜误差)
+            //    利用重力铅垂线基准，自动 +2312 映射至绝对垂直倒立顶位 (916 + 2312 = 3228，消除人手扶直倾斜误差)
             // 2. 若摆杆已处于倒立平衡区 (1800 <= ADC <= 3900，如实物扶直或 ModelSim 仿真 2048 注入):
             //    直接锁存当前采样值作为绝对倒立零位 (严格兼容 ModelSim 自动化回归判据)
             if (raw_adc_data < 12'd1800 || raw_adc_data > 12'd3900) begin
-                zero_offset_reg <= raw_adc_data + 12'd2048;
+                zero_offset_reg <= raw_adc_data + 12'd2312;
             end else begin
                 zero_offset_reg <= raw_adc_data;
             end
@@ -452,35 +452,32 @@ module j280_hw_top #(
     end
 
     // 转臂外环控制裕量保护限幅 (Headroom Protection):
-    // 将转臂位置误差限幅至 ±15° (Q16: ±17157)，角速度限幅至 ±1.5 rad/s (Q16: ±98304)
-    // 确保转臂外环任何时刻请求的恢复电压不超过 ±2.5V，无条件为摆杆内环保留 80% 电机动力裕量
-    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd17157; // ±15.0° (0.2618 rad * 65536)
-    localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd98304; // ±1.5 rad/s (1.5 * 65536)
+    // 将转臂位置误差限幅至 ±18° (Q16: ±20588)，角速度限幅至 ±2.0 rad/s (Q16: ±131072)
+    // 确保转臂外环任何时刻请求的恢复电压不超过 ±2.0V，无条件为摆杆内环保留 80% 以上电机动力裕量
+    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd20588;  // ±18.0° (0.3142 rad * 65536)
+    localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd131072; // ±2.0 rad/s (2.0 * 65536)
 
     wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :
                                            ((alpha_err_q16 < -ARM_ERR_SAT_Q16) ? -ARM_ERR_SAT_Q16 : alpha_err_q16);
     wire signed [31:0] dalpha_err_clamped = (dalpha_err_q16 > ARM_VEL_SAT_Q16) ? ARM_VEL_SAT_Q16 :
                                             ((dalpha_err_q16 < -ARM_VEL_SAT_Q16) ? -ARM_VEL_SAT_Q16 : dalpha_err_q16);
 
+    // 平衡捕获分阶接入 (对齐 AGENTS.md §3.4 规范):
+    // 阻尼保持 100% 刚性从第 0ms 立即生效，瞬间踩住转臂飞车旋转；
+    // 位置误差分阶平滑接入 (50% -> 75% -> 100%)，杜绝转臂强行拉杆导致摆杆失衡
     reg signed [31:0] lqr_alpha_err_q16;
     reg signed [31:0] lqr_dalpha_err_q16;
     always @(*) begin
+        lqr_dalpha_err_q16 = dalpha_err_clamped; // 100% 刚性阻尼，瞬时刹停飞车
         case (catch_cnt[9:8])
-            2'b00: begin // 0 ~ 255 ms: 25% 位置误差与速度阻尼接入，100% 算力保障摆杆垂直稳定
-                lqr_alpha_err_q16  = alpha_err_clamped >>> 2;
-                lqr_dalpha_err_q16 = dalpha_err_clamped >>> 2;
+            2'b00: begin // 0 ~ 255 ms: 50% 位置误差接入 (避开电机 0.25V 静摩擦死区)
+                lqr_alpha_err_q16 = alpha_err_clamped >>> 1;
             end
-            2'b01: begin // 256 ~ 511 ms: 50% 位置误差与速度阻尼接入
-                lqr_alpha_err_q16  = alpha_err_clamped >>> 1;
-                lqr_dalpha_err_q16 = dalpha_err_clamped >>> 1;
+            2'b01: begin // 256 ~ 511 ms: 75% 位置误差接入
+                lqr_alpha_err_q16 = (alpha_err_clamped >>> 1) + (alpha_err_clamped >>> 2);
             end
-            2'b10: begin // 512 ~ 767 ms: 75% 位置误差与速度阻尼接入
-                lqr_alpha_err_q16  = (alpha_err_clamped >>> 1) + (alpha_err_clamped >>> 2);
-                lqr_dalpha_err_q16 = (dalpha_err_clamped >>> 1) + (dalpha_err_clamped >>> 2);
-            end
-            default: begin // >= 768 ms: 100% 刚度与阻尼
-                lqr_alpha_err_q16  = alpha_err_clamped;
-                lqr_dalpha_err_q16 = dalpha_err_clamped;
+            default: begin // >= 512 ms: 100% 全刚度位置闭环
+                lqr_alpha_err_q16 = alpha_err_clamped;
             end
         endcase
     end

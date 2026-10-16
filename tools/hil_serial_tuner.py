@@ -47,11 +47,11 @@ except ImportError:
 # 1. 默认基准参数与物理常量定义
 # =============================================================================
 DEFAULT_PARAMS = {
-    "K1": -35843,       # K1 = -35.003 * 1024 (Q10) 摆杆直立刚度
-    "K2": -3279,        # K2 =  -3.202 * 1024 (Q10) 摆杆角速度阻尼
-    "K3": -1536,        # K3 =  -1.500 * 1024 (Q10) 转臂位置柔性刚度 (消除接杆甩飞)
-    "K4": -1434,        # K4 =  -1.400 * 1024 (Q10) 转臂速度阻尼 (柔化制动冲击)
-    "KICK": 1310720,    # 20.0 rad/s^2 * 65536 (Q16) 穿透电位器死区推力
+    "K1": -28672,       # K1 = -28.000 * 1024 (Q10) 坚实摆杆直立刚度
+    "K2": -1843,        # K2 =  -1.800 * 1024 (Q10) 平抑 10 位 ADC 量化底噪，彻底根除高频高压跳振
+    "K3": -819,         # K3 =  -0.800 * 1024 (Q10) 温和转臂定点约束，彻底杜绝转臂拖拽冲倒摆杆
+    "K4": -819,         # K4 =  -0.800 * 1024 (Q10) 柔顺转臂速度阻尼，避免接杆急刹推倒摆杆
+    "KICK": 1441792,    # 22.0 rad/s^2 * 65536 (Q16) 穿透电位器死区推力
 }
 
 CMD_SYNC_BYTE1 = 0xAA
@@ -171,7 +171,10 @@ class HilSerialTuner:
             print("[WARN] 摆杆尚未标定零位 (CA=0)！正在执行自动重力零位标定...")
             self.send_cmd("C")
             time.sleep(0.2)
-        self.send_cmd("S")
+        # 启动前自动清零转臂编码器，确保拥有完整的 ±720° (±8000脉冲) 软限位预算
+        self.send_cmd("Z")
+        time.sleep(0.1)
+        self.send_cmd("1")
         time.sleep(0.15)
         frame = self.read_frame(timeout_sec=0.5)
         if frame and frame.motor_en:
@@ -258,10 +261,17 @@ class HilSerialTuner:
                 )
         return None
 
-    def evaluate(self, duration_sec: float = 6.0, verbose: bool = True) -> Dict[str, float]:
+    def evaluate(self, duration_sec: float = 6.0, verbose: bool = True, auto_start: bool = True) -> Dict[str, float]:
         """在当前参数下采集遥测数据并计算多维度性能指标与综合评分"""
         if not self.ser or not self.ser.is_open:
             return {"score": 999.0, "status": "no_serial"}
+
+        if auto_start:
+            chk_frame = self.read_frame(timeout_sec=0.5)
+            if chk_frame and not chk_frame.motor_en:
+                print("[EVAL] 检测到电机未启动，正在自动合闸起摆...")
+                self.start_motor()
+                time.sleep(1.0)
 
         print(f"\n[EVAL] 开始闭环性能评测 (采样时长: {duration_sec:.1f}s)...")
         frames: List[TelemetryFrame] = []
@@ -281,11 +291,13 @@ class HilSerialTuner:
         bal_frames = [f for f in frames if f.is_balanced]
         bal_ratio = len(bal_frames) / len(frames)
 
+        min_abs_th = min(abs(f.theta_deg) for f in frames)
         if bal_ratio < 0.2:
-            print(f"[EVAL] 警告: 系统未能有效进入倒立平衡态 (平衡帧占比仅 {bal_ratio*100:.1f}%)！")
+            print(f"[EVAL] 提示: 尚未稳定进入倒立平衡态 (平衡帧占比: {bal_ratio*100:.1f}%, 摆杆最高接近倒立点偏角: {min_abs_th}°)")
             return {
-                "score": 800.0 + (1.0 - bal_ratio) * 200.0,
+                "score": 400.0 + min_abs_th * 3.0 + (1.0 - bal_ratio) * 100.0,
                 "bal_ratio": bal_ratio,
+                "min_abs_th": min_abs_th,
                 "th_rms": 99.0,
                 "al_err": 99.0,
                 "pwm_chatter": 99.0,
@@ -341,17 +353,30 @@ class HilSerialTuner:
         print("\n" + "=" * 60)
         print("          启动 J280 闭环自动化在线调参搜索引擎")
         print("=" * 60)
+
+        # 1. 确保系统处于合闸闭环状态
+        frame = self.read_frame(timeout_sec=0.5)
+        if frame and not frame.calib_done:
+            print("[AUTO] 触发自动重力零位标定...")
+            self.calibrate()
+            time.sleep(0.3)
+        if frame and not frame.motor_en:
+            print("[AUTO] 自动合闸启动电机起摆...")
+            self.start_motor()
+            time.sleep(2.0)
+
         best_params = dict(self.current_params)
-        best_res = self.evaluate(duration_sec=5.0, verbose=False)
+        best_res = self.evaluate(duration_sec=5.0, verbose=True)
         best_score = best_res["score"]
         print(f"[BASELINE] 当前初始基准评分: {best_score:.2f}")
 
-        # 调优候选扰动 (每次只试探一个状态通道)
+        # 调优候选扰动 (按起摆到平衡的物理层级搜索: KICK推力 -> K1直立刚度 -> K2阻尼 -> K3转臂刚度 -> K4转臂阻尼)
         steps = [
-            ("K1", [-2048, +2048]),   # 摆杆刚度微调 (±2.0)
-            ("K2", [-512, +512]),     # 摆杆阻尼微调 (±0.5)
-            ("K3", [-1024, +1024]),   # 转臂刚度微调 (±1.0)
-            ("K4", [-512, +512]),     # 转臂阻尼微调 (±0.5)
+            ("KICK", [+131072, -131072, +262144]),  # 起摆踢摆推力 (20 -> 22, 18, 24 rad/s^2)
+            ("K1", [-2048, +2048]),                 # 摆杆刚度微调 (±2.0)
+            ("K2", [-512, +512]),                   # 摆杆阻尼微调 (±0.5)
+            ("K3", [-512, +512]),                   # 转臂刚度微调 (±0.5)
+            ("K4", [-256, +256]),                   # 转臂阻尼微调 (±0.25)
         ]
 
         for r in range(max_rounds):
@@ -364,10 +389,14 @@ class HilSerialTuner:
                     test_p[param_key] = test_val
 
                     self.send_params(test_p["K1"], test_p["K2"], test_p["K3"], test_p["K4"], test_p["KICK"])
-                    time.sleep(0.5)  # 等待系统状态平稳
+                    time.sleep(0.8)  # 等待系统状态平稳
                     res = self.evaluate(duration_sec=4.0, verbose=False)
 
-                    print(f"  -> 测试 {param_key}={test_val} (Δ{delta:+d}): 评分 {res['score']:.2f} (抖动:{res.get('th_rms', 99):.2f}° 静差:{res.get('al_err', 99):.2f}°)")
+                    if res.get("status") == "success":
+                        print(f"  -> 测试 {param_key}={test_val} (Δ{delta:+d}): 平衡率 {res['bal_ratio']*100:.1f}%, 评分 {res['score']:.2f} (抖动:{res['th_rms']:.2f}° 静差:{res['al_err']:.2f}°)")
+                    else:
+                        print(f"  -> 测试 {param_key}={test_val} (Δ{delta:+d}): 未入平衡 (最近偏角 {res.get('min_abs_th', 99):.1f}°), 评分 {res['score']:.2f}")
+
                     if res["score"] < best_score:
                         diff = best_score - res["score"]
                         best_score = res["score"]
@@ -563,7 +592,8 @@ def main():
         elif args.set:
             k1, k2, k3, k4, kick = args.set
             tuner.send_params(k1, k2, k3, k4, kick)
-            tuner.evaluate(duration_sec=5.0)
+            tuner.start_motor()
+            tuner.evaluate(duration_sec=8.0)
 
         elif args.eval is not None:
             tuner.evaluate(duration_sec=args.eval)

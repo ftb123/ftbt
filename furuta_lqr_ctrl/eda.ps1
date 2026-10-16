@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     EDA 工具链统一入口 —— 解决本仓库位于非 ASCII（中文）路径下时 Gowin 与 ModelSim 均无法工作的问题。
 

@@ -45,7 +45,8 @@ module j280_hw_top_tb;
         .CLK_FREQ_HZ          (50_000_000),
         .TIMER_1MS_LIMIT      (500),         // 仿真加速: 10us 一个控制周期
         .CALIB_DEBOUNCE_CYCLES(10),          // 仿真加速: 10 拍按键消抖
-        .ADC_WIDTH            (12)           // 仿真激励直接注入 12 位满位宽码值
+        .ADC_WIDTH            (12),          // 仿真激励直接注入 12 位满位宽码值
+        .ARM_SOFT_LIMIT_Q16   (32'sd823548)  // 仿真软限位: ±2 圈 (8000 脉冲)，匹配 TEST 6 旋转激励
     ) u_dut (
         .clk_50m       (clk_50m),
         .rst_n         (rst_n),

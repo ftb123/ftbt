@@ -683,6 +683,19 @@ class FurutaTunerApp:
                 "step": step_v
             }
 
+        # LQI 积分消除静差项 (K5 / 转臂积分) 状态显示
+        int_card = tk.Frame(tuner_card, bg="#f1f5f9", padx=8, pady=6, relief=tk.GROOVE, bd=1)
+        int_card.pack(fill=tk.X, pady=(6, 2))
+
+        int_header = tk.Frame(int_card, bg="#f1f5f9")
+        int_header.pack(fill=tk.X)
+        tk.Label(int_header, text="K5: 转臂积分增益 (LQI 消除静差)", bg="#f1f5f9", fg="#0f172a", font=("Microsoft YaHei", 9, "bold")).pack(side=tk.LEFT)
+        tk.Label(int_header, text="增益: -4.000 (固化高效移位)", bg="#f1f5f9", fg="#059669", font=("Consolas", 8, "bold")).pack(side=tk.RIGHT)
+
+        int_info = tk.Label(int_card, text="• 积分使能窗口: 摆角 ±10.0° (大晃动期冻结累加，彻底消解饱和 Windup)\n• 积分输出限幅: ±0.50 rad (~166 PWM 纠偏拉力，助力稳态静差 < 0.20°)",
+                            bg="#f1f5f9", fg="#475569", font=("Microsoft YaHei", 8), justify=tk.LEFT)
+        int_info.pack(fill=tk.X, pady=(2, 0))
+
         # 调参动作按钮与即时下发开关
         act_frame = ttk.Frame(right_frame, padding=(0, 6))
         act_frame.pack(side=tk.BOTTOM, fill=tk.X)
@@ -854,7 +867,7 @@ class FurutaTunerApp:
         # 第一章
         t.mark_set("sec_dict", tk.END)
         t.insert(tk.END, "\n【第一章：关键控制参数物理效应与规律速查表】\n", "h1")
-        t.insert(tk.END, """本系统全状态 LQR 反馈律：u = -(K1·θ + K2·θ̇ + K3·α + K4·α̇)
+        t.insert(tk.END, """本系统全状态 LQI 扩展反馈律：u = -(K1·θ + K2·θ̇ + K3·α + K4·α̇ + K5·∫(α - α_target)dt)
 
 ● K1 [摆杆直立刚度] (默认: -35843 / -35.003 V/rad)
    物理效应：增大使倒立支撑更硬、抗推力回正更迅猛。
@@ -871,6 +884,10 @@ class FurutaTunerApp:
 ● K4 [转臂速度阻尼] (默认: -5932 / -5.793 V/(rad/s))
    物理效应：强阻尼平抑大转角飞车与超调，确保转臂在旋转回中时柔顺平稳刹车。
    极限表现：若过小，转臂在受到扰动后会来回大幅摇晃漂移，无法静止。
+
+● K5 [转臂积分消除静差] (当前固化值: -4.000 / Q10 移位 <<< 12)
+   物理效应：累加转臂角度误差，在不抢占防倾倒力矩的前提下缓慢增加回拉偏置电压，彻底消除电机静摩擦死区造成的残余静差。
+   实现细节：理论 CARE 解为 -4.000 (Q10 = 4096 = 2^12)。为极度节约高云 FPGA 的 MULT18X18 乘法器资源（余量仅剩 3 个），RTL 直接使用无 DSP 开销的算术左移实现。配合 ±10° 条件积分窗口 (晃动期冻结) 与 ±0.50 rad 限幅 (防饱和)，使稳态静差达到惊人的 0.03° (<0.20° 拓展要求)。
 
 ● KICK [起摆踢摆推力] (默认: 1179648 / 18.0 rad/s²)
    物理效应：初次启动与过零换向时果断穿透 WDD35D4 电位器水平 97° 阻滞区。

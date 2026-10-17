@@ -542,6 +542,36 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
+    // 13b. 动态平滑摩擦前馈补偿 (方案 3: 消除减速箱静摩擦黏滑极限环 Stick-Slip)
+    // -------------------------------------------------------------------------
+    // 物理机理:
+    // J280 直流减速电机在 PWM < 80 (~1.0V) 时受齿轮箱与轴承静摩擦卡滞不动。
+    // 若采用硬阶跃死区补偿，过零处会引起 H 桥抖颤与高频蜂鸣；
+    // 本逻辑采用 C0 连续分段平滑过渡:
+    // 1. |pwm| <= 24: 小信号线性增益平滑放大 3.5 倍，过零点 f(0)=0 绝对无阶跃、无抖动；
+    // 2. |pwm| > 24:  平滑衔接 +60 PWM 摩擦前馈 (pwm + 60 或 pwm - 60)；
+    // 3. 幅值保护: 严格钳位在 ±1000 动力轨内；仅在 BALANCE 平衡态介入。
+    wire signed [15:0] pwm_boost_small = final_pwm_duty + (final_pwm_duty <<< 1) + (final_pwm_duty >>> 1); // 3.5 * pwm
+    wire signed [15:0] pwm_with_friction = 
+        (final_pwm_duty > 16'sd24)  ? (final_pwm_duty + 16'sd60) :
+        ((final_pwm_duty < -16'sd24) ? (final_pwm_duty - 16'sd60) : pwm_boost_small);
+
+    wire signed [15:0] pwm_comp_clamped = 
+        (pwm_with_friction > 16'sd1000)  ? 16'sd1000 :
+        ((pwm_with_friction < -16'sd1000) ? -16'sd1000 : pwm_with_friction);
+
+    wire signed [15:0] active_motor_pwm = (fsm_state == 2'd2) ? pwm_comp_clamped : final_pwm_duty;
+
+    // 1 拍流水寄存器: 切断死区补偿长组合路径，确保 50MHz 时序裕量充足
+    reg signed [15:0] active_motor_pwm_reg;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            active_motor_pwm_reg <= 16'sd0;
+        else
+            active_motor_pwm_reg <= active_motor_pwm;
+    end
+
+    // -------------------------------------------------------------------------
     // 14. 例化: 电机 PWM 驱动发生器与 H 桥接口模块 (D1: 能耗制动)
     // -------------------------------------------------------------------------
     wire motor_dir;
@@ -555,7 +585,7 @@ module j280_hw_top #(
         .rst_n      (rst_n),
         .motor_en   (fsm_motor_active),
         .brake_mode (1'b1),               // 停机默认采用能耗动态刹车模式
-        .pwm_duty   (final_pwm_duty),
+        .pwm_duty   (active_motor_pwm_reg),
         .pwm_out    (motor_pwm),
         .dir_out    (motor_dir),
         .in1_out    (motor_in1),
@@ -613,7 +643,7 @@ module j280_hw_top #(
         .theta_err_q16 (theta_err_q16),
         .alpha_rad_q16 (alpha_rad_q16),
         .pulse_count   (pulse_count),
-        .pwm_duty      (final_pwm_duty),
+        .pwm_duty      (active_motor_pwm_reg),
         .key_sw_raw    (key_sw),
         .uart_tx       (uart_tx)
     );

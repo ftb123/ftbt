@@ -19,6 +19,7 @@ J280 姿态控制系统 —— 实时闭环图形化调参工作台 (Furuta Pend
 
 import os
 import sys
+import json
 import time
 import math
 import re
@@ -31,6 +32,17 @@ from typing import Dict, List, Optional, Tuple
 
 # 自动处理虚拟环境路径
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tuner_config.json")
+
+# 出厂推荐基准参数 (实测突破值)
+DEFAULT_FALLBACK_PARAMS = {
+    "K1": -16000,
+    "K2": -1500,
+    "K3": -2400,
+    "K4": -2000,
+    "KICK": 857222,
+    "ZERO": 3194
+}
 VENV_SITE = os.path.join(BASE_DIR, ".venv", "Lib", "site-packages")
 if os.path.exists(VENV_SITE):
     sys.path.insert(0, os.path.abspath(VENV_SITE))
@@ -64,7 +76,16 @@ CMD_SET_ZERO   = 0x02
 
 # 预设参数方案字典
 PARAM_PRESETS = {
-    "静音平稳抗滑落方案 (推荐)": {
+    "极致平稳消颤方案 (最新突破推荐)": {
+        "K1": -16000,   # -15.625 (Q10) 高刚度把晃角压制在±2°内，消灭端点抓杆冲击
+        "K2": -1500,    # -1.465  (Q10) 临界阻尼比(ζ≈0.70)，彻底平抑2.88Hz微摆晃动
+        "K3": -2400,    # -2.344  (Q10) 柔和外环弹簧，平顺收敛消除过冲
+        "K4": -2000,    # -1.953  (Q10) 单脉冲量化冲击腰斩，彻底根除高频发麻抽颤
+        "KICK": 857222, # 13.1 rad/s² (Q16) 柔和顺畅起摆推力
+        "ZERO": 3194,   # 垂直绝对真物理重心平衡基准(实测均值偏角仅-0.29°)
+        "DESC": "实机实测15s满程100%稳定自平衡，转臂晃幅仅±2°，彻底消除荡秋千与单脉冲发麻抽颤。"
+    },
+    "静音平稳抗滑落方案": {
         "K1": -24000,   # -23.438 (Q10) 坚实直立刚度，杜绝滑落
         "K2": -1200,    # -1.172  (Q10) 适中阻尼消除晃荡，远低于1kHz啸叫门限
         "K3": -4000,    # -3.906  (Q10) 稳健转臂定点约束
@@ -491,15 +512,9 @@ class FurutaTunerApp:
         self.raw_log_queue = queue.Queue(maxsize=1000)
         self.engine = SerialEngine(self.rx_queue, self.raw_log_queue)
 
-        # 当前调参内存值 (与硬件保持同步)
-        self.current_params = {
-            "K1": -24000,
-            "K2": -1200,
-            "K3": -4000,
-            "K4": -3200,
-            "KICK": 1179648,
-            "ZERO": 3196
-        }
+        # 持久化配置文件载入 (优先恢复退出时保存的参数配置)
+        self.persisted_config = self._load_persisted_config()
+        self.current_params = dict(self.persisted_config.get("params", DEFAULT_FALLBACK_PARAMS))
         self.live_sync_var = tk.BooleanVar(value=False)
         self.last_sync_time = 0.0
 
@@ -514,9 +529,14 @@ class FurutaTunerApp:
         self._build_main_notebook()
         self._build_status_bar()
 
+        # 绑定窗口关闭事件 (确保退出时自动持久化保存当前设定值)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_window_closing)
+
         # 绑定常用快捷键
         self.root.bind("<space>", lambda e: self.on_emergency_stop())
         self.root.bind("<Escape>", lambda e: self.on_emergency_stop())
+        self.root.bind("<Control-s>", lambda e: self.on_manual_save_config())
+        self.root.bind("<Control-S>", lambda e: self.on_manual_save_config())
         self.root.bind("<bracketleft>", lambda e: self.on_nudge_zero(-1))
         self.root.bind("<bracketright>", lambda e: self.on_nudge_zero(1))
         self.root.bind("<braceleft>", lambda e: self.on_nudge_zero(-5))
@@ -753,27 +773,38 @@ class FurutaTunerApp:
         ttk.Button(z_btn_row, text="◀◀ -5", width=6, command=lambda: self.on_nudge_zero(-5)).pack(side=tk.LEFT, padx=1)
         ttk.Button(z_btn_row, text="◀ -1", width=5, command=lambda: self.on_nudge_zero(-1)).pack(side=tk.LEFT, padx=1)
 
-        self.lbl_zero_quick = ttk.Label(z_btn_row, text="当前零位: 3196 (Δ+0 / +0.00°)", font=("Consolas", 9, "bold"), foreground="#0369a1")
+        cur_zero = self.current_params.get("ZERO", 3194)
+        self.lbl_zero_quick = ttk.Label(z_btn_row, text=f"当前零位: {cur_zero} {self._format_gain('ZERO', cur_zero)}", font=("Consolas", 9, "bold"), foreground="#0369a1")
         self.lbl_zero_quick.pack(side=tk.LEFT, padx=6)
 
         ttk.Button(z_btn_row, text="+1 ▶", width=5, command=lambda: self.on_nudge_zero(1)).pack(side=tk.LEFT, padx=1)
         ttk.Button(z_btn_row, text="+5 ▶▶", width=6, command=lambda: self.on_nudge_zero(5)).pack(side=tk.LEFT, padx=1)
 
         ttk.Button(z_btn_row, text="🎯 采当前ADC为零位", command=self.on_capture_current_adc_as_zero).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(z_btn_row, text="🔄 复位3196", command=lambda: self.on_set_zero_direct(3196)).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(z_btn_row, text="🔄 复位3194", command=lambda: self.on_set_zero_direct(3194)).pack(side=tk.RIGHT, padx=2)
 
         # 参数调节滑块与微调控件
         tuner_card = ttk.LabelFrame(scroll_content, text="在线参数原子调节 (免重新编译，0延迟下发)", padding=6)
         tuner_card.pack(side=tk.TOP, fill=tk.X, expand=True)
 
+        # 参数配置持久化状态与快捷保存栏
+        cfg_bar = ttk.Frame(tuner_card)
+        cfg_bar.pack(fill=tk.X, pady=(0, 4))
+
+        ttk.Button(cfg_bar, text="💾 保存当前设定为默认 (Ctrl+S)", command=self.on_manual_save_config).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(cfg_bar, text="🔄 恢复推荐出厂值", command=self.on_restore_factory_defaults).pack(side=tk.LEFT, padx=2)
+
+        self.lbl_cfg_status = ttk.Label(cfg_bar, text="💡 退出程序时将自动保存当前设定参数", font=("Microsoft YaHei", 8), foreground="#475569")
+        self.lbl_cfg_status.pack(side=tk.RIGHT, padx=4)
+
         self.param_controls = {}
         param_defs = [
-            ("K1", "K1: 摆杆直立刚度", -60000, -10000, -24000, 500, "增大使摆杆更刚硬、回正更迅猛；过大会剧烈高频抖颤。"),
-            ("K2", "K2: 摆杆速度阻尼", -10000, -500, -1200, 100, "增大平抑低频晃动；超过-1600会激发电磁高频啸叫。"),
-            ("K3", "K3: 转臂位置刚度", -25000, 0, -4000, 200, "增大克服转臂静摩擦死区；过大会引起转臂围绕零点摇晃。"),
-            ("K4", "K4: 转臂速度阻尼", -15000, 0, -3200, 200, "增大平抑转臂大动量飞车超调；过小转臂前冲漂移。"),
-            ("KICK", "KICK: 起摆踢摆推力", 500000, 2500000, 1179648, 65536, "果断冲过电位器死区；冲顶欠冲差两三度可增至 1500000。"),
-            ("ZERO", "ZERO: 倒立平衡零位", 2800, 3600, 3196, 1, "绝对垂直平衡基准码值(默认3196)。增大向前倾，减小向后倾；快捷键: '[' / ']' 微调±1, '{' / '}' 粗调±5。"),
+            ("K1", "K1: 摆杆直立刚度", -60000, -10000, self.current_params.get("K1", -16000), 500, "增大使摆杆更刚硬、回正更迅猛；过大会剧烈高频抖颤。"),
+            ("K2", "K2: 摆杆速度阻尼", -10000, -500, self.current_params.get("K2", -1500), 100, "增大平抑低频晃动；超过-1600会激发电磁高频啸叫。"),
+            ("K3", "K3: 转臂位置刚度", -25000, 0, self.current_params.get("K3", -2400), 200, "增大克服转臂静摩擦死区；过大会引起转臂围绕零点摇晃。"),
+            ("K4", "K4: 转臂速度阻尼", -15000, 0, self.current_params.get("K4", -2000), 200, "增大平抑转臂大动量飞车超调；过小转臂前冲漂移。"),
+            ("KICK", "KICK: 起摆踢摆推力", 500000, 2500000, self.current_params.get("KICK", 857222), 65536, "果断冲过电位器死区；冲顶欠冲差两三度可增至 1500000。"),
+            ("ZERO", "ZERO: 倒立平衡零位", 2800, 3600, self.current_params.get("ZERO", 3194), 1, "绝对垂直平衡基准码值(默认3194)。增大向前倾，减小向后倾；快捷键: '[' / ']' 微调±1, '{' / '}' 粗调±5。"),
         ]
 
         for idx, (pkey, title, min_v, max_v, def_v, step_v, tip_str) in enumerate(param_defs):
@@ -922,6 +953,98 @@ class FurutaTunerApp:
                 self.current_params[k] = v
         if "ZERO" in p and hasattr(self, "lbl_zero_quick"):
             self.lbl_zero_quick.config(text=f"当前零位: {p['ZERO']} {self._format_gain('ZERO', p['ZERO'])}")
+
+    # -------------------------------------------------------------------------
+    # 调参配置本地持久化管理 (自动保存退出时的设定值并于启动时无缝恢复)
+    # -------------------------------------------------------------------------
+    def _load_persisted_config(self) -> dict:
+        """从本地 json 配置文件读取上次退出时保存的参数与端口设置"""
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and "params" in data:
+                    params = data["params"]
+                    valid_params = {}
+                    for k in ["K1", "K2", "K3", "K4", "KICK", "ZERO"]:
+                        if k in params and isinstance(params[k], (int, float)):
+                            valid_params[k] = int(params[k])
+                        else:
+                            valid_params[k] = DEFAULT_FALLBACK_PARAMS[k]
+                    data["params"] = valid_params
+                    print(f"[CONFIG] 成功从 {CONFIG_FILE} 载入上次保存的调参配置: {valid_params}")
+                    return data
+            except Exception as e:
+                print(f"[WARN] 读取持久化配置异常: {e}，将采用推荐默认参数。")
+        return {
+            "params": dict(DEFAULT_FALLBACK_PARAMS),
+            "port": "",
+            "baud": "115200"
+        }
+
+    def _save_persisted_config(self) -> bool:
+        """将当前界面的参数与串口选择持久化写入本地 json 配置文件"""
+        try:
+            # 优先从当前控件输入框提取实时数值
+            live_params = {}
+            for k in ["K1", "K2", "K3", "K4", "KICK", "ZERO"]:
+                if hasattr(self, "param_controls") and k in self.param_controls:
+                    ctrl = self.param_controls[k]
+                    try:
+                        val = int(ctrl["entry"].get().strip())
+                        val = max(ctrl["min"], min(ctrl["max"], val))
+                        live_params[k] = val
+                    except Exception:
+                        live_params[k] = self.current_params.get(k, DEFAULT_FALLBACK_PARAMS[k])
+                else:
+                    live_params[k] = self.current_params.get(k, DEFAULT_FALLBACK_PARAMS[k])
+
+            port_val = self.port_combo.get().strip() if hasattr(self, "port_combo") else ""
+            baud_val = self.baud_combo.get().strip() if hasattr(self, "baud_combo") else "115200"
+
+            payload = {
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "port": port_val,
+                "baud": baud_val,
+                "params": live_params
+            }
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+            print(f"[CONFIG] 调参设定已持久化保存至 {CONFIG_FILE}: {live_params}")
+            return True
+        except Exception as e:
+            print(f"[ERROR] 持久化保存参数失败: {e}")
+            return False
+
+    def on_window_closing(self):
+        """窗口关闭拦截：保存参数并安全断开串口"""
+        try:
+            self._save_persisted_config()
+        except Exception as e:
+            print(f"[ERROR] 退出保存参数异常: {e}")
+        try:
+            if hasattr(self, "engine") and self.engine.is_connected():
+                self.engine.disconnect()
+        except Exception:
+            pass
+        self.root.destroy()
+
+    def on_manual_save_config(self):
+        """手动保存当前参数配置为启动默认"""
+        if self._save_persisted_config():
+            self.set_status("💾 当前设定参数已成功保存！下次启动将自动载入。")
+            if hasattr(self, "lbl_cfg_status"):
+                self.lbl_cfg_status.config(text=f"✅ 已于 {time.strftime('%H:%M:%S')} 保存为启动默认", foreground="#059669")
+
+    def on_restore_factory_defaults(self):
+        """恢复出厂推荐参数"""
+        ans = messagebox.askyesno("恢复出厂推荐", "是否将当前参数重置为出厂推荐最佳参数？\n(K1=-16000, K2=-1500, K3=-2400, K4=-2000, ZERO=3194)")
+        if ans:
+            self.load_params_dict(DEFAULT_FALLBACK_PARAMS)
+            self._save_persisted_config()
+            self.set_status("🔄 已恢复为推荐最佳参数，并已保存为启动配置。")
+            if hasattr(self, "lbl_cfg_status"):
+                self.lbl_cfg_status.config(text="🔄 已恢复并保存出厂推荐参数", foreground="#0284c7")
 
     # -------------------------------------------------------------------------
     # Tab 2: 📖 实物闭环调参全景指南 (内置富文本排版 + 一键填入对策按键)
@@ -1161,12 +1284,19 @@ class FurutaTunerApp:
             return
         ports = list(serial.tools.list_ports.comports())
         best_port = None
-        for p in ports:
-            desc = (p.description or "").lower()
-            hwid = (p.hwid or "").lower()
-            if any(k in desc or k in hwid for k in ["ftdi", "ch340", "cp210", "gowin", "uart", "serial"]):
-                best_port = p.device
-                break
+
+        # 优先匹配上次成功使用并持久化保存的端口
+        saved_port = self.persisted_config.get("port", "").strip() if hasattr(self, "persisted_config") else ""
+        if saved_port and any(p.device == saved_port for p in ports):
+            best_port = saved_port
+
+        if not best_port:
+            for p in ports:
+                desc = (p.description or "").lower()
+                hwid = (p.hwid or "").lower()
+                if any(k in desc or k in hwid for k in ["ftdi", "ch340", "cp210", "gowin", "uart", "serial"]):
+                    best_port = p.device
+                    break
         if not best_port and ports:
             best_port = ports[0].device
 

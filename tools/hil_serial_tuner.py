@@ -48,16 +48,18 @@ except ImportError:
 # 1. 默认基准参数与物理常量定义
 # =============================================================================
 DEFAULT_PARAMS = {
-    "K1": -28672,       # K1 = -28.000 * 1024 (Q10) 坚实摆杆直立刚度
-    "K2": -1843,        # K2 =  -1.800 * 1024 (Q10) 平抑 10 位 ADC 量化底噪，彻底根除高频高压跳振
-    "K3": -819,         # K3 =  -0.800 * 1024 (Q10) 温和转臂定点约束，彻底杜绝转臂拖拽冲倒摆杆
-    "K4": -819,         # K4 =  -0.800 * 1024 (Q10) 柔顺转臂速度阻尼，避免接杆急刹推倒摆杆
-    "KICK": 1441792,    # 22.0 rad/s^2 * 65536 (Q16) 穿透电位器死区推力
+    "K1": -24000,       # K1 = -23.438 * 1024 (Q10) 坚实摆杆直立刚度
+    "K2": -1200,        # K2 =  -1.172 * 1024 (Q10) 适度阻尼消除晃荡，杜绝 1kHz 啸叫
+    "K3": -4000,        # K3 =  -3.906 * 1024 (Q10) 稳健转臂定点约束
+    "K4": -3200,        # K4 =  -3.125 * 1024 (Q10) 充沛刹车阻尼给摆杆提供支撑基座
+    "KICK": 1179648,    # 18.0 rad/s^2 * 65536 (Q16) 标称起摆冲顶推力
+    "ZERO": 3196        # 垂直绝对倒立平衡点
 }
 
 CMD_SYNC_BYTE1 = 0xAA
 CMD_SYNC_BYTE2 = 0x55
 CMD_SET_PARAMS = 0x01
+CMD_SET_ZERO   = 0x02
 
 # 遥测帧正则解析式
 # S=2 EN=1 CA=1 LM=0 K=1111 | ADC=2048 ZR=2048 | TH=+000 AL=+000 | PLS=+00000 PWM=+0010
@@ -233,6 +235,25 @@ class HilSerialTuner:
         self.current_params = {"K1": k1, "K2": k2, "K3": k3, "K4": k4, "KICK": kick_acc}
         print(f"[TUNER] 在线参数原子注入完成 -> K1={k1}, K2={k2}, K3={k3}, K4={k4}, KICK={kick_acc}")
         return True
+
+    def send_zero_offset(self, zero_val: int) -> bool:
+        """发送 6 字节 CMD_SET_ZERO (0x02) 数据帧，在线设定零位基准 (免按 SW3)"""
+        if not self.ser or not self.ser.is_open:
+            print("[ERROR] 串口未连接，无法发送零位参数！")
+            return False
+        try:
+            val = int(zero_val) & 0x0FFF
+            payload = struct.pack(">H", val)
+            chk_sum = (CMD_SET_ZERO + sum(payload)) & 0xFF
+            pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_SET_ZERO) + payload + struct.pack(">B", chk_sum)
+            self.ser.write(pkt)
+            self.ser.flush()
+            self.current_params["ZERO"] = val
+            print(f"[TUNER] 在线零位基准原子注入完成 -> ZERO={val}")
+            return True
+        except Exception as e:
+            print(f"[ERROR] 串口发送零位参数异常: {e}")
+            return False
 
     def read_frame(self, timeout_sec: float = 0.5) -> Optional[TelemetryFrame]:
         """读取单帧遥测数据"""
@@ -544,9 +565,21 @@ def flash_parameters_to_fpga(params: Dict[str, int]) -> bool:
         content = re.sub(r"DEF_K4\s*=\s*-?18'sd\d+", f"DEF_K4 = -18'sd{abs(params['K4'])}", content)
         if "KICK" in params:
             content = re.sub(r"DEF_KICK_ACC_Q16\s*=\s*32'sd\d+", f"DEF_KICK_ACC_Q16 = 32'sd{params['KICK']}", content)
+        if "ZERO" in params:
+            content = re.sub(r"DEF_ZERO_OFFSET\s*=\s*12'd\d+", f"DEF_ZERO_OFFSET = 12'd{params['ZERO']}", content)
         with open(cmd_file, "w", encoding="utf-8") as f:
             f.write(content)
         print(f"[FLASH] 成功更新 {cmd_file}")
+
+    # 更新 j280_hw_top.v 默认零位
+    top_file = os.path.join(base_dir, "furuta_lqr_ctrl", "src", "j280_hw_top.v")
+    if os.path.exists(top_file) and "ZERO" in params:
+        with open(top_file, "r", encoding="utf-8") as f:
+            top_content = f.read()
+        top_content = re.sub(r"DEF_ZERO_OFFSET\s*=\s*12'd\d+", f"DEF_ZERO_OFFSET = 12'd{params['ZERO']}", top_content)
+        with open(top_file, "w", encoding="utf-8") as f:
+            f.write(top_content)
+        print(f"[FLASH] 成功更新 {top_file} (DEF_ZERO_OFFSET = {params['ZERO']})")
 
     # 调用 eda.ps1 重新构建并烧录
     eda_ps1 = os.path.join(base_dir, "furuta_lqr_ctrl", "eda.ps1")
@@ -587,6 +620,7 @@ def main():
     parser.add_argument("--calib", action="store_true", help="触发垂直倒立绝对零位标定 (等效 SW3)")
     parser.add_argument("--zero", action="store_true", help="触发水平转臂 0° 绝对坐标清零 (等效 SW2)")
     parser.add_argument("--flash", action="store_true", help="将当前/最佳参数写回 Verilog 源码并重新烧录")
+    parser.add_argument("--zero-offset", type=int, default=None, help="设定倒立绝对平衡零位基准 (默认: 3196)")
     parser.add_argument("--set", type=int, nargs=5, metavar=("K1", "K2", "K3", "K4", "KICK"),
                         help="直接向板卡注入 5 项控制参数并评估")
     parser.add_argument("--save-csv", type=str, default=None, help="保存遥测帧至指定的 CSV 文件")
@@ -610,6 +644,10 @@ def main():
         if args.reset_arm:
             tuner.zero_arm()
             time.sleep(0.1)
+
+        if args.zero_offset is not None:
+            tuner.send_zero_offset(args.zero_offset)
+            tuner.current_params["ZERO"] = args.zero_offset
 
         # 急停具备最高执行优先级
         if args.stop:

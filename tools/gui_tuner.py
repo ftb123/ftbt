@@ -60,16 +60,27 @@ except Exception:
 CMD_SYNC_BYTE1 = 0xAA
 CMD_SYNC_BYTE2 = 0x55
 CMD_SET_PARAMS = 0x01
+CMD_SET_ZERO   = 0x02
 
 # 预设参数方案字典
 PARAM_PRESETS = {
-    "出厂官方基准 (推荐)": {
+    "静音平稳抗滑落方案 (推荐)": {
+        "K1": -24000,   # -23.438 (Q10) 坚实直立刚度，杜绝滑落
+        "K2": -1200,    # -1.172  (Q10) 适中阻尼消除晃荡，远低于1kHz啸叫门限
+        "K3": -4000,    # -3.906  (Q10) 稳健转臂定点约束
+        "K4": -3200,    # -3.125  (Q10) 充沛刹车阻尼给摆杆提供支撑基座
+        "KICK": 1179648,# 18.0 rad/s² (Q16) 标称起摆冲顶推力
+        "ZERO": 3196,   # 垂直绝对零位平衡基准
+        "DESC": "彻底消除电机刺耳啸叫与左右抽动，同时提供坚挺刚度消除软倒滑落。"
+    },
+    "出厂官方基准": {
         "K1": -35843,   # -35.003 (Q10) 摆杆直立刚度
         "K2": -3279,    # -3.202  (Q10) 摆杆速度阻尼
         "K3": -9996,    # -9.7622 (Q10) 转臂位置刚度
         "K4": -5932,    # -5.7926 (Q10) 转臂速度阻尼
         "KICK": 1179648,# 18.0 rad/s² (Q16) 起摆踢摆推力
-        "DESC": "赛题标准对标参数，平衡接杆平稳，静差与抖动极小。"
+        "ZERO": 3196,
+        "DESC": "赛题标准对标参数，高刚度快速接杆。"
     },
     "实物长稳防自转方案": {
         "K1": -30720,   # -30.000 (Q10)
@@ -77,6 +88,7 @@ PARAM_PRESETS = {
         "K3": -3584,    # -3.500  (Q10)
         "K4": -3072,    # -3.000  (Q10)
         "KICK": 1179648,# 18.0 rad/s² (Q16)
+        "ZERO": 3196,
         "DESC": "针对非对称重心物理偏心优化，大幅消除转臂持续单向自转漂移。"
     },
     "高刚度抗强扰方案": {
@@ -85,6 +97,7 @@ PARAM_PRESETS = {
         "K3": -12000,   # -11.719 (Q10)
         "K4": -7000,    # -6.836  (Q10)
         "KICK": 1441792,# 22.0 rad/s² (Q16)
+        "ZERO": 3196,
         "DESC": "适合现场演示外力推摆抗扰，姿态刚硬回正极其迅猛。"
     },
     "大推力强力起摆冲顶": {
@@ -93,6 +106,7 @@ PARAM_PRESETS = {
         "K3": -9996,
         "K4": -5932,
         "KICK": 1572864,# 24.0 rad/s² (Q16)
+        "ZERO": 3196,
         "DESC": "适合轴承摩擦偏大或冲顶欠冲两三度的机械套件，果断冲过死区。"
     }
 }
@@ -208,6 +222,23 @@ class SerialEngine:
                 return True
             except Exception as e:
                 print(f"[ERROR] 串口发送参数异常: {e}")
+                return False
+
+    def send_zero_offset(self, zero_val: int) -> bool:
+        """发送 6 字节 CMD_SET_ZERO (0x02) 数据帧，在线原子更新零位基准 (免重新按 SW3)"""
+        with self.lock:
+            if not self.is_connected():
+                return False
+            try:
+                val = int(zero_val) & 0x0FFF
+                payload = struct.pack(">H", val)
+                chk_sum = (CMD_SET_ZERO + sum(payload)) & 0xFF
+                pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_SET_ZERO) + payload + struct.pack(">B", chk_sum)
+                self.ser.write(pkt)
+                self.ser.flush()
+                return True
+            except Exception as e:
+                print(f"[ERROR] 串口发送零位参数异常: {e}")
                 return False
 
     def _rx_loop(self):
@@ -462,11 +493,12 @@ class FurutaTunerApp:
 
         # 当前调参内存值 (与硬件保持同步)
         self.current_params = {
-            "K1": -35843,
-            "K2": -3279,
-            "K3": -9996,
-            "K4": -5932,
-            "KICK": 1179648
+            "K1": -24000,
+            "K2": -1200,
+            "K3": -4000,
+            "K4": -3200,
+            "KICK": 1179648,
+            "ZERO": 3196
         }
         self.live_sync_var = tk.BooleanVar(value=False)
         self.last_sync_time = 0.0
@@ -485,6 +517,10 @@ class FurutaTunerApp:
         # 绑定常用快捷键
         self.root.bind("<space>", lambda e: self.on_emergency_stop())
         self.root.bind("<Escape>", lambda e: self.on_emergency_stop())
+        self.root.bind("<bracketleft>", lambda e: self.on_nudge_zero(-1))
+        self.root.bind("<bracketright>", lambda e: self.on_nudge_zero(1))
+        self.root.bind("<braceleft>", lambda e: self.on_nudge_zero(-5))
+        self.root.bind("<braceright>", lambda e: self.on_nudge_zero(5))
 
         # 启动定时刷新循环 (约 30 FPS)
         self.root.after(35, self._gui_update_loop)
@@ -706,17 +742,37 @@ class FurutaTunerApp:
         self.lbl_preset_desc = ttk.Label(preset_frame, text=PARAM_PRESETS["出厂官方基准 (推荐)"]["DESC"], font=("Microsoft YaHei", 8), foreground="#475569")
         self.lbl_preset_desc.pack(side=tk.BOTTOM, fill=tk.X, pady=(2, 0))
 
+        # 零位专用实时微调工具栏 (免按 SW3，支持在线步进与当前采样一键锁存)
+        zero_bar = ttk.LabelFrame(scroll_content, text="🎯 零位极速在线微调 (免按 SW3，彻底消除转臂单向自转漂移)", padding=6)
+        zero_bar.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
+
+        z_btn_row = ttk.Frame(zero_bar)
+        z_btn_row.pack(fill=tk.X)
+
+        ttk.Button(z_btn_row, text="◀◀ -5", width=6, command=lambda: self.on_nudge_zero(-5)).pack(side=tk.LEFT, padx=1)
+        ttk.Button(z_btn_row, text="◀ -1", width=5, command=lambda: self.on_nudge_zero(-1)).pack(side=tk.LEFT, padx=1)
+
+        self.lbl_zero_quick = ttk.Label(z_btn_row, text="当前零位: 3196 (Δ+0 / +0.00°)", font=("Consolas", 9, "bold"), foreground="#0369a1")
+        self.lbl_zero_quick.pack(side=tk.LEFT, padx=6)
+
+        ttk.Button(z_btn_row, text="+1 ▶", width=5, command=lambda: self.on_nudge_zero(1)).pack(side=tk.LEFT, padx=1)
+        ttk.Button(z_btn_row, text="+5 ▶▶", width=6, command=lambda: self.on_nudge_zero(5)).pack(side=tk.LEFT, padx=1)
+
+        ttk.Button(z_btn_row, text="🎯 采当前ADC为零位", command=self.on_capture_current_adc_as_zero).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(z_btn_row, text="🔄 复位3196", command=lambda: self.on_set_zero_direct(3196)).pack(side=tk.RIGHT, padx=2)
+
         # 参数调节滑块与微调控件
         tuner_card = ttk.LabelFrame(scroll_content, text="在线参数原子调节 (免重新编译，0延迟下发)", padding=6)
         tuner_card.pack(side=tk.TOP, fill=tk.X, expand=True)
 
         self.param_controls = {}
         param_defs = [
-            ("K1", "K1: 摆杆直立刚度", -60000, -10000, -35843, 500, "增大使摆杆更刚硬、回正更迅猛；过大会剧烈高频抖颤。"),
-            ("K2", "K2: 摆杆速度阻尼", -10000, -500, -3279, 100, "增大平抑 ADC 离散速度量化毛刺；过大会迟钝软摔。"),
-            ("K3", "K3: 转臂位置刚度", -25000, 0, -9996, 200, "增大克服转臂静摩擦死区；过大会引起转臂围绕零点摇晃。"),
-            ("K4", "K4: 转臂速度阻尼", -15000, 0, -5932, 200, "增大平抑转臂大动量飞车超调；过小转臂前冲漂移。"),
+            ("K1", "K1: 摆杆直立刚度", -60000, -10000, -24000, 500, "增大使摆杆更刚硬、回正更迅猛；过大会剧烈高频抖颤。"),
+            ("K2", "K2: 摆杆速度阻尼", -10000, -500, -1200, 100, "增大平抑低频晃动；超过-1600会激发电磁高频啸叫。"),
+            ("K3", "K3: 转臂位置刚度", -25000, 0, -4000, 200, "增大克服转臂静摩擦死区；过大会引起转臂围绕零点摇晃。"),
+            ("K4", "K4: 转臂速度阻尼", -15000, 0, -3200, 200, "增大平抑转臂大动量飞车超调；过小转臂前冲漂移。"),
             ("KICK", "KICK: 起摆踢摆推力", 500000, 2500000, 1179648, 65536, "果断冲过电位器死区；冲顶欠冲差两三度可增至 1500000。"),
+            ("ZERO", "ZERO: 倒立平衡零位", 2800, 3600, 3196, 1, "绝对垂直平衡基准码值(默认3196)。增大向前倾，减小向后倾；快捷键: '[' / ']' 微调±1, '{' / '}' 粗调±5。"),
         ]
 
         for idx, (pkey, title, min_v, max_v, def_v, step_v, tip_str) in enumerate(param_defs):
@@ -785,6 +841,10 @@ class FurutaTunerApp:
         elif key == "KICK":
             rad = raw_val / 65536.0
             return f"(推力: {rad:.1f} rad/s²)"
+        elif key == "ZERO":
+            delta = raw_val - 3196
+            deg = delta * 360.0 / 4096.0
+            return f"(Δ{delta:+d} / {deg:+.2f}°)"
         return ""
 
     def _step_param(self, key: str, step: int):
@@ -796,6 +856,8 @@ class FurutaTunerApp:
         ctrl["entry"].insert(0, str(new_v))
         ctrl["lbl_gain"].config(text=self._format_gain(key, new_v))
         self.current_params[key] = new_v
+        if key == "ZERO" and hasattr(self, "lbl_zero_quick"):
+            self.lbl_zero_quick.config(text=f"当前零位: {new_v} {self._format_gain('ZERO', new_v)}")
         if self.live_sync_var.get():
             self._trigger_live_sync()
 
@@ -806,6 +868,8 @@ class FurutaTunerApp:
         ctrl["entry"].insert(0, str(v))
         ctrl["lbl_gain"].config(text=self._format_gain(key, v))
         self.current_params[key] = v
+        if key == "ZERO" and hasattr(self, "lbl_zero_quick"):
+            self.lbl_zero_quick.config(text=f"当前零位: {v} {self._format_gain('ZERO', v)}")
         if self.live_sync_var.get():
             self._trigger_live_sync()
         else:
@@ -819,6 +883,8 @@ class FurutaTunerApp:
             ctrl["var"].set(v)
             ctrl["lbl_gain"].config(text=self._format_gain(key, v))
             self.current_params[key] = v
+            if key == "ZERO" and hasattr(self, "lbl_zero_quick"):
+                self.lbl_zero_quick.config(text=f"当前零位: {v} {self._format_gain('ZERO', v)}")
             if self.live_sync_var.get():
                 self._trigger_live_sync()
         except ValueError:
@@ -844,7 +910,7 @@ class FurutaTunerApp:
             self.set_status(f"已载入方案: {sel}，可点击【立即注入】下发。")
 
     def load_params_dict(self, p: Dict[str, int]):
-        for k in ["K1", "K2", "K3", "K4", "KICK"]:
+        for k in ["K1", "K2", "K3", "K4", "KICK", "ZERO"]:
             if k in p and k in self.param_controls:
                 v = p[k]
                 ctrl = self.param_controls[k]
@@ -853,6 +919,8 @@ class FurutaTunerApp:
                 ctrl["entry"].insert(0, str(v))
                 ctrl["lbl_gain"].config(text=self._format_gain(k, v))
                 self.current_params[k] = v
+        if "ZERO" in p and hasattr(self, "lbl_zero_quick"):
+            self.lbl_zero_quick.config(text=f"当前零位: {p['ZERO']} {self._format_gain('ZERO', p['ZERO'])}")
 
     # -------------------------------------------------------------------------
     # Tab 2: 📖 实物闭环调参全景指南 (内置富文本排版 + 一键填入对策按键)
@@ -1182,18 +1250,78 @@ class FurutaTunerApp:
         self.engine.send_cmd("R")
         self.set_status("⏪ 已发送恢复板载默认参数指令 (R)。")
 
+    def on_nudge_zero(self, delta: int):
+        """在线实时增减零位偏置 (免按 SW3 立即生效，消除单向漂移)"""
+        cur = self.current_params.get("ZERO", 3196)
+        new_v = max(2000, min(4000, cur + delta))
+        if "ZERO" in self.param_controls:
+            ctrl = self.param_controls["ZERO"]
+            ctrl["var"].set(new_v)
+            ctrl["entry"].delete(0, tk.END)
+            ctrl["entry"].insert(0, str(new_v))
+            ctrl["lbl_gain"].config(text=self._format_gain("ZERO", new_v))
+        self.current_params["ZERO"] = new_v
+        if hasattr(self, "lbl_zero_quick"):
+            self.lbl_zero_quick.config(text=f"当前零位: {new_v} {self._format_gain('ZERO', new_v)}")
+        if self.engine.is_connected():
+            self.engine.send_zero_offset(new_v)
+            deg = (new_v - 3196) * 360.0 / 4096.0
+            self.set_status(f"🎯 零位已微调 {delta:+d} -> 当前 ZR={new_v} (偏移 {deg:+.2f}°)")
+        else:
+            self.set_status(f"📝 零位设为 {new_v} (串口未连接，请先连接板卡)")
+
+    def on_set_zero_direct(self, val: int):
+        """直接指定零位基准码值"""
+        val = max(2000, min(4000, val))
+        if "ZERO" in self.param_controls:
+            ctrl = self.param_controls["ZERO"]
+            ctrl["var"].set(val)
+            ctrl["entry"].delete(0, tk.END)
+            ctrl["entry"].insert(0, str(val))
+            ctrl["lbl_gain"].config(text=self._format_gain("ZERO", val))
+        self.current_params["ZERO"] = val
+        if hasattr(self, "lbl_zero_quick"):
+            self.lbl_zero_quick.config(text=f"当前零位: {val} {self._format_gain('ZERO', val)}")
+        if self.engine.is_connected():
+            self.engine.send_zero_offset(val)
+            self.set_status(f"🎯 零位已设置为 {val} 并原子注入板卡！")
+        else:
+            self.set_status(f"📝 零位设为 {val} (串口未连接)")
+
+    def on_capture_current_adc_as_zero(self):
+        """一键采集当前 ADC 并计算对齐为绝对倒立零位 (免按 SW3)"""
+        if not self.latest_frame:
+            messagebox.showinfo("提示", "尚未接收到有效遥测数据，请先连接板卡调试串口。")
+            return
+        adc = self.latest_frame.raw_adc
+        if adc < 1800 or adc > 3900:
+            # 自然悬垂态: 利用重力铅垂线基准 +2280 映射至倒立顶位
+            new_zr = (adc + 2280) % 4096
+            tip_msg = f"检测到摆杆当前自然下垂 (ADC={adc})。\n利用地球重力铅垂线基准:\n{adc} + 2280 = {new_zr}\n是否立即将 {new_zr} 设为新零位基准？"
+        else:
+            # 已扶直或在倒立区: 直接对齐
+            new_zr = adc
+            tip_msg = f"检测到摆杆已处于直立区 (ADC={adc})。\n是否直接将当前采样值 {new_zr} 设为绝对倒立零位？"
+        ans = messagebox.askyesno("零位对齐确认", tip_msg)
+        if ans:
+            self.on_set_zero_direct(new_zr)
+
     def on_apply_params(self, silent=False):
-        """发送 23 字节调参数据帧"""
+        """发送 23 字节调参数据帧与 6 字节零位数据帧"""
         if not self.engine.is_connected():
             if not silent:
                 messagebox.showwarning("串口未连接", "串口尚未建立连接！\n请先在界面左上方选择端口并点击【🔌 连接板卡】。")
                 self.set_status("⚠️ 串口未连接，参数未能注入板卡！")
             return
         p = self.current_params
-        ok = self.engine.send_params(p["K1"], p["K2"], p["K3"], p["K4"], p["KICK"])
-        if ok:
+        ok_lqr = self.engine.send_params(p["K1"], p["K2"], p["K3"], p["K4"], p["KICK"])
+        ok_zero = True
+        if "ZERO" in p:
+            ok_zero = self.engine.send_zero_offset(p["ZERO"])
+        if ok_lqr and ok_zero:
             if not silent:
-                self.set_status(f"📤 参数已毫秒级原子注入 -> K1={p['K1']} K2={p['K2']} K3={p['K3']} K4={p['K4']} KICK={p['KICK']}")
+                zr_str = f" ZERO={p.get('ZERO', 3196)}" if "ZERO" in p else ""
+                self.set_status(f"📤 参数已毫秒级原子注入 -> K1={p['K1']} K2={p['K2']} K3={p['K3']} K4={p['K4']}{zr_str}")
         else:
             if not silent:
                 self.set_status("⚠️ 参数发送失败，请检查串口连接！")
@@ -1344,12 +1472,14 @@ class FurutaTunerApp:
 
     def on_flash_to_fpga(self):
         """一键固化写回源码并重新烧录 FPGA"""
+        zr_val = self.current_params.get("ZERO", 3196)
         ans = messagebox.askyesno("固化烧录确认", f"准备将当前调参面板中的参数:\n\n"
                                                f"K1 = {self.current_params['K1']}\n"
                                                f"K2 = {self.current_params['K2']}\n"
                                                f"K3 = {self.current_params['K3']}\n"
                                                f"K4 = {self.current_params['K4']}\n"
-                                               f"KICK = {self.current_params['KICK']}\n\n"
+                                               f"KICK = {self.current_params['KICK']}\n"
+                                               f"ZERO = {zr_val} (零位基准)\n\n"
                                                f"自动写回 Verilog 源码并调用 Gowin EDA 进行综合与 SRAM 烧录？\n"
                                                f"(耗时约 50 秒)")
         if not ans:
@@ -1360,6 +1490,7 @@ class FurutaTunerApp:
             cmd = [sys.executable, os.path.join(os.path.dirname(__file__), "hil_serial_tuner.py"),
                    "--set", str(self.current_params["K1"]), str(self.current_params["K2"]),
                    str(self.current_params["K3"]), str(self.current_params["K4"]), str(self.current_params["KICK"]),
+                   "--zero-offset", str(zr_val),
                    "--flash"]
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)

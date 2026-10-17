@@ -751,6 +751,8 @@ class FurutaTunerApp:
         self.current_params[key] = v
         if self.live_sync_var.get():
             self._trigger_live_sync()
+        else:
+            self.set_status(f"📝 {key} 设为 {v} (未下发: 请点击【立即注入当前参数至板卡】，或勾选上方即时注入)")
 
     def _on_entry_submitted(self, key: str):
         ctrl = self.param_controls[key]
@@ -1125,10 +1127,19 @@ class FurutaTunerApp:
 
     def on_apply_params(self, silent=False):
         """发送 23 字节调参数据帧"""
+        if not self.engine.is_connected():
+            if not silent:
+                messagebox.showwarning("串口未连接", "串口尚未建立连接！\n请先在界面左上方选择端口并点击【🔌 连接板卡】。")
+                self.set_status("⚠️ 串口未连接，参数未能注入板卡！")
+            return
         p = self.current_params
         ok = self.engine.send_params(p["K1"], p["K2"], p["K3"], p["K4"], p["KICK"])
-        if ok and not silent:
-            self.set_status(f"📤 参数已毫秒级原子注入 -> K1={p['K1']} K2={p['K2']} K3={p['K3']} K4={p['K4']} KICK={p['KICK']}")
+        if ok:
+            if not silent:
+                self.set_status(f"📤 参数已毫秒级原子注入 -> K1={p['K1']} K2={p['K2']} K3={p['K3']} K4={p['K4']} KICK={p['KICK']}")
+        else:
+            if not silent:
+                self.set_status("⚠️ 参数发送失败，请检查串口连接！")
 
     def on_toggle_scope_pause(self):
         paused = self.scope.toggle_pause()

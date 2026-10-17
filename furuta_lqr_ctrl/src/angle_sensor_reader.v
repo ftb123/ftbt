@@ -181,7 +181,7 @@ module angle_sensor_reader #(
     // 一阶 IIR 滤波: dtheta = dtheta + 0.35 * (dtheta_raw - dtheta)
     // -------------------------------------------------------------------------
     localparam signed [31:0] SCALE_NUM_Q16    = 32'sd411775;
-    localparam signed [31:0] FILTER_ALPHA_Q16 = 32'sd13107; // 滤波系数 0.20 * 65536 (截止频率降至 ~18Hz，消除量化毛刺与抽动)
+    localparam signed [31:0] FILTER_ALPHA_Q16 = 32'sd7864;  // 滤波系数 0.12 * 65536 (截止频率 ~11Hz，彻底消除 10 位 ADC 离散速度底噪与电机高频抽动)
 
     // 64 位中间乘法节点避免位宽截断与符号位混淆
     wire signed [63:0] diff_scaled_64     = $signed({{51{diff_unwrapped[12]}}, diff_unwrapped}) * $signed(SCALE_NUM_Q16);

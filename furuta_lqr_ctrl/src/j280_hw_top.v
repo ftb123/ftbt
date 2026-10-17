@@ -548,13 +548,13 @@ module j280_hw_top #(
     // J280 直流减速电机在 PWM < 80 (~1.0V) 时受齿轮箱与轴承静摩擦卡滞不动。
     // 若采用硬阶跃死区补偿，过零处会引起 H 桥抖颤与高频蜂鸣；
     // 本逻辑采用 C0 连续分段平滑过渡:
-    // 1. |pwm| <= 24: 小信号线性增益平滑放大 3.5 倍，过零点 f(0)=0 绝对无阶跃、无抖动；
-    // 2. |pwm| > 24:  平滑衔接 +60 PWM 摩擦前馈 (pwm + 60 或 pwm - 60)；
+    // 1. |pwm| <= 30: 小信号线性增益温和放大 2.0 倍 (pwm <<< 1)，过零点 f(0)=0 绝对连续平滑，抑制电机高频蜂鸣微颤；
+    // 2. |pwm| > 30:  平滑衔接 +30 PWM 摩擦前馈 (在 pwm=30 处: 30*2.0=60 与 30+30=60 完全 C0 连续，零台阶跃变)；
     // 3. 幅值保护: 严格钳位在 ±1000 动力轨内；仅在 BALANCE 平衡态介入。
-    wire signed [15:0] pwm_boost_small = final_pwm_duty + (final_pwm_duty <<< 1) + (final_pwm_duty >>> 1); // 3.5 * pwm
+    wire signed [15:0] pwm_boost_small = final_pwm_duty <<< 1; // 2.0 * pwm (温和连续无高频啸叫)
     wire signed [15:0] pwm_with_friction = 
-        (final_pwm_duty > 16'sd24)  ? (final_pwm_duty + 16'sd60) :
-        ((final_pwm_duty < -16'sd24) ? (final_pwm_duty - 16'sd60) : pwm_boost_small);
+        (final_pwm_duty > 16'sd30)  ? (final_pwm_duty + 16'sd30) :
+        ((final_pwm_duty < -16'sd30) ? (final_pwm_duty - 16'sd30) : pwm_boost_small);
 
     wire signed [15:0] pwm_comp_clamped = 
         (pwm_with_friction > 16'sd1000)  ? 16'sd1000 :

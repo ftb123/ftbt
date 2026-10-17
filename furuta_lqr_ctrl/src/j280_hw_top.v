@@ -177,27 +177,44 @@ module j280_hw_top #(
     wire signed [17:0] param_k4_18;
     wire signed [31:0] param_kick_acc_q16;
     wire        param_updated_pulse;
+    wire [11:0] param_zero_offset_12;
+    wire        param_zero_updated_pulse;
+
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3196; // 实物真机绝对垂直倒立平衡点 (大样本实测摆杆真实重心物理零点，自平衡中值 3188~3204 最佳折中)
+
+    wire [11:0] raw_adc_data;
+    wire        sample_done;
+
+    wire sw3_trigger = key_pulse[2] | cmd_sw3_pulse; // SW3: 零位标定脉冲
+
+    wire [11:0] sw3_calib_val = (raw_adc_data < 12'd1800 || raw_adc_data > 12'd3900) ?
+                                (raw_adc_data + 12'd2280) : raw_adc_data;
 
     uart_cmd_rx #(
-        .CLK_FREQ_HZ(CLK_FREQ_HZ),
-        .UART_BAUD  (115_200)
+        .CLK_FREQ_HZ    (CLK_FREQ_HZ),
+        .UART_BAUD      (115_200),
+        .DEF_ZERO_OFFSET(DEF_ZERO_OFFSET)
     ) u_cmd_rx (
-        .clk                  (clk_50m),
-        .rst_n                (rst_n),
-        .uart_rx              (uart_rx),
-        .cmd_sw1_pulse        (cmd_sw1_pulse),
-        .cmd_sw2_pulse        (cmd_sw2_pulse),
-        .cmd_sw3_pulse        (cmd_sw3_pulse),
-        .cmd_sw4_pulse        (cmd_sw4_pulse),
-        .cmd_reset_pulse      (cmd_reset_pulse),
-        .cmd_motor_start_pulse(cmd_motor_start_pulse),
-        .cmd_motor_stop_pulse (cmd_motor_stop_pulse),
-        .param_k1_18          (param_k1_18),
-        .param_k2_18          (param_k2_18),
-        .param_k3_18          (param_k3_18),
-        .param_k4_18          (param_k4_18),
-        .param_kick_acc_q16   (param_kick_acc_q16),
-        .param_updated_pulse  (param_updated_pulse)
+        .clk                     (clk_50m),
+        .rst_n                   (rst_n),
+        .uart_rx                 (uart_rx),
+        .cmd_sw1_pulse           (cmd_sw1_pulse),
+        .cmd_sw2_pulse           (cmd_sw2_pulse),
+        .cmd_sw3_pulse           (cmd_sw3_pulse),
+        .cmd_sw4_pulse           (cmd_sw4_pulse),
+        .cmd_reset_pulse         (cmd_reset_pulse),
+        .cmd_motor_start_pulse   (cmd_motor_start_pulse),
+        .cmd_motor_stop_pulse    (cmd_motor_stop_pulse),
+        .param_k1_18             (param_k1_18),
+        .param_k2_18             (param_k2_18),
+        .param_k3_18             (param_k3_18),
+        .param_k4_18             (param_k4_18),
+        .param_kick_acc_q16      (param_kick_acc_q16),
+        .param_updated_pulse     (param_updated_pulse),
+        .param_zero_offset_12    (param_zero_offset_12),
+        .param_zero_updated_pulse(param_zero_updated_pulse),
+        .hw_calib_zero_in        (sw3_calib_val),
+        .hw_calib_pulse_in       (sw3_trigger && adc_has_sampled)
     );
 
     // 双通道控制融合与安全启停仲裁:
@@ -207,7 +224,6 @@ module j280_hw_top #(
     // 3. 运行中再次发送 'S' 串口切换指令，等效点按 SW1 关断电机
     // 4. 转臂软限位保护报警 (soft_limit_err) 强制断开使能自锁，防绞线
     wire clear_pos_pulse = key_pulse[1] | cmd_sw2_pulse; // SW2: 转臂位置清零脉冲
-    wire sw3_trigger     = key_pulse[2] | cmd_sw3_pulse; // SW3: 零位标定脉冲
     wire sw4_trigger     = key_pulse[3] | cmd_sw4_pulse; // SW4: 轨迹模式脉冲
 
     wire motor_stop_event  = (key_pulse[0] && motor_en_latch) ||
@@ -234,10 +250,7 @@ module j280_hw_top #(
         end
     end
 
-    // SW3 绝对垂直零位自适应锁存逻辑
-    wire [11:0] raw_adc_data;
-    wire        sample_done;
-
+    // SW3 与串口在线零位设定与自适应锁存逻辑
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             adc_has_sampled <= 1'b0;
@@ -246,11 +259,13 @@ module j280_hw_top #(
         end
     end
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3196; // 实物真机绝对垂直倒立平衡点 (大样本实测摆杆真实重心物理零点，自平衡中值 3188~3204 最佳折中)
-
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             zero_offset_reg <= DEF_ZERO_OFFSET;
+            zero_calibrated <= 1'b1;
+        end else if (param_zero_updated_pulse) begin
+            // 串口在线微调/直接设定零位 (免按 SW3)
+            zero_offset_reg <= param_zero_offset_12;
             zero_calibrated <= 1'b1;
         end else if (sw3_trigger && adc_has_sampled) begin
             // SW3 智能零位自适应标定:
@@ -258,11 +273,7 @@ module j280_hw_top #(
             //    利用重力铅垂线基准，自动 +2280 映射至绝对垂直倒立顶位 (916 + 2280 = 3196，消除人手扶直倾斜误差)
             // 2. 若摆杆已处于倒立平衡区 (1800 <= ADC <= 3900，如实物扶直或 ModelSim 仿真 2048 注入):
             //    直接锁存当前采样值作为绝对倒立零位 (严格兼容 ModelSim 自动化回归判据)
-            if (raw_adc_data < 12'd1800 || raw_adc_data > 12'd3900) begin
-                zero_offset_reg <= raw_adc_data + 12'd2280;
-            end else begin
-                zero_offset_reg <= raw_adc_data;
-            end
+            zero_offset_reg <= sw3_calib_val;
             zero_calibrated <= 1'b1;
         end
     end

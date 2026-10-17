@@ -26,7 +26,8 @@ module uart_cmd_rx #(
     parameter signed [17:0] DEF_K2 = -18'sd2048,            // -2.0 V/(rad/s) (平抑 10 位 ADC 量化底噪与速度毛刺)
     parameter signed [17:0] DEF_K3 = -18'sd3584,            // -3.5 V/rad (稳健转臂定点刚度，消除单向漂移发散)
     parameter signed [17:0] DEF_K4 = -18'sd3072,            // -3.0 V/(rad/s) (强阻尼快速平抑转臂速度过冲)
-    parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd1179648 // 18.0 rad/s^2 * 65536 (实测平滑起摆冲顶推力)
+    parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd1179648, // 18.0 rad/s^2 * 65536 (实测平滑起摆冲顶推力)
+    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3196      // 默认垂直绝对零位基准
 )(
     input  wire                   clk,
     input  wire                   rst_n,
@@ -47,7 +48,13 @@ module uart_cmd_rx #(
     output reg  signed [17:0]     param_k3_18,
     output reg  signed [17:0]     param_k4_18,
     output reg  signed [31:0]     param_kick_acc_q16,
-    output reg                    param_updated_pulse  // 参数更新单拍脉冲
+    output reg                    param_updated_pulse, // 参数更新单拍脉冲
+
+    // 零位在线微调与设定寄存器接口
+    output reg  [11:0]            param_zero_offset_12,
+    output reg                    param_zero_updated_pulse,
+    input  wire [11:0]            hw_calib_zero_in,    // 外部按键/自动标定锁存的新零位同步输入
+    input  wire                   hw_calib_pulse_in    // 外部标定有效脉冲
 );
 
     // -------------------------------------------------------------------------
@@ -153,6 +160,7 @@ module uart_cmd_rx #(
     localparam [2:0] PKT_CHK   = 3'd4;
 
     reg [2:0]  pkt_state;
+    reg [7:0]  pkt_cmd;
     reg [4:0]  byte_idx;
     reg [7:0]  chk_sum;
     reg [7:0]  pkt_buf [19:0];
@@ -168,33 +176,42 @@ module uart_cmd_rx #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            cmd_sw1_pulse         <= 1'b0;
-            cmd_sw2_pulse         <= 1'b0;
-            cmd_sw3_pulse         <= 1'b0;
-            cmd_sw4_pulse         <= 1'b0;
-            cmd_reset_pulse       <= 1'b0;
-            cmd_motor_start_pulse <= 1'b0;
-            cmd_motor_stop_pulse  <= 1'b0;
-            param_k1_18           <= DEF_K1;
-            param_k2_18           <= DEF_K2;
-            param_k3_18           <= DEF_K3;
-            param_k4_18           <= DEF_K4;
-            param_kick_acc_q16    <= DEF_KICK_ACC_Q16;
-            param_updated_pulse   <= 1'b0;
-            pkt_state             <= PKT_IDLE;
-            byte_idx              <= 5'd0;
-            chk_sum               <= 8'd0;
-            timeout_cnt           <= 24'd0;
+            cmd_sw1_pulse            <= 1'b0;
+            cmd_sw2_pulse            <= 1'b0;
+            cmd_sw3_pulse            <= 1'b0;
+            cmd_sw4_pulse            <= 1'b0;
+            cmd_reset_pulse          <= 1'b0;
+            cmd_motor_start_pulse    <= 1'b0;
+            cmd_motor_stop_pulse     <= 1'b0;
+            param_k1_18              <= DEF_K1;
+            param_k2_18              <= DEF_K2;
+            param_k3_18              <= DEF_K3;
+            param_k4_18              <= DEF_K4;
+            param_kick_acc_q16       <= DEF_KICK_ACC_Q16;
+            param_updated_pulse      <= 1'b0;
+            param_zero_offset_12     <= DEF_ZERO_OFFSET;
+            param_zero_updated_pulse <= 1'b0;
+            pkt_state                <= PKT_IDLE;
+            pkt_cmd                  <= 8'd0;
+            byte_idx                 <= 5'd0;
+            chk_sum                  <= 8'd0;
+            timeout_cnt              <= 24'd0;
         end else begin
             // 默认单拍脉冲清零
-            cmd_sw1_pulse         <= 1'b0;
-            cmd_sw2_pulse         <= 1'b0;
-            cmd_sw3_pulse         <= 1'b0;
-            cmd_sw4_pulse         <= 1'b0;
-            cmd_reset_pulse       <= 1'b0;
-            cmd_motor_start_pulse <= 1'b0;
-            cmd_motor_stop_pulse  <= 1'b0;
-            param_updated_pulse   <= 1'b0;
+            cmd_sw1_pulse            <= 1'b0;
+            cmd_sw2_pulse            <= 1'b0;
+            cmd_sw3_pulse            <= 1'b0;
+            cmd_sw4_pulse            <= 1'b0;
+            cmd_reset_pulse          <= 1'b0;
+            cmd_motor_start_pulse    <= 1'b0;
+            cmd_motor_stop_pulse     <= 1'b0;
+            param_updated_pulse      <= 1'b0;
+            param_zero_updated_pulse <= 1'b0;
+
+            // 硬件按键/自动标定触发时，同步更新内部零位寄存器
+            if (hw_calib_pulse_in) begin
+                param_zero_offset_12 <= hw_calib_zero_in;
+            end
 
             // 超时计数
             if (pkt_state != PKT_IDLE) begin
@@ -229,13 +246,27 @@ module uart_cmd_rx #(
                             cmd_sw3_pulse <= 1'b1;
                         end else if (rx_byte == 8'h4D || rx_byte == 8'h6D) begin // 'M' / 'm' (模式)
                             cmd_sw4_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h2B) begin                     // '+' (零位微调 +1)
+                            param_zero_offset_12     <= param_zero_offset_12 + 12'd1;
+                            param_zero_updated_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h2D) begin                     // '-' (零位微调 -1)
+                            param_zero_offset_12     <= param_zero_offset_12 - 12'd1;
+                            param_zero_updated_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h5D) begin                     // ']' (零位粗调 +5)
+                            param_zero_offset_12     <= param_zero_offset_12 + 12'd5;
+                            param_zero_updated_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h5B) begin                     // '[' (零位粗调 -5)
+                            param_zero_offset_12     <= param_zero_offset_12 - 12'd5;
+                            param_zero_updated_pulse <= 1'b1;
                         end else if (rx_byte == 8'h52 || rx_byte == 8'h72) begin // 'R' / 'r' (重置参数)
-                            param_k1_18        <= DEF_K1;
-                            param_k2_18        <= DEF_K2;
-                            param_k3_18        <= DEF_K3;
-                            param_k4_18        <= DEF_K4;
-                            param_kick_acc_q16 <= DEF_KICK_ACC_Q16;
-                            cmd_reset_pulse    <= 1'b1;
+                            param_k1_18              <= DEF_K1;
+                            param_k2_18              <= DEF_K2;
+                            param_k3_18              <= DEF_K3;
+                            param_k4_18              <= DEF_K4;
+                            param_kick_acc_q16       <= DEF_KICK_ACC_Q16;
+                            param_zero_offset_12     <= DEF_ZERO_OFFSET;
+                            param_zero_updated_pulse <= 1'b1;
+                            cmd_reset_pulse          <= 1'b1;
                         end else if (rx_byte == 8'hAA) begin
                             // 2. 检测到二进制调参帧同步字 1
                             pkt_state <= PKT_SYNC2;
@@ -251,8 +282,14 @@ module uart_cmd_rx #(
 
                     PKT_CMD: begin
                         if (rx_byte == 8'h01) begin // CMD_SET_PARAMS (0x01)
+                            pkt_cmd   <= 8'h01;
                             byte_idx  <= 5'd0;
                             chk_sum   <= 8'h01;
+                            pkt_state <= PKT_DATA;
+                        end else if (rx_byte == 8'h02) begin // CMD_SET_ZERO (0x02)
+                            pkt_cmd   <= 8'h02;
+                            byte_idx  <= 5'd0;
+                            chk_sum   <= 8'h02;
                             pkt_state <= PKT_DATA;
                         end else begin
                             pkt_state <= PKT_IDLE;
@@ -262,7 +299,9 @@ module uart_cmd_rx #(
                     PKT_DATA: begin
                         pkt_buf[byte_idx] <= rx_byte;
                         chk_sum           <= chk_sum + rx_byte;
-                        if (byte_idx == 5'd19) begin
+                        if (pkt_cmd == 8'h02 && byte_idx == 5'd1) begin
+                            pkt_state <= PKT_CHK;
+                        end else if (pkt_cmd == 8'h01 && byte_idx == 5'd19) begin
                             pkt_state <= PKT_CHK;
                         end else begin
                             byte_idx <= byte_idx + 1'b1;
@@ -271,13 +310,19 @@ module uart_cmd_rx #(
 
                     PKT_CHK: begin
                         if (rx_byte == chk_sum) begin
-                            // 校验通过，原子装载全部 5 项控制参数
-                            param_k1_18         <= full_k1[17:0];
-                            param_k2_18         <= full_k2[17:0];
-                            param_k3_18         <= full_k3[17:0];
-                            param_k4_18         <= full_k4[17:0];
-                            param_kick_acc_q16  <= full_kick;
-                            param_updated_pulse <= 1'b1;
+                            if (pkt_cmd == 8'h01) begin
+                                // 校验通过，原子装载全部 5 项控制参数
+                                param_k1_18         <= full_k1[17:0];
+                                param_k2_18         <= full_k2[17:0];
+                                param_k3_18         <= full_k3[17:0];
+                                param_k4_18         <= full_k4[17:0];
+                                param_kick_acc_q16  <= full_kick;
+                                param_updated_pulse <= 1'b1;
+                            end else if (pkt_cmd == 8'h02) begin
+                                // 校验通过，原子装载 12 位零位参数
+                                param_zero_offset_12     <= {pkt_buf[0][3:0], pkt_buf[1]};
+                                param_zero_updated_pulse <= 1'b1;
+                            end
                         end
                         pkt_state <= PKT_IDLE;
                     end

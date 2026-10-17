@@ -258,7 +258,7 @@ class SerialEngine:
 class RealtimeOscilloscope(tk.Frame):
     """基于纯 Tkinter Canvas 实现的高帧率多通道动态波形示波器"""
 
-    def __init__(self, parent, width=640, height=360, **kwargs):
+    def __init__(self, parent, width=540, height=260, **kwargs):
         super().__init__(parent, **kwargs)
         self.width = width
         self.height = height
@@ -278,8 +278,8 @@ class RealtimeOscilloscope(tk.Frame):
         self.paused = False
 
     def _on_resize(self, event):
-        self.width = max(300, event.width)
-        self.height = max(200, event.height)
+        self.width = max(260, event.width)
+        self.height = max(180, event.height)
         self.canvas.config(width=self.width, height=self.height)
         self.redraw()
 
@@ -388,6 +388,59 @@ class RealtimeOscilloscope(tk.Frame):
 
 
 # =============================================================================
+# 3.1 跨平台垂直自适应滚动容器 (ScrollableFrame)
+# =============================================================================
+class ScrollableFrame(ttk.Frame):
+    """带平滑自适应宽度和鼠标滚轮支持的垂直滚动面板"""
+
+    def __init__(self, container, *args, **kwargs):
+        super().__init__(container, *args, **kwargs)
+        self.canvas = tk.Canvas(self, borderwidth=0, highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.scroll_window = ttk.Frame(self.canvas)
+
+        self.scroll_window.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        )
+
+        self.canvas_win = self.canvas.create_window((0, 0), window=self.scroll_window, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.bind('<Configure>', self._on_canvas_configure)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar.pack(side="right", fill="y")
+
+        # 鼠标进入容器区域时全局绑定滚轮事件，移出时解绑
+        self.bind("<Enter>", self._bind_mousewheel)
+        self.bind("<Leave>", self._unbind_mousewheel)
+        self.scroll_window.bind("<Enter>", self._bind_mousewheel)
+        self.scroll_window.bind("<Leave>", self._unbind_mousewheel)
+
+    def _on_canvas_configure(self, event):
+        self.canvas.itemconfig(self.canvas_win, width=event.width)
+
+    def _bind_mousewheel(self, event=None):
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind_all("<Button-4>", self._on_mousewheel_linux)
+        self.canvas.bind_all("<Button-5>", self._on_mousewheel_linux)
+
+    def _unbind_mousewheel(self, event=None):
+        self.canvas.unbind_all("<MouseWheel>")
+        self.canvas.unbind_all("<Button-4>")
+        self.canvas.unbind_all("<Button-5>")
+
+    def _on_mousewheel(self, event):
+        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    def _on_mousewheel_linux(self, event):
+        if event.num == 4:
+            self.canvas.yview_scroll(-1, "units")
+        elif event.num == 5:
+            self.canvas.yview_scroll(1, "units")
+
+
+# =============================================================================
 # 4. 主上位机图形窗口 GUI 类
 # =============================================================================
 class FurutaTunerApp:
@@ -396,8 +449,8 @@ class FurutaTunerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("J280 姿态控制系统 —— 实时闭环图形化调参工作台 (GW2A-55C)")
-        self.root.geometry("1180x820")
-        self.root.minsize(980, 720)
+        self.root.geometry("1060x650")
+        self.root.minsize(820, 480)
 
         # 设置现代化视觉风格
         self._init_styles()
@@ -575,43 +628,72 @@ class FurutaTunerApp:
         self.btn_scope_pause = ttk.Button(scope_tools, text="⏸️ 暂停", width=8, command=self.on_toggle_scope_pause)
         self.btn_scope_pause.pack(side=tk.RIGHT, padx=2)
 
-        self.btn_scope_clear = ttk.Button(scope_tools, text="🧹 清屏", width=8, command=self.on_clear_scope)
+        self.btn_scope_clear = ttk.Button(scope_tools, text="🧹 清屏", width=7, command=self.on_clear_scope)
         self.btn_scope_clear.pack(side=tk.RIGHT, padx=2)
 
-        # 示波器控件
-        self.scope = RealtimeOscilloscope(left_frame, width=580, height=420)
+        # 示波器控件 (自适应缩放)
+        self.scope = RealtimeOscilloscope(left_frame, width=520, height=260)
         self.scope.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         # 底部数字仪表卡片
-        meter_card = ttk.LabelFrame(left_frame, text="当前姿态关键量测仪表", padding=6)
-        meter_card.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        meter_card = ttk.LabelFrame(left_frame, text="当前姿态关键量测仪表", padding=4)
+        meter_card.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
 
-        col_w = 4
-        self.lbl_val_theta = ttk.Label(meter_card, text="摆杆偏角: +00.0°", font=("Consolas", 11, "bold"), foreground="#0284c7")
-        self.lbl_val_theta.grid(row=0, column=0, padx=10, pady=2, sticky="w")
+        self.lbl_val_theta = ttk.Label(meter_card, text="摆杆偏角: +00.0°", font=("Consolas", 10, "bold"), foreground="#0284c7")
+        self.lbl_val_theta.grid(row=0, column=0, padx=8, pady=1, sticky="w")
 
-        self.lbl_val_alpha = ttk.Label(meter_card, text="转臂偏角: +00.0°", font=("Consolas", 11, "bold"), foreground="#d97706")
-        self.lbl_val_alpha.grid(row=0, column=1, padx=10, pady=2, sticky="w")
+        self.lbl_val_alpha = ttk.Label(meter_card, text="转臂偏角: +00.0°", font=("Consolas", 10, "bold"), foreground="#d97706")
+        self.lbl_val_alpha.grid(row=0, column=1, padx=8, pady=1, sticky="w")
 
-        self.lbl_val_pwm = ttk.Label(meter_card, text="电机 PWM: +0000", font=("Consolas", 11, "bold"), foreground="#9333ea")
-        self.lbl_val_pwm.grid(row=0, column=2, padx=10, pady=2, sticky="w")
+        self.lbl_val_pwm = ttk.Label(meter_card, text="电机 PWM: +0000", font=("Consolas", 10, "bold"), foreground="#9333ea")
+        self.lbl_val_pwm.grid(row=0, column=2, padx=8, pady=1, sticky="w")
 
-        self.lbl_val_adc = ttk.Label(meter_card, text="ADC采样: 2048 (ZR=3196)", font=("Consolas", 10))
-        self.lbl_val_adc.grid(row=1, column=0, padx=10, pady=2, sticky="w")
+        self.lbl_val_adc = ttk.Label(meter_card, text="ADC采样: 2048 (ZR=3196)", font=("Consolas", 9))
+        self.lbl_val_adc.grid(row=1, column=0, padx=8, pady=1, sticky="w")
 
-        self.lbl_val_pulse = ttk.Label(meter_card, text="编码器脉冲: +00000", font=("Consolas", 10))
-        self.lbl_val_pulse.grid(row=1, column=1, padx=10, pady=2, sticky="w")
+        self.lbl_val_pulse = ttk.Label(meter_card, text="编码器脉冲: +00000", font=("Consolas", 9))
+        self.lbl_val_pulse.grid(row=1, column=1, padx=8, pady=1, sticky="w")
 
         self.lbl_val_fsm_text = ttk.Label(meter_card, text="状态机: 待机挂起 (HANGING)", font=("Microsoft YaHei", 9))
-        self.lbl_val_fsm_text.grid(row=1, column=2, padx=10, pady=2, sticky="w")
+        self.lbl_val_fsm_text.grid(row=1, column=2, padx=8, pady=1, sticky="w")
 
         # 右侧面板: 参数调节控制器
-        right_frame = ttk.Frame(paned, padding=6)
+        right_frame = ttk.Frame(paned, padding=4)
         paned.add(right_frame, weight=2)
 
+        # 底部常驻核心动作区 (固定在最底端，无论屏幕大小绝对不被遮挡！)
+        act_frame = ttk.Frame(right_frame, padding=(0, 4))
+        act_frame.pack(side=tk.BOTTOM, fill=tk.X)
+
+        sync_check = ttk.Checkbutton(act_frame, text="⚡ 拖动滑块即时自动注入板卡", variable=self.live_sync_var)
+        sync_check.pack(side=tk.TOP, anchor="w", pady=(0, 2))
+
+        btn_row1 = ttk.Frame(act_frame)
+        btn_row1.pack(fill=tk.X, pady=1)
+
+        self.btn_apply = tk.Button(btn_row1, text="📤 立即注入当前参数至板卡", bg="#0284c7", fg="white", activebackground="#0369a1",
+                                   font=("Microsoft YaHei", 10, "bold"), pady=4, cursor="hand2", command=self.on_apply_params)
+        self.btn_apply.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        btn_row2 = ttk.Frame(act_frame)
+        btn_row2.pack(fill=tk.X, pady=1)
+
+        self.btn_auto_tune = tk.Button(btn_row2, text="🤖 一键全自动闭环寻优", bg="#7c3aed", fg="white", activebackground="#6d28d9",
+                                       font=("Microsoft YaHei", 9, "bold"), pady=3, cursor="hand2", command=self.on_run_auto_tune)
+        self.btn_auto_tune.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+
+        self.btn_flash = tk.Button(btn_row2, text="💾 固化写回源码并烧录", bg="#059669", fg="white", activebackground="#047857",
+                                   font=("Microsoft YaHei", 9, "bold"), pady=3, cursor="hand2", command=self.on_flash_to_fpga)
+        self.btn_flash.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 0))
+
+        # 上方可滚动区域 (嵌入 ScrollableFrame，支持鼠标滚轮与拖动，小屏幕完整上下滚动)
+        scroll_pane = ScrollableFrame(right_frame)
+        scroll_pane.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        scroll_content = scroll_pane.scroll_window
+
         # 方案预设一键载入
-        preset_frame = ttk.LabelFrame(right_frame, text="⚡ 调参方案预设 (快速一键对齐)", padding=6)
-        preset_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+        preset_frame = ttk.LabelFrame(scroll_content, text="⚡ 调参方案预设 (快速一键对齐)", padding=4)
+        preset_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
 
         self.preset_combo = ttk.Combobox(preset_frame, values=list(PARAM_PRESETS.keys()), state="readonly")
         self.preset_combo.current(0)
@@ -622,11 +704,11 @@ class FurutaTunerApp:
         btn_load_preset.pack(side=tk.RIGHT)
 
         self.lbl_preset_desc = ttk.Label(preset_frame, text=PARAM_PRESETS["出厂官方基准 (推荐)"]["DESC"], font=("Microsoft YaHei", 8), foreground="#475569")
-        self.lbl_preset_desc.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self.lbl_preset_desc.pack(side=tk.BOTTOM, fill=tk.X, pady=(2, 0))
 
         # 参数调节滑块与微调控件
-        tuner_card = ttk.LabelFrame(right_frame, text="在线参数原子调节 (免重新编译，0延迟下发)", padding=8)
-        tuner_card.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        tuner_card = ttk.LabelFrame(scroll_content, text="在线参数原子调节 (免重新编译，0延迟下发)", padding=6)
+        tuner_card.pack(side=tk.TOP, fill=tk.X, expand=True)
 
         self.param_controls = {}
         param_defs = [
@@ -639,7 +721,7 @@ class FurutaTunerApp:
 
         for idx, (pkey, title, min_v, max_v, def_v, step_v, tip_str) in enumerate(param_defs):
             row_box = ttk.Frame(tuner_card)
-            row_box.pack(fill=tk.X, pady=4)
+            row_box.pack(fill=tk.X, pady=2)
 
             # 标题与当前增益换算值
             header_row = ttk.Frame(row_box)
@@ -652,7 +734,7 @@ class FurutaTunerApp:
 
             # 控件行: [-] [滑块] [+] [数值输入框]
             ctrl_row = ttk.Frame(row_box)
-            ctrl_row.pack(fill=tk.X, pady=(2, 0))
+            ctrl_row.pack(fill=tk.X, pady=(1, 0))
 
             var_val = tk.IntVar(value=def_v)
 
@@ -684,8 +766,8 @@ class FurutaTunerApp:
             }
 
         # LQI 积分消除静差项 (K5 / 转臂积分) 状态显示
-        int_card = tk.Frame(tuner_card, bg="#f1f5f9", padx=8, pady=6, relief=tk.GROOVE, bd=1)
-        int_card.pack(fill=tk.X, pady=(6, 2))
+        int_card = tk.Frame(tuner_card, bg="#f1f5f9", padx=6, pady=4, relief=tk.GROOVE, bd=1)
+        int_card.pack(fill=tk.X, pady=(4, 2))
 
         int_header = tk.Frame(int_card, bg="#f1f5f9")
         int_header.pack(fill=tk.X)
@@ -694,32 +776,7 @@ class FurutaTunerApp:
 
         int_info = tk.Label(int_card, text="• 积分使能窗口: 摆角 ±10.0° (大晃动期冻结累加，彻底消解饱和 Windup)\n• 积分输出限幅: ±0.50 rad (~166 PWM 纠偏拉力，助力稳态静差 < 0.20°)",
                             bg="#f1f5f9", fg="#475569", font=("Microsoft YaHei", 8), justify=tk.LEFT)
-        int_info.pack(fill=tk.X, pady=(2, 0))
-
-        # 调参动作按钮与即时下发开关
-        act_frame = ttk.Frame(right_frame, padding=(0, 6))
-        act_frame.pack(side=tk.BOTTOM, fill=tk.X)
-
-        sync_check = ttk.Checkbutton(act_frame, text="⚡ 拖动滑块即时自动注入板卡", variable=self.live_sync_var)
-        sync_check.pack(side=tk.TOP, anchor="w", pady=(0, 6))
-
-        btn_row1 = ttk.Frame(act_frame)
-        btn_row1.pack(fill=tk.X, pady=2)
-
-        self.btn_apply = tk.Button(btn_row1, text="📤 立即注入当前参数至板卡", bg="#0284c7", fg="white", activebackground="#0369a1",
-                                   font=("Microsoft YaHei", 10, "bold"), pady=4, cursor="hand2", command=self.on_apply_params)
-        self.btn_apply.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
-
-        btn_row2 = ttk.Frame(act_frame)
-        btn_row2.pack(fill=tk.X, pady=2)
-
-        self.btn_auto_tune = tk.Button(btn_row2, text="🤖 一键全自动闭环寻优", bg="#7c3aed", fg="white", activebackground="#6d28d9",
-                                       font=("Microsoft YaHei", 9, "bold"), pady=4, cursor="hand2", command=self.on_run_auto_tune)
-        self.btn_auto_tune.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
-
-        self.btn_flash = tk.Button(btn_row2, text="💾 固化写回源码并烧录", bg="#059669", fg="white", activebackground="#047857",
-                                   font=("Microsoft YaHei", 9, "bold"), pady=4, cursor="hand2", command=self.on_flash_to_fpga)
-        self.btn_flash.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 0))
+        int_info.pack(fill=tk.X, pady=(1, 0))
 
     def _format_gain(self, key: str, raw_val: int) -> str:
         if key in ["K1", "K2", "K3", "K4"]:

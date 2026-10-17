@@ -392,17 +392,17 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     // 10. LQI 转臂位置积分器 (恢复带抗饱和 Freeze Anti-Windup 的条件积分)
     // -------------------------------------------------------------------------
-    localparam signed [31:0] INT_LIMIT_Q16        = 32'sd32768;      // 饱和限幅: ±0.50 rad (对应 K5*0.50=2.0V ~166 PWM，提供充沛积分回拉力且杜绝过冲)
-    localparam signed [31:0] INT_ACCUM_LIMIT      = 32'sd32786000;   // 累加器上限 (对应 ±0.50 rad 饱和量)
+    localparam signed [31:0] INT_LIMIT_Q16        = 32'sd9830;       // 饱和限幅: 收紧至 ±0.15 rad (对应 ~50 PWM 纯消静差力矩，杜绝反客为主造成剧烈过冲)
+    localparam signed [31:0] INT_ACCUM_LIMIT      = 32'sd9835000;    // 累加器上限 (对应 ±0.15 rad 饱和量)
     localparam signed [31:0] INT_THETA_THRESH_Q16 = 32'sd11439;      // 摆杆自平衡区积分门限: 拓宽至 ±10.0° (0.17453 rad * 65536) 消除实测误冻结
     reg signed [31:0] alpha_int_accum;
 
-    // 恢复带抗饱和的条件 LQI 积分:
-    // 彻底废除按转臂误差截断积分的死穴，改为根据【摆杆直立稳定度】作为条件接入积分。
-    // 当摆杆处于自平衡稳定区 (|theta_err_q16| < 10.0°) 且处于 lqr_en 状态时开启累加；
-    // 当摆杆由于外力扰动偏角超过 10.0° 时保持冻结 (Freeze Anti-Windup)，杜绝大幅抖动期积分恶性饱和；
-    // 仅在停机、跌落脱离平衡态、重新捕获切入瞬间或超限时清零积分。
+    // 恢复带抗饱和与泄漏衰减的条件 LQI 积分 (Leaky Anti-Windup):
+    // 1. 当摆杆处于自平衡稳定区 (|theta_err_q16| < 10.0°) 且处于 lqr_en 状态时开启累加；
+    // 2. 累加过程叠加极微弱泄漏 (0.024%/ms)，防止死区累积虚高；
+    // 3. 当摆杆脱离 10.0° 稳定区时执行退饱和指数衰减 (~0.4%/ms)，杜绝大幅抖动期积分硬顶锁死！
     wire int_accum_en = lqr_en && (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16);
+    wire signed [31:0] accum_leaked = alpha_int_accum - (alpha_int_accum >>> 12);
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -411,14 +411,15 @@ module j280_hw_top #(
             alpha_int_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间或超限时清零积分 (D2)
         end else if (sample_done) begin
             if (int_accum_en) begin
-                if (alpha_int_accum + alpha_err_q16 > INT_ACCUM_LIMIT)
+                if (accum_leaked + alpha_err_q16 > INT_ACCUM_LIMIT)
                     alpha_int_accum <= INT_ACCUM_LIMIT;
-                else if (alpha_int_accum + alpha_err_q16 < -INT_ACCUM_LIMIT)
+                else if (accum_leaked + alpha_err_q16 < -INT_ACCUM_LIMIT)
                     alpha_int_accum <= -INT_ACCUM_LIMIT;
                 else
-                    alpha_int_accum <= alpha_int_accum + alpha_err_q16;
+                    alpha_int_accum <= accum_leaked + alpha_err_q16;
             end else begin
-                alpha_int_accum <= alpha_int_accum; // 冻结累加值 (Freeze Anti-Windup)
+                // 当偏角脱离稳定区时，温和退饱和衰减 (每毫秒衰减 ~0.4%，杜绝满量程锁死持续对抗)
+                alpha_int_accum <= alpha_int_accum - (alpha_int_accum >>> 8);
             end
         end
     end
@@ -467,11 +468,9 @@ module j280_hw_top #(
         end
     end
 
-    // 转臂外环控制裕量保护限幅 (Headroom Protection):
-    // 放宽转臂位置误差限幅至 ±45.0° (Q16: ±51472)，角速度限幅至 ±3.5 rad/s (Q16: ±229376)
-    // 允许外环在转臂偏离时提供高达约 2.75V (~230 PWM) 的反向拉回动力与更强的速度阻尼制动，
-    // 外环即便拉满，摆杆内环仍拥有 >= 600 PWM (60% 以上) 的绝对防倾倒支配权
-    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd51472;  // ±45.0° (0.7854 rad * 65536)
+    // 收紧转臂位置误差限幅至 ±20.0° (Q16: ±22876)，角速度限幅维持 ±3.5 rad/s (Q16: ±229376)
+    // 外环最大力矩被严格限制在 ~100 PWM 以内，摆杆直立内环始终享有 90% 绝对防倒支配权，杜绝内外环抢权打架
+    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd22876;  // ±20.0° (0.3491 rad * 65536)
     localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
 
     wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :

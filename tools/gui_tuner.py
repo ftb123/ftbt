@@ -739,7 +739,8 @@ class FurutaTunerApp:
         btn_load_preset = ttk.Button(preset_frame, text="📥 载入并填入", command=self._on_load_preset_clicked)
         btn_load_preset.pack(side=tk.RIGHT)
 
-        self.lbl_preset_desc = ttk.Label(preset_frame, text=PARAM_PRESETS["出厂官方基准 (推荐)"]["DESC"], font=("Microsoft YaHei", 8), foreground="#475569")
+        first_preset_key = list(PARAM_PRESETS.keys())[0]
+        self.lbl_preset_desc = ttk.Label(preset_frame, text=PARAM_PRESETS[first_preset_key]["DESC"], font=("Microsoft YaHei", 8), foreground="#475569")
         self.lbl_preset_desc.pack(side=tk.BOTTOM, fill=tk.X, pady=(2, 0))
 
         # 零位专用实时微调工具栏 (免按 SW3，支持在线步进与当前采样一键锁存)
@@ -952,7 +953,7 @@ class FurutaTunerApp:
                    command=lambda: self._apply_countermeasure_preset("防欠冲", {"K1": -35843, "K2": -3279, "K3": -9996, "K4": -5932, "KICK": 1572864})).pack(side=tk.LEFT, padx=4)
 
         ttk.Button(apply_bar, text="💎 恢复出厂长稳官方基准",
-                   command=lambda: self._apply_countermeasure_preset("出厂基准", PARAM_PRESETS["出厂官方基准 (推荐)"])).pack(side=tk.LEFT, padx=4)
+                   command=lambda: self._apply_countermeasure_preset("出厂基准", PARAM_PRESETS.get("出厂官方基准", list(PARAM_PRESETS.values())[0]))).pack(side=tk.LEFT, padx=4)
 
         self._populate_guide_content()
 

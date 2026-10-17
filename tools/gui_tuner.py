@@ -1,0 +1,1387 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+=============================================================================
+J280 姿态控制系统 —— 实时闭环图形化调参工作台 (Furuta Pendulum HIL GUI Tuner)
+全国大学生嵌入式芯片与系统设计竞赛 · FPGA 创新设计赛道 · 选题一
+目标器件: 高云 GW2A-LV55PG484C8/I7 (GW2A-55C)
+
+功能特点:
+  1. 零冗余依赖：基于 Python 标准库 Tkinter/ttk 编写，启动极速、原生流畅。
+  2. 智能端口扫描：自动识别 FTDI/CH340/CP210x/Gowin 调试串口并一键 115200 8-N-1 互联。
+  3. 多通道实时动态示波器：自主 Canvas 引擎绘制摆杆偏角 θ、转臂角 α、PWM 占空比波形。
+  4. 毫秒级在线参数原子注入：滑块微调 + 数值框 + 步进按钮，支持即时生效与预设载入。
+  5. 内置详尽调参指南：集成实物上电 SOP、四大真机痛点根因与对策，支持一键填入对策参数！
+  6. 闭环评测与自动化寻优：集成多维度姿态量化打分 (RMS 抖动、稳态静差、保持率、Score)。
+  7. 一键固化与烧录：实测满意参数一键自动写回 Verilog 源码并调用 Gowin EDA 综合烧录。
+=============================================================================
+"""
+
+import os
+import sys
+import time
+import math
+import re
+import struct
+import queue
+import threading
+import subprocess
+from collections import deque
+from typing import Dict, List, Optional, Tuple
+
+# 自动处理虚拟环境路径
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VENV_SITE = os.path.join(BASE_DIR, ".venv", "Lib", "site-packages")
+if os.path.exists(VENV_SITE):
+    sys.path.insert(0, os.path.abspath(VENV_SITE))
+
+try:
+    import serial
+    import serial.tools.list_ports
+    HAS_SERIAL = True
+except ImportError:
+    HAS_SERIAL = False
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, scrolledtext
+
+# 导入底层调参模块 (若存在)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from hil_serial_tuner import HilSerialTuner, TelemetryFrame, flash_parameters_to_fpga
+except Exception:
+    HilSerialTuner = None
+    TelemetryFrame = None
+    flash_parameters_to_fpga = None
+
+# =============================================================================
+# 1. 核心常量与协议定义
+# =============================================================================
+CMD_SYNC_BYTE1 = 0xAA
+CMD_SYNC_BYTE2 = 0x55
+CMD_SET_PARAMS = 0x01
+
+# 预设参数方案字典
+PARAM_PRESETS = {
+    "出厂官方基准 (推荐)": {
+        "K1": -35843,   # -35.003 (Q10) 摆杆直立刚度
+        "K2": -3279,    # -3.202  (Q10) 摆杆速度阻尼
+        "K3": -9996,    # -9.7622 (Q10) 转臂位置刚度
+        "K4": -5932,    # -5.7926 (Q10) 转臂速度阻尼
+        "KICK": 1179648,# 18.0 rad/s² (Q16) 起摆踢摆推力
+        "DESC": "赛题标准对标参数，平衡接杆平稳，静差与抖动极小。"
+    },
+    "实物长稳防自转方案": {
+        "K1": -30720,   # -30.000 (Q10)
+        "K2": -2048,    # -2.000  (Q10)
+        "K3": -3584,    # -3.500  (Q10)
+        "K4": -3072,    # -3.000  (Q10)
+        "KICK": 1179648,# 18.0 rad/s² (Q16)
+        "DESC": "针对非对称重心物理偏心优化，大幅消除转臂持续单向自转漂移。"
+    },
+    "高刚度抗强扰方案": {
+        "K1": -42000,   # -41.015 (Q10)
+        "K2": -3800,    # -3.711  (Q10)
+        "K3": -12000,   # -11.719 (Q10)
+        "K4": -7000,    # -6.836  (Q10)
+        "KICK": 1441792,# 22.0 rad/s² (Q16)
+        "DESC": "适合现场演示外力推摆抗扰，姿态刚硬回正极其迅猛。"
+    },
+    "大推力强力起摆冲顶": {
+        "K1": -35843,
+        "K2": -3279,
+        "K3": -9996,
+        "K4": -5932,
+        "KICK": 1572864,# 24.0 rad/s² (Q16)
+        "DESC": "适合轴承摩擦偏大或冲顶欠冲两三度的机械套件，果断冲过死区。"
+    }
+}
+
+# 遥测帧正则解析式
+TELEMETRY_REGEX = re.compile(
+    r"S=(?P<S>\d+)\s+EN=(?P<EN>\d+)\s+CA=(?P<CA>\d+)\s+LM=(?P<LM>\d+)\s+K=(?P<K>[01]{4})\s*\|\s*"
+    r"ADC=(?P<ADC>\d+)\s+ZR=(?P<ZR>\d+)\s*\|\s*"
+    r"TH=(?P<TH>[+-]?\d+)\s+AL=(?P<AL>[+-]?\d+)\s*\|\s*"
+    r"PLS=(?P<PLS>[+-]?\d+)\s+PWM=(?P<PWM>[+-]?\d+)"
+)
+
+
+class ParsedFrame:
+    """遥测数据解析模型"""
+    __slots__ = ('state', 'motor_en', 'calib_done', 'soft_limit', 'key_mask',
+                 'raw_adc', 'zero_offset', 'theta_deg', 'alpha_deg', 'pulse_cnt',
+                 'pwm_duty', 'timestamp')
+
+    def __init__(self, s: int, en: int, ca: int, lm: int, k: str,
+                 adc: int, zr: int, th: int, al: int, pls: int, pwm: int, ts: float):
+        self.state = s          # 0: HANGING, 1: SWINGUP, 2: BALANCE, 3: PROTECT
+        self.motor_en = en      # 1: 运行, 0: 停机
+        self.calib_done = ca    # 1: 已标定, 0: 未标定
+        self.soft_limit = lm    # 1: 软限位错误
+        self.key_mask = k       # 4 位物理按键电平状态
+        self.raw_adc = adc      # 原始 12 位 ADC 采样 (0~4095)
+        self.zero_offset = zr   # 垂直倒立零位 (默认 3196)
+        self.theta_deg = th     # 摆杆偏角 (度, 倒立顶点为 0)
+        self.alpha_deg = al     # 转臂偏角 (度)
+        self.pulse_cnt = pls    # 编码器 4 倍频累计脉冲
+        self.pwm_duty = pwm     # 电机 PWM 占空比 (-1000 ~ +1000)
+        self.timestamp = ts
+
+    @property
+    def is_balanced(self) -> bool:
+        return self.state == 2
+
+
+# =============================================================================
+# 2. 串口通信引擎 (多线程异步非阻塞)
+# =============================================================================
+class SerialEngine:
+    """管理后台串口读写线程与帧分发"""
+
+    def __init__(self, rx_queue: queue.Queue, raw_log_queue: queue.Queue):
+        self.rx_queue = rx_queue
+        self.raw_log_queue = raw_log_queue
+        self.ser: Optional[serial.Serial] = None
+        self.running = False
+        self.worker_thread: Optional[threading.Thread] = None
+        self.port: str = ""
+        self.baud: int = 115200
+        self.lock = threading.Lock()
+
+    def connect(self, port: str, baud: int = 115200) -> Tuple[bool, str]:
+        if not HAS_SERIAL:
+            return False, "系统未安装 pyserial 库！"
+        self.disconnect()
+        try:
+            self.ser = serial.Serial(port, baud, timeout=0.1)
+            self.ser.reset_input_buffer()
+            self.ser.reset_output_buffer()
+            self.port = port
+            self.baud = baud
+            self.running = True
+            self.worker_thread = threading.Thread(target=self._rx_loop, daemon=True)
+            self.worker_thread.start()
+            return True, f"成功连接串口 {port} @ {baud} bps"
+        except Exception as ex:
+            return False, f"连接串口失败: {ex}"
+
+    def disconnect(self):
+        self.running = False
+        if self.worker_thread and self.worker_thread.is_alive():
+            self.worker_thread.join(timeout=0.3)
+        with self.lock:
+            if self.ser and self.ser.is_open:
+                try:
+                    self.ser.close()
+                except Exception:
+                    pass
+            self.ser = None
+
+    def is_connected(self) -> bool:
+        return self.ser is not None and self.ser.is_open and self.running
+
+    def send_cmd(self, char_cmd: str) -> bool:
+        """发送单字节控制字符 ('S', 'Z', 'C', 'M', 'R', 'X', '1', '0')"""
+        with self.lock:
+            if not self.is_connected():
+                return False
+            try:
+                b = char_cmd.strip()[:1].encode("ascii")
+                self.ser.write(b)
+                self.ser.flush()
+                return True
+            except Exception as e:
+                print(f"[ERROR] 串口发送指令异常: {e}")
+                return False
+
+    def send_params(self, k1: int, k2: int, k3: int, k4: int, kick_acc: int) -> bool:
+        """发送 23 字节二进制原子调参数据帧"""
+        with self.lock:
+            if not self.is_connected():
+                return False
+            try:
+                payload = struct.pack(">iiii", int(k1), int(k2), int(k3), int(k4)) + struct.pack(">i", int(kick_acc))
+                chk_sum = (CMD_SET_PARAMS + sum(payload)) & 0xFF
+                pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_SET_PARAMS) + payload + struct.pack(">B", chk_sum)
+                self.ser.write(pkt)
+                self.ser.flush()
+                return True
+            except Exception as e:
+                print(f"[ERROR] 串口发送参数异常: {e}")
+                return False
+
+    def _rx_loop(self):
+        """后台轮询接收并解析遥测数据帧"""
+        while self.running:
+            try:
+                if not self.ser or not self.ser.is_open:
+                    break
+                line = self.ser.readline().decode("ascii", errors="ignore").strip()
+                if not line:
+                    continue
+                now = time.time()
+                # 放入原始日志队列 (限制最大长度)
+                if self.raw_log_queue.qsize() < 500:
+                    self.raw_log_queue.put((now, line))
+
+                m = TELEMETRY_REGEX.search(line)
+                if m:
+                    frame = ParsedFrame(
+                        s=int(m.group("S")),
+                        en=int(m.group("EN")),
+                        ca=int(m.group("CA")),
+                        lm=int(m.group("LM")),
+                        k=m.group("K"),
+                        adc=int(m.group("ADC")),
+                        zr=int(m.group("ZR")),
+                        th=int(m.group("TH")),
+                        al=int(m.group("AL")),
+                        pls=int(m.group("PLS")),
+                        pwm=int(m.group("PWM")),
+                        ts=now
+                    )
+                    # 放入 GUI 帧队列 (若队列过长则丢弃旧帧防止延迟)
+                    if self.rx_queue.qsize() > 50:
+                        try:
+                            self.rx_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                    self.rx_queue.put(frame)
+            except Exception as e:
+                if self.running:
+                    time.sleep(0.02)
+
+
+# =============================================================================
+# 3. 高性能自主多通道实时示波器 Canvas 控件
+# =============================================================================
+class RealtimeOscilloscope(tk.Frame):
+    """基于纯 Tkinter Canvas 实现的高帧率多通道动态波形示波器"""
+
+    def __init__(self, parent, width=640, height=360, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.width = width
+        self.height = height
+
+        self.canvas = tk.Canvas(self, width=width, height=height, bg="#0f172a", highlightthickness=0)
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+
+        self.bind("<Configure>", self._on_resize)
+
+        # 示波器历史缓存 (最多保留 400 个点，约 20 秒数据)
+        self.max_points = 300
+        self.history_theta = deque(maxlen=self.max_points)
+        self.history_alpha = deque(maxlen=self.max_points)
+        self.history_pwm = deque(maxlen=self.max_points)
+        self.history_time = deque(maxlen=self.max_points)
+
+        self.paused = False
+
+    def _on_resize(self, event):
+        self.width = max(300, event.width)
+        self.height = max(200, event.height)
+        self.canvas.config(width=self.width, height=self.height)
+        self.redraw()
+
+    def add_point(self, th: float, al: float, pwm: float, ts: float):
+        if not self.paused:
+            self.history_theta.append(th)
+            self.history_alpha.append(al)
+            self.history_pwm.append(pwm)
+            self.history_time.append(ts)
+
+    def clear(self):
+        self.history_theta.clear()
+        self.history_alpha.clear()
+        self.history_pwm.clear()
+        self.history_time.clear()
+        self.redraw()
+
+    def toggle_pause(self) -> bool:
+        self.paused = not self.paused
+        return self.paused
+
+    def redraw(self):
+        self.canvas.delete("all")
+        w = self.width
+        h = self.height
+
+        # 划分为 3 个通道车道 (Lane)
+        # Lane 0: 摆杆偏角 θ (度) [-35° ~ +35°] (重点聚焦倒立平衡区)
+        # Lane 1: 转臂偏角 α (度) [-90° ~ +90°]
+        # Lane 2: 电机 PWM 占空比 [-1000 ~ +1000]
+        pad_left = 60
+        pad_right = 20
+        plot_w = max(10, w - pad_left - pad_right)
+        lane_h = (h - 20) / 3.0
+
+        lanes_info = [
+            {"name": "摆杆偏角 θ", "unit": "°", "min": -35.0, "max": 35.0, "color": "#38bdf8", "data": self.history_theta, "target": 0.0, "band": 5.0, "capt": 11.0},
+            {"name": "转臂偏角 α", "unit": "°", "min": -90.0, "max": 90.0, "color": "#fbbf24", "data": self.history_alpha, "target": 0.0, "band": 5.0, "capt": None},
+            {"name": "电机 PWM", "unit": "", "min": -1000.0, "max": 1000.0, "color": "#c084fc", "data": self.history_pwm, "target": 0.0, "band": None, "capt": None}
+        ]
+
+        n_pts = len(self.history_theta)
+
+        for i, info in enumerate(lanes_info):
+            y_top = 10 + i * lane_h
+            y_bottom = y_top + lane_h - 6
+            y_mid = (y_top + y_bottom) / 2.0
+
+            # 背景网格框
+            self.canvas.create_rectangle(pad_left, y_top, pad_left + plot_w, y_bottom, fill="#1e293b", outline="#334155", width=1)
+
+            # 零位基准中线
+            self.canvas.create_line(pad_left, y_mid, pad_left + plot_w, y_mid, fill="#475569", dash=(3, 3))
+
+            # 标线与标签
+            self.canvas.create_text(pad_left - 8, y_mid, text=f"0{info['unit']}", fill="#94a3b8", font=("Consolas", 8), anchor="e")
+            self.canvas.create_text(pad_left - 8, y_top + 6, text=f"+{int(info['max'])}{info['unit']}", fill="#64748b", font=("Consolas", 7), anchor="e")
+            self.canvas.create_text(pad_left - 8, y_bottom - 6, text=f"{int(info['min'])}{info['unit']}", fill="#64748b", font=("Consolas", 7), anchor="e")
+
+            # 若有容差带 (例如 θ ±5° 赛题合格线)
+            if info["band"] is not None:
+                band_px = (info["band"] / (info["max"] - info["min"])) * (y_bottom - y_top)
+                self.canvas.create_line(pad_left, y_mid - band_px, pad_left + plot_w, y_mid - band_px, fill="#10b981", dash=(2, 4))
+                self.canvas.create_line(pad_left, y_mid + band_px, pad_left + plot_w, y_mid + band_px, fill="#10b981", dash=(2, 4))
+                self.canvas.create_text(pad_left + plot_w - 5, y_mid - band_px - 4, text="合格区 ±5°", fill="#10b981", font=("Microsoft YaHei", 7), anchor="e")
+
+            # 若有捕获阈值线 (例如 θ ±11° 捕获窗口)
+            if info["capt"] is not None:
+                capt_px = (info["capt"] / (info["max"] - info["min"])) * (y_bottom - y_top)
+                self.canvas.create_line(pad_left, y_mid - capt_px, pad_left + plot_w, y_mid - capt_px, fill="#f97316", dash=(4, 4))
+                self.canvas.create_line(pad_left, y_mid + capt_px, pad_left + plot_w, y_mid + capt_px, fill="#f97316", dash=(4, 4))
+                self.canvas.create_text(pad_left + 10, y_mid - capt_px - 4, text="捕获窗 ±11°", fill="#f97316", font=("Microsoft YaHei", 7), anchor="w")
+
+            # 车道标题与当前最新值徽章
+            cur_val_str = "--"
+            if n_pts > 0:
+                cur_val = info["data"][-1]
+                cur_val_str = f"{cur_val:+.1f}{info['unit']}" if info['unit'] else f"{cur_val:+d}"
+
+            self.canvas.create_text(pad_left + 8, y_top + 10, text=f"{info['name']}: {cur_val_str}",
+                                    fill=info["color"], font=("Microsoft YaHei", 9, "bold"), anchor="w")
+
+            # 绘制折线
+            if n_pts >= 2:
+                points = []
+                data_list = list(info["data"])
+                step_x = plot_w / float(self.max_points - 1)
+                x_start = pad_left + plot_w - (n_pts - 1) * step_x
+
+                y_span = info["max"] - info["min"]
+                for k in range(n_pts):
+                    val = data_list[k]
+                    # 限幅在绘制范围内
+                    val_clamped = max(info["min"], min(info["max"], val))
+                    normalized = (val_clamped - info["min"]) / y_span
+                    px = x_start + k * step_x
+                    py = y_bottom - normalized * (y_bottom - y_top)
+                    points.extend([px, py])
+
+                self.canvas.create_line(*points, fill=info["color"], width=1.5, smooth=False)
+
+        # 状态水印 (若暂停)
+        if self.paused:
+            self.canvas.create_rectangle(w / 2 - 80, h / 2 - 20, w / 2 + 80, h / 2 + 20, fill="#000000", outline="#f59e0b", width=2)
+            self.canvas.create_text(w / 2, h / 2, text="⏸️ 示波器已暂停", fill="#f59e0b", font=("Microsoft YaHei", 11, "bold"))
+
+
+# =============================================================================
+# 4. 主上位机图形窗口 GUI 类
+# =============================================================================
+class FurutaTunerApp:
+    """J280 实时闭环调参上位机主界面"""
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("J280 姿态控制系统 —— 实时闭环图形化调参工作台 (GW2A-55C)")
+        self.root.geometry("1180x820")
+        self.root.minsize(980, 720)
+
+        # 设置现代化视觉风格
+        self._init_styles()
+
+        # 数据传输管道
+        self.rx_queue = queue.Queue(maxsize=2000)
+        self.raw_log_queue = queue.Queue(maxsize=1000)
+        self.engine = SerialEngine(self.rx_queue, self.raw_log_queue)
+
+        # 当前调参内存值 (与硬件保持同步)
+        self.current_params = {
+            "K1": -35843,
+            "K2": -3279,
+            "K3": -9996,
+            "K4": -5932,
+            "KICK": 1179648
+        }
+        self.live_sync_var = tk.BooleanVar(value=False)
+        self.last_sync_time = 0.0
+
+        # 最新帧与统计
+        self.latest_frame: Optional[ParsedFrame] = None
+        self.eval_frames: List[ParsedFrame] = []
+        self.evaluating = False
+
+        # 构建界面布局
+        self._build_top_bar()
+        self._build_command_ribbon()
+        self._build_main_notebook()
+        self._build_status_bar()
+
+        # 绑定常用快捷键
+        self.root.bind("<space>", lambda e: self.on_emergency_stop())
+        self.root.bind("<Escape>", lambda e: self.on_emergency_stop())
+
+        # 启动定时刷新循环 (约 30 FPS)
+        self.root.after(35, self._gui_update_loop)
+
+        # 自动尝试扫描并连接可用端口
+        self.root.after(200, self.auto_detect_and_connect)
+
+    def _init_styles(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        # 调整选项卡字体与垫距
+        style.configure("TNotebook.Tab", font=("Microsoft YaHei", 10, "bold"), padding=[15, 6])
+        style.configure("Header.TLabel", font=("Microsoft YaHei", 12, "bold"))
+        style.configure("SubHeader.TLabel", font=("Microsoft YaHei", 10, "bold"))
+        style.configure("Badge.TLabel", font=("Consolas", 10, "bold"), padding=[6, 2])
+
+    # -------------------------------------------------------------------------
+    # 顶部连接与状态工具栏
+    # -------------------------------------------------------------------------
+    def _build_top_bar(self):
+        top_frame = ttk.Frame(self.root, padding=8)
+        top_frame.pack(side=tk.TOP, fill=tk.X)
+
+        # 串口选择与连接
+        ttk.Label(top_frame, text="串口端口:", font=("Microsoft YaHei", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        self.port_combo = ttk.Combobox(top_frame, width=14, state="readonly")
+        self.port_combo.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.btn_refresh_ports = ttk.Button(top_frame, text="🔍 刷新", width=6, command=self.refresh_ports)
+        self.btn_refresh_ports.pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Label(top_frame, text="波特率:").pack(side=tk.LEFT, padx=(0, 4))
+        self.baud_combo = ttk.Combobox(top_frame, width=8, values=["115200", "9600", "57600", "230400", "460800"], state="readonly")
+        self.baud_combo.set("115200")
+        self.baud_combo.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_connect = ttk.Button(top_frame, text="🔌 连接板卡", command=self.toggle_connection, width=10)
+        self.btn_connect.pack(side=tk.LEFT, padx=(0, 16))
+
+        # 状态徽章区 (实时反映板载状态)
+        badge_container = ttk.Frame(top_frame)
+        badge_container.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.lbl_badge_fsm = tk.Label(badge_container, text="[状态: 未知]", bg="#64748b", fg="white", font=("Microsoft YaHei", 9, "bold"), padx=8, pady=2)
+        self.lbl_badge_fsm.pack(side=tk.LEFT, padx=3)
+
+        self.lbl_badge_motor = tk.Label(badge_container, text="[电机: 停机]", bg="#64748b", fg="white", font=("Microsoft YaHei", 9, "bold"), padx=8, pady=2)
+        self.lbl_badge_motor.pack(side=tk.LEFT, padx=3)
+
+        self.lbl_badge_calib = tk.Label(badge_container, text="[零位: 未标定]", bg="#f59e0b", fg="black", font=("Microsoft YaHei", 9, "bold"), padx=8, pady=2)
+        self.lbl_badge_calib.pack(side=tk.LEFT, padx=3)
+
+        self.lbl_badge_limit = tk.Label(badge_container, text="[限位: 正常]", bg="#10b981", fg="white", font=("Microsoft YaHei", 9, "bold"), padx=8, pady=2)
+        self.lbl_badge_limit.pack(side=tk.LEFT, padx=3)
+
+    # -------------------------------------------------------------------------
+    # 快捷控制按键带 (Ribbon)
+    # -------------------------------------------------------------------------
+    def _build_command_ribbon(self):
+        ribbon_frame = tk.Frame(self.root, bg="#1e293b", padx=10, pady=6)
+        ribbon_frame.pack(side=tk.TOP, fill=tk.X)
+
+        # 🚨 突出的大红急停按键 (最高安全优先级)
+        self.btn_estop = tk.Button(ribbon_frame, text="🛑 紧急急停 (E-STOP)", bg="#ef4444", fg="white", activebackground="#dc2626",
+                                   activeforeground="white", font=("Microsoft YaHei", 11, "bold"), padx=16, pady=4,
+                                   relief=tk.RAISED, cursor="hand2", command=self.on_emergency_stop)
+        self.btn_estop.pack(side=tk.LEFT, padx=(0, 12))
+
+        # 🚀 合闸起摆
+        self.btn_start = tk.Button(ribbon_frame, text="🚀 合闸起摆 (SW1)", bg="#10b981", fg="white", activebackground="#059669",
+                                   font=("Microsoft YaHei", 10, "bold"), padx=12, pady=4, cursor="hand2", command=self.on_start_motor)
+        self.btn_start.pack(side=tk.LEFT, padx=4)
+
+        # 🎯 垂直标定
+        self.btn_calib = tk.Button(ribbon_frame, text="🎯 垂直标定 (SW3)", bg="#3b82f6", fg="white", activebackground="#2563eb",
+                                   font=("Microsoft YaHei", 10, "bold"), padx=10, pady=4, cursor="hand2", command=self.on_calibrate)
+        self.btn_calib.pack(side=tk.LEFT, padx=4)
+
+        # 📐 转臂归零
+        self.btn_zero = tk.Button(ribbon_frame, text="📐 转臂归零 (SW2)", bg="#0284c7", fg="white", activebackground="#0369a1",
+                                  font=("Microsoft YaHei", 10, "bold"), padx=10, pady=4, cursor="hand2", command=self.on_zero_arm)
+        self.btn_zero.pack(side=tk.LEFT, padx=4)
+
+        # 🔄 模式切换
+        self.btn_mode = tk.Button(ribbon_frame, text="🔄 轨迹模式 (SW4)", bg="#6366f1", fg="white", activebackground="#4f46e5",
+                                  font=("Microsoft YaHei", 10, "bold"), padx=10, pady=4, cursor="hand2", command=self.on_mode_switch)
+        self.btn_mode.pack(side=tk.LEFT, padx=4)
+
+        # ⏪ 出厂重置
+        self.btn_reset = tk.Button(ribbon_frame, text="⏪ 恢复默认 (RESET)", bg="#475569", fg="white", activebackground="#334155",
+                                   font=("Microsoft YaHei", 9), padx=8, pady=4, cursor="hand2", command=self.on_reset_params)
+        self.btn_reset.pack(side=tk.LEFT, padx=(8, 4))
+
+        # 提示标签
+        tk.Label(ribbon_frame, text="提示: 空格键随时可执行紧急急停", bg="#1e293b", fg="#94a3b8", font=("Microsoft YaHei", 8)).pack(side=tk.RIGHT, padx=6)
+
+    # -------------------------------------------------------------------------
+    # 主工作区选项卡 (Notebook)
+    # -------------------------------------------------------------------------
+    def _build_main_notebook(self):
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=8, pady=6)
+
+        # Tab 1: 🎛️ 实时监控与闭环调参
+        self.tab_tuner = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(self.tab_tuner, text="  🎛️ 实时监控与闭环调参  ")
+        self._build_tab_tuner(self.tab_tuner)
+
+        # Tab 2: 📖 实物闭环调参全景指南 (程序内置版，带一键对策联动)
+        self.tab_guide = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(self.tab_guide, text="  📖 实物闭环调参全景指南  ")
+        self._build_tab_guide(self.tab_guide)
+
+        # Tab 3: 📊 性能评估与遥测日志
+        self.tab_eval = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(self.tab_eval, text="  📊 性能评估与遥测日志  ")
+        self._build_tab_eval(self.tab_eval)
+
+    # -------------------------------------------------------------------------
+    # Tab 1: 实时示波器 + 在线调参面板
+    # -------------------------------------------------------------------------
+    def _build_tab_tuner(self, parent):
+        # 左右水平分栏
+        paned = ttk.PanedWindow(parent, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True)
+
+        # 左侧面板: 示波器与仪表卡片
+        left_frame = ttk.Frame(paned, padding=4)
+        paned.add(left_frame, weight=3)
+
+        # 示波器工具栏
+        scope_tools = ttk.Frame(left_frame)
+        scope_tools.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
+
+        ttk.Label(scope_tools, text="三通道实时姿态动态示波器", font=("Microsoft YaHei", 10, "bold")).pack(side=tk.LEFT)
+
+        self.btn_scope_pause = ttk.Button(scope_tools, text="⏸️ 暂停", width=8, command=self.on_toggle_scope_pause)
+        self.btn_scope_pause.pack(side=tk.RIGHT, padx=2)
+
+        self.btn_scope_clear = ttk.Button(scope_tools, text="🧹 清屏", width=8, command=self.on_clear_scope)
+        self.btn_scope_clear.pack(side=tk.RIGHT, padx=2)
+
+        # 示波器控件
+        self.scope = RealtimeOscilloscope(left_frame, width=580, height=420)
+        self.scope.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        # 底部数字仪表卡片
+        meter_card = ttk.LabelFrame(left_frame, text="当前姿态关键量测仪表", padding=6)
+        meter_card.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+
+        col_w = 4
+        self.lbl_val_theta = ttk.Label(meter_card, text="摆杆偏角: +00.0°", font=("Consolas", 11, "bold"), foreground="#0284c7")
+        self.lbl_val_theta.grid(row=0, column=0, padx=10, pady=2, sticky="w")
+
+        self.lbl_val_alpha = ttk.Label(meter_card, text="转臂偏角: +00.0°", font=("Consolas", 11, "bold"), foreground="#d97706")
+        self.lbl_val_alpha.grid(row=0, column=1, padx=10, pady=2, sticky="w")
+
+        self.lbl_val_pwm = ttk.Label(meter_card, text="电机 PWM: +0000", font=("Consolas", 11, "bold"), foreground="#9333ea")
+        self.lbl_val_pwm.grid(row=0, column=2, padx=10, pady=2, sticky="w")
+
+        self.lbl_val_adc = ttk.Label(meter_card, text="ADC采样: 2048 (ZR=3196)", font=("Consolas", 10))
+        self.lbl_val_adc.grid(row=1, column=0, padx=10, pady=2, sticky="w")
+
+        self.lbl_val_pulse = ttk.Label(meter_card, text="编码器脉冲: +00000", font=("Consolas", 10))
+        self.lbl_val_pulse.grid(row=1, column=1, padx=10, pady=2, sticky="w")
+
+        self.lbl_val_fsm_text = ttk.Label(meter_card, text="状态机: 待机挂起 (HANGING)", font=("Microsoft YaHei", 9))
+        self.lbl_val_fsm_text.grid(row=1, column=2, padx=10, pady=2, sticky="w")
+
+        # 右侧面板: 参数调节控制器
+        right_frame = ttk.Frame(paned, padding=6)
+        paned.add(right_frame, weight=2)
+
+        # 方案预设一键载入
+        preset_frame = ttk.LabelFrame(right_frame, text="⚡ 调参方案预设 (快速一键对齐)", padding=6)
+        preset_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        self.preset_combo = ttk.Combobox(preset_frame, values=list(PARAM_PRESETS.keys()), state="readonly")
+        self.preset_combo.current(0)
+        self.preset_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self.preset_combo.bind("<<ComboboxSelected>>", self._on_preset_selected)
+
+        btn_load_preset = ttk.Button(preset_frame, text="📥 载入并填入", command=self._on_load_preset_clicked)
+        btn_load_preset.pack(side=tk.RIGHT)
+
+        self.lbl_preset_desc = ttk.Label(preset_frame, text=PARAM_PRESETS["出厂官方基准 (推荐)"]["DESC"], font=("Microsoft YaHei", 8), foreground="#475569")
+        self.lbl_preset_desc.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+
+        # 参数调节滑块与微调控件
+        tuner_card = ttk.LabelFrame(right_frame, text="在线参数原子调节 (免重新编译，0延迟下发)", padding=8)
+        tuner_card.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        self.param_controls = {}
+        param_defs = [
+            ("K1", "K1: 摆杆直立刚度", -60000, -10000, -35843, 500, "增大使摆杆更刚硬、回正更迅猛；过大会剧烈高频抖颤。"),
+            ("K2", "K2: 摆杆速度阻尼", -10000, -500, -3279, 100, "增大平抑 ADC 离散速度量化毛刺；过大会迟钝软摔。"),
+            ("K3", "K3: 转臂位置刚度", -25000, 0, -9996, 200, "增大克服转臂静摩擦死区；过大会引起转臂围绕零点摇晃。"),
+            ("K4", "K4: 转臂速度阻尼", -15000, 0, -5932, 200, "增大平抑转臂大动量飞车超调；过小转臂前冲漂移。"),
+            ("KICK", "KICK: 起摆踢摆推力", 500000, 2500000, 1179648, 65536, "果断冲过电位器死区；冲顶欠冲差两三度可增至 1500000。"),
+        ]
+
+        for idx, (pkey, title, min_v, max_v, def_v, step_v, tip_str) in enumerate(param_defs):
+            row_box = ttk.Frame(tuner_card)
+            row_box.pack(fill=tk.X, pady=4)
+
+            # 标题与当前增益换算值
+            header_row = ttk.Frame(row_box)
+            header_row.pack(fill=tk.X)
+            lbl_title = ttk.Label(header_row, text=title, font=("Microsoft YaHei", 9, "bold"))
+            lbl_title.pack(side=tk.LEFT)
+
+            lbl_gain = ttk.Label(header_row, text=self._format_gain(pkey, def_v), font=("Consolas", 8), foreground="#0369a1")
+            lbl_gain.pack(side=tk.RIGHT)
+
+            # 控件行: [-] [滑块] [+] [数值输入框]
+            ctrl_row = ttk.Frame(row_box)
+            ctrl_row.pack(fill=tk.X, pady=(2, 0))
+
+            var_val = tk.IntVar(value=def_v)
+
+            btn_sub = ttk.Button(ctrl_row, text="◀", width=3,
+                                 command=lambda k=pkey, s=-step_v: self._step_param(k, s))
+            btn_sub.pack(side=tk.LEFT)
+
+            scale = ttk.Scale(ctrl_row, from_=min_v, to=max_v, variable=var_val, orient=tk.HORIZONTAL,
+                              command=lambda v, k=pkey: self._on_scale_moved(k, v))
+            scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+
+            btn_add = ttk.Button(ctrl_row, text="▶", width=3,
+                                 command=lambda k=pkey, s=step_v: self._step_param(k, s))
+            btn_add.pack(side=tk.LEFT)
+
+            entry = ttk.Entry(ctrl_row, width=9, font=("Consolas", 9))
+            entry.insert(0, str(def_v))
+            entry.pack(side=tk.LEFT, padx=(4, 0))
+            entry.bind("<Return>", lambda e, k=pkey: self._on_entry_submitted(k))
+
+            self.param_controls[pkey] = {
+                "var": var_val,
+                "scale": scale,
+                "entry": entry,
+                "lbl_gain": lbl_gain,
+                "min": min_v,
+                "max": max_v,
+                "step": step_v
+            }
+
+        # 调参动作按钮与即时下发开关
+        act_frame = ttk.Frame(right_frame, padding=(0, 6))
+        act_frame.pack(side=tk.BOTTOM, fill=tk.X)
+
+        sync_check = ttk.Checkbutton(act_frame, text="⚡ 拖动滑块即时自动注入板卡", variable=self.live_sync_var)
+        sync_check.pack(side=tk.TOP, anchor="w", pady=(0, 6))
+
+        btn_row1 = ttk.Frame(act_frame)
+        btn_row1.pack(fill=tk.X, pady=2)
+
+        self.btn_apply = tk.Button(btn_row1, text="📤 立即注入当前参数至板卡", bg="#0284c7", fg="white", activebackground="#0369a1",
+                                   font=("Microsoft YaHei", 10, "bold"), pady=4, cursor="hand2", command=self.on_apply_params)
+        self.btn_apply.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+
+        btn_row2 = ttk.Frame(act_frame)
+        btn_row2.pack(fill=tk.X, pady=2)
+
+        self.btn_auto_tune = tk.Button(btn_row2, text="🤖 一键全自动闭环寻优", bg="#7c3aed", fg="white", activebackground="#6d28d9",
+                                       font=("Microsoft YaHei", 9, "bold"), pady=4, cursor="hand2", command=self.on_run_auto_tune)
+        self.btn_auto_tune.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+
+        self.btn_flash = tk.Button(btn_row2, text="💾 固化写回源码并烧录", bg="#059669", fg="white", activebackground="#047857",
+                                   font=("Microsoft YaHei", 9, "bold"), pady=4, cursor="hand2", command=self.on_flash_to_fpga)
+        self.btn_flash.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 0))
+
+    def _format_gain(self, key: str, raw_val: int) -> str:
+        if key in ["K1", "K2", "K3", "K4"]:
+            gain = raw_val / 1024.0
+            return f"(增益: {gain:+.3f})"
+        elif key == "KICK":
+            rad = raw_val / 65536.0
+            return f"(推力: {rad:.1f} rad/s²)"
+        return ""
+
+    def _step_param(self, key: str, step: int):
+        ctrl = self.param_controls[key]
+        cur = ctrl["var"].get()
+        new_v = max(ctrl["min"], min(ctrl["max"], cur + step))
+        ctrl["var"].set(new_v)
+        ctrl["entry"].delete(0, tk.END)
+        ctrl["entry"].insert(0, str(new_v))
+        ctrl["lbl_gain"].config(text=self._format_gain(key, new_v))
+        self.current_params[key] = new_v
+        if self.live_sync_var.get():
+            self._trigger_live_sync()
+
+    def _on_scale_moved(self, key: str, val_str: str):
+        v = int(float(val_str))
+        ctrl = self.param_controls[key]
+        ctrl["entry"].delete(0, tk.END)
+        ctrl["entry"].insert(0, str(v))
+        ctrl["lbl_gain"].config(text=self._format_gain(key, v))
+        self.current_params[key] = v
+        if self.live_sync_var.get():
+            self._trigger_live_sync()
+
+    def _on_entry_submitted(self, key: str):
+        ctrl = self.param_controls[key]
+        try:
+            v = int(ctrl["entry"].get().strip())
+            v = max(ctrl["min"], min(ctrl["max"], v))
+            ctrl["var"].set(v)
+            ctrl["lbl_gain"].config(text=self._format_gain(key, v))
+            self.current_params[key] = v
+            if self.live_sync_var.get():
+                self._trigger_live_sync()
+        except ValueError:
+            pass
+
+    def _trigger_live_sync(self):
+        # 150ms 节流防抖
+        now = time.time()
+        if now - self.last_sync_time > 0.15:
+            self.last_sync_time = now
+            self.on_apply_params(silent=True)
+
+    def _on_preset_selected(self, event):
+        sel = self.preset_combo.get()
+        if sel in PARAM_PRESETS:
+            self.lbl_preset_desc.config(text=PARAM_PRESETS[sel]["DESC"])
+
+    def _on_load_preset_clicked(self):
+        sel = self.preset_combo.get()
+        if sel in PARAM_PRESETS:
+            p = PARAM_PRESETS[sel]
+            self.load_params_dict(p)
+            self.set_status(f"已载入方案: {sel}，可点击【立即注入】下发。")
+
+    def load_params_dict(self, p: Dict[str, int]):
+        for k in ["K1", "K2", "K3", "K4", "KICK"]:
+            if k in p and k in self.param_controls:
+                v = p[k]
+                ctrl = self.param_controls[k]
+                ctrl["var"].set(v)
+                ctrl["entry"].delete(0, tk.END)
+                ctrl["entry"].insert(0, str(v))
+                ctrl["lbl_gain"].config(text=self._format_gain(k, v))
+                self.current_params[k] = v
+
+    # -------------------------------------------------------------------------
+    # Tab 2: 📖 实物闭环调参全景指南 (内置富文本排版 + 一键填入对策按键)
+    # -------------------------------------------------------------------------
+    def _build_tab_guide(self, parent):
+        # 顶部快速跳转条
+        nav_frame = ttk.Frame(parent)
+        nav_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        ttk.Label(nav_frame, text="📖 现场实操速查导航:", font=("Microsoft YaHei", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Button(nav_frame, text="1. 上电60秒SOP", command=lambda: self._scroll_guide_to("sec_sop")).pack(side=tk.LEFT, padx=3)
+        ttk.Button(nav_frame, text="2. 参数规律字典", command=lambda: self._scroll_guide_to("sec_dict")).pack(side=tk.LEFT, padx=3)
+        ttk.Button(nav_frame, text="3. 现场四大痛点", command=lambda: self._scroll_guide_to("sec_pain")).pack(side=tk.LEFT, padx=3)
+        ttk.Button(nav_frame, text="4. 安全与急停", command=lambda: self._scroll_guide_to("sec_safe")).pack(side=tk.LEFT, padx=3)
+
+        # 文本容器
+        self.guide_text = scrolledtext.ScrolledText(parent, wrap=tk.WORD, font=("Consolas", 10), bg="#f8fafc", fg="#0f172a", padx=12, pady=10)
+        self.guide_text.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        # 底部快捷应用栏
+        apply_bar = ttk.LabelFrame(parent, text="⚡ 痛点对策参数一键联动注入", padding=6)
+        apply_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+
+        ttk.Button(apply_bar, text="🛡️ 应用消除加速自转参数",
+                   command=lambda: self._apply_countermeasure_preset("自转消除", {"K1": -30720, "K2": -2048, "K3": -3584, "K4": -3072, "KICK": 1179648})).pack(side=tk.LEFT, padx=4)
+
+        ttk.Button(apply_bar, text="🚀 应用大推力防欠冲参数",
+                   command=lambda: self._apply_countermeasure_preset("防欠冲", {"K1": -35843, "K2": -3279, "K3": -9996, "K4": -5932, "KICK": 1572864})).pack(side=tk.LEFT, padx=4)
+
+        ttk.Button(apply_bar, text="💎 恢复出厂长稳官方基准",
+                   command=lambda: self._apply_countermeasure_preset("出厂基准", PARAM_PRESETS["出厂官方基准 (推荐)"])).pack(side=tk.LEFT, padx=4)
+
+        self._populate_guide_content()
+
+    def _scroll_guide_to(self, mark_name: str):
+        try:
+            self.guide_text.see(mark_name)
+        except Exception:
+            pass
+
+    def _apply_countermeasure_preset(self, tag: str, params: Dict[str, int]):
+        self.load_params_dict(params)
+        self.notebook.select(self.tab_tuner)
+        self.on_apply_params()
+        messagebox.showinfo("对策参数已注入", f"已成功将【{tag}】对策参数填入调参面板并同步写入板卡寄存器！\n请观察倒立摆反应。")
+
+    def _populate_guide_content(self):
+        t = self.guide_text
+        t.tag_configure("title", font=("Microsoft YaHei", 14, "bold"), foreground="#0369a1", spacing1=10, spacing3=6)
+        t.tag_configure("h1", font=("Microsoft YaHei", 12, "bold"), foreground="#1e293b", spacing1=14, spacing3=4)
+        t.tag_configure("h2", font=("Microsoft YaHei", 10, "bold"), foreground="#0f766e", spacing1=8, spacing3=2)
+        t.tag_configure("bold", font=("Consolas", 10, "bold"))
+        t.tag_configure("alert", font=("Microsoft YaHei", 9, "bold"), foreground="#b91c1c", background="#fee2e2")
+        t.tag_configure("tip", font=("Microsoft YaHei", 9), foreground="#15803d")
+        t.tag_configure("code", font=("Consolas", 9), foreground="#6d28d9", background="#f3e8ff")
+
+        t.insert(tk.END, "J280 姿态控制系统 —— 实物闭环快速自动调参指南 (TUNING GUIDE)\n\n", "title")
+
+        # 第〇章
+        t.mark_set("sec_sop", tk.END)
+        t.insert(tk.END, "【第〇章：硬件现场上电 60 秒标准作业流程 (SOP)】\n", "h1")
+        t.insert(tk.END, """若现场板卡刚刚通电上电，请依序执行五步轻检：
+  1. 轻拨体检：手指拨起摆杆约 45° 松手，自然自由往复摆动应 ≥ 15 次（确认微型滚珠轴承未拧过紧）；
+  2. 标定零点：手扶摆杆垂直绝对倒立点，点击【垂直标定】（或板载 SW3），板载 LED1 由慢闪变常亮；
+  3. 扶正归零：手扶水平转臂指向正前方基准位置，点击【转臂归零】（或板载 SW2），编码器脉冲归零；
+  4. 自然释放：松开双手让摆杆在重力作用下自然下垂悬挂（状态机处于 S=0 HANGING 待机态）；
+  5. 合闸起摆：点击【合闸起摆】（或板载 SW1），电机启动自适应能量泵，冲顶并在顶点瞬间捕获自平衡！
+""", "tip")
+
+        # 第一章
+        t.mark_set("sec_dict", tk.END)
+        t.insert(tk.END, "\n【第一章：关键控制参数物理效应与规律速查表】\n", "h1")
+        t.insert(tk.END, """本系统全状态 LQR 反馈律：u = -(K1·θ + K2·θ̇ + K3·α + K4·α̇)
+
+● K1 [摆杆直立刚度] (默认: -35843 / -35.003 V/rad)
+   物理效应：增大使倒立支撑更硬、抗推力回正更迅猛。
+   极限表现：若过大（如超过 -48000），摆杆将在顶点附近出现高频震颤，电机急剧发烫。
+
+● K2 [摆杆速度阻尼] (默认: -3279 / -3.202 V/(rad/s))
+   物理效应：平抑 10 位并行 ADC 速度差分量化噪声，抑制接杆瞬间的速度过冲。
+   极限表现：若过大（如超过 -6000），摆杆感觉黏滞沉重，接杆时反应迟缓导致软摔。
+
+● K3 [转臂位置刚度] (默认: -9996 / -9.762 V/rad)
+   物理效应：给转臂施加定点回中力矩，用于克服导轨与电刷的静摩擦死区。
+   极限表现：若过大，转臂为了回原点产生巨大加速度，将直接把上方的摆杆拽翻。
+
+● K4 [转臂速度阻尼] (默认: -5932 / -5.793 V/(rad/s))
+   物理效应：强阻尼平抑大转角飞车与超调，确保转臂在旋转回中时柔顺平稳刹车。
+   极限表现：若过小，转臂在受到扰动后会来回大幅摇晃漂移，无法静止。
+
+● KICK [起摆踢摆推力] (默认: 1179648 / 18.0 rad/s²)
+   物理效应：初次启动与过零换向时果断穿透 WDD35D4 电位器水平 97° 阻滞区。
+   极限表现：推力不足则无法荡起；若摆杆冲顶总差微弱两三度，可上调至 1441792~1572864。
+\n""")
+
+        # 第二章
+        t.mark_set("sec_pain", tk.END)
+        t.insert(tk.END, "【第二章：实物闭环调参四大高频真机痛点与精准对策】\n", "h1")
+
+        t.insert(tk.END, "▶ 痛点 1：摆杆在 165° 提前切入自平衡导致接杆摔落\n", "h2")
+        t.insert(tk.END, """【现象】：摆杆未到最高点，在 165° 左右（S=2）电机突然反向抽动，摆杆瞬间向后跌落。
+【根因】：捕获角窗口设得过宽（如 14°~16°）。摆杆在 165° 处仍有下坠重力矩，LQR 过早介入不仅无法托住摆杆，反作用力直接将其扯落。
+【对策】：RTL 中已将捕获窗口收窄至 11.0° (169°~180°) 且角速度 < 3.0 rad/s。实测切入点严格位于 ≥ 179°。
+""")
+
+        t.insert(tk.END, "▶ 痛点 2：起摆蓄力冲顶“还是差一点角度”（在 165°~168° 速度归零回落）\n", "h2")
+        t.insert(tk.END, """【现象】：摆杆往复摆动蓄能良好，但冲顶时总差两三度触碰不到 169° 捕获窗口。
+【根因】：电位器滑片摩擦与轴承黏滞阻尼耗能，理论无摩擦能量泵判定 E>=0 过早停泵（欠冲）。
+【对策】：增大摩擦补偿裕量（从 +5% 调升至 +8.5%~10%），并将踢摆推力提升至 22~24 rad/s²（1441792~1572864）。
+""")
+
+        t.insert(tk.END, "▶ 痛点 3：接杆维持后单向加速旋转或滑落跌倒（转满 4 圈撞软限位）\n", "h2")
+        t.insert(tk.END, """【现象】：接杆瞬间平稳，但维持数秒后转臂持续单向加速自转，最终撞击软限位断电刹停。
+【根因】：套件 L 型折弯摆杆物理质心非对称几何偏心！真机实际倒立重力自平衡绝对垂直中值位于 ADC ≈ 3196 (非对称中心 2048)。若零位设错会产生高达 1.0 rad/s² 的恒定角加速度自转。
+【对策】：固化真实物理零位 3196，并装载【实物长稳防自转方案】（K1=-30720, K3=-3584, K4=-3072），配合 ±10° 条件 LQI 积分器消静差，彻底杜绝自转！
+""")
+
+        t.insert(tk.END, "▶ 痛点 4：转臂大幅拉扯导致电机电压饱和削波、摆杆失能跌落\n", "h2")
+        t.insert(tk.END, """【现象】：起摆进入平衡后，若转臂偏角较大，电机发出剧烈高压叫声，随后摆杆突然失控跌落。
+【根因】：转臂外环在大偏差时请求电压过高（>7V），挤占了 12V 动力轨，导致内环防倾倒控制力矩被削波饱和。
+【对策】：在 RTL 中启用外环动力裕量限幅（位置误差限幅 ±45°，速度限幅 ±3.5 rad/s），确保内环拥有 ≥60% 的防倾倒绝对支配权。
+\n""")
+
+        # 第三章
+        t.mark_set("sec_safe", tk.END)
+        t.insert(tk.END, "【第三章：双重安全保护与急停须知】\n", "h1")
+        t.insert(tk.END, """1. 硬件物理按键最高安全特权：
+   无论上位机处于何种调参或自动优化状态，只要按下板载 SW1（或硬件复位 SW5），FPGA 将在 20ns 内无条件立即切断电机使能（TB6612 动态刹车制动）！
+2. 上位机急停快捷键：
+   在上位机界面任何位置按下【空格键 (Space)】或【Esc 键】，或点击界面左上方大红按键【🛑 紧急急停】，均会以最高优先级毫秒级关断电机！
+""")
+        t.config(state=tk.DISABLED)
+
+    # -------------------------------------------------------------------------
+    # Tab 3: 📊 性能评估与遥测日志
+    # -------------------------------------------------------------------------
+    def _build_tab_eval(self, parent):
+        # 评测控制面板
+        eval_ctrl_frame = ttk.LabelFrame(parent, text="闭环自平衡性能量化评测器 (赛题全指标对标)", padding=8)
+        eval_ctrl_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
+
+        row1 = ttk.Frame(eval_ctrl_frame)
+        row1.pack(fill=tk.X)
+
+        ttk.Label(row1, text="评测运行时长 (秒):").pack(side=tk.LEFT, padx=(0, 4))
+        self.spin_eval_duration = ttk.Spinbox(row1, from_=3, to=60, width=5)
+        self.spin_eval_duration.set(6)
+        self.spin_eval_duration.pack(side=tk.LEFT, padx=(0, 12))
+
+        self.btn_run_eval = tk.Button(row1, text="▶ 开始性能评测与打分", bg="#0284c7", fg="white", activebackground="#0369a1",
+                                      font=("Microsoft YaHei", 9, "bold"), padx=12, pady=2, cursor="hand2", command=self.on_start_eval)
+        self.btn_run_eval.pack(side=tk.LEFT, padx=(0, 12))
+
+        self.eval_progress = ttk.Progressbar(row1, orient=tk.HORIZONTAL, length=200, mode="determinate")
+        self.eval_progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
+
+        self.lbl_eval_status = ttk.Label(row1, text="就绪", foreground="#64748b")
+        self.lbl_eval_status.pack(side=tk.RIGHT)
+
+        # 评测指标卡片区
+        metrics_frame = ttk.Frame(eval_ctrl_frame)
+        metrics_frame.pack(fill=tk.X, pady=(8, 0))
+
+        self.lbl_m_ratio = ttk.Label(metrics_frame, text="平衡保持率: -- %", font=("Consolas", 10, "bold"))
+        self.lbl_m_ratio.grid(row=0, column=0, padx=12, pady=2, sticky="w")
+
+        self.lbl_m_th_rms = ttk.Label(metrics_frame, text="摆杆抖动 RMS: -- ° (判据 <5.0°)", font=("Consolas", 10, "bold"), foreground="#0369a1")
+        self.lbl_m_th_rms.grid(row=0, column=1, padx=12, pady=2, sticky="w")
+
+        self.lbl_m_al_err = ttk.Label(metrics_frame, text="转臂稳态静差: -- ° (拓展 <0.2°)", font=("Consolas", 10, "bold"), foreground="#d97706")
+        self.lbl_m_al_err.grid(row=0, column=2, padx=12, pady=2, sticky="w")
+
+        self.lbl_m_pwm_chatter = ttk.Label(metrics_frame, text="PWM 抖动平滑指数: --", font=("Consolas", 10))
+        self.lbl_m_pwm_chatter.grid(row=1, column=0, padx=12, pady=2, sticky="w")
+
+        self.lbl_m_score = ttk.Label(metrics_frame, text="★ 综合性能评分: -- (越低越优)", font=("Microsoft YaHei", 10, "bold"), foreground="#7c3aed")
+        self.lbl_m_score.grid(row=1, column=1, columnspan=2, padx=12, pady=2, sticky="w")
+
+        # 遥测日志监控与导出
+        log_frame = ttk.LabelFrame(parent, text="实时遥测帧流监控与导出 (1ms 硬件遥测)", padding=8)
+        log_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        tool_row = ttk.Frame(log_frame)
+        tool_row.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
+
+        self.chk_auto_scroll = tk.BooleanVar(value=True)
+        ttk.Checkbutton(tool_row, text="自动滚屏", variable=self.chk_auto_scroll).pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Button(tool_row, text="💾 导出历史遥测为 CSV", command=self.on_export_csv).pack(side=tk.LEFT, padx=4)
+        ttk.Button(tool_row, text="🧹 清空日志", command=self.on_clear_log).pack(side=tk.LEFT, padx=4)
+
+        self.raw_log_text = scrolledtext.ScrolledText(log_frame, wrap=tk.NONE, font=("Consolas", 9), bg="#0f172a", fg="#e2e8f0")
+        self.raw_log_text.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+    # -------------------------------------------------------------------------
+    # 底部状态栏
+    # -------------------------------------------------------------------------
+    def _build_status_bar(self):
+        status_frame = ttk.Frame(self.root, padding=(6, 2))
+        status_frame.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.lbl_status_msg = ttk.Label(status_frame, text="就绪。请确认连接 J280 板载调试串口 (115200 8-N-1)。", font=("Microsoft YaHei", 8))
+        self.lbl_status_msg.pack(side=tk.LEFT)
+
+        self.lbl_fps_info = ttk.Label(status_frame, text="帧率: 0 fps | 接收帧数: 0", font=("Consolas", 8), foreground="#64748b")
+        self.lbl_fps_info.pack(side=tk.RIGHT)
+
+    def set_status(self, msg: str):
+        self.lbl_status_msg.config(text=msg)
+
+    # -------------------------------------------------------------------------
+    # 串口连接与端口管理
+    # -------------------------------------------------------------------------
+    def refresh_ports(self):
+        if not HAS_SERIAL:
+            messagebox.showerror("缺少依赖", "系统未检测到 pyserial 模块！\n请在终端运行: pip install pyserial")
+            return
+        ports = list(serial.tools.list_ports.comports())
+        dev_list = [p.device for p in ports]
+        self.port_combo["values"] = dev_list
+        if dev_list:
+            if not self.port_combo.get() or self.port_combo.get() not in dev_list:
+                self.port_combo.current(0)
+            self.set_status(f"扫描到 {len(dev_list)} 个可用端口: {', '.join(dev_list)}")
+        else:
+            self.port_combo.set("")
+            self.set_status("未检测到任何串口设备，请检查 USB 调试线连接。")
+
+    def auto_detect_and_connect(self):
+        self.refresh_ports()
+        if not HAS_SERIAL:
+            return
+        ports = list(serial.tools.list_ports.comports())
+        best_port = None
+        for p in ports:
+            desc = (p.description or "").lower()
+            hwid = (p.hwid or "").lower()
+            if any(k in desc or k in hwid for k in ["ftdi", "ch340", "cp210", "gowin", "uart", "serial"]):
+                best_port = p.device
+                break
+        if not best_port and ports:
+            best_port = ports[0].device
+
+        if best_port:
+            self.port_combo.set(best_port)
+            ok, msg = self.engine.connect(best_port, int(self.baud_combo.get()))
+            if ok:
+                self.btn_connect.config(text="🔌 断开连接")
+                self.set_status(msg)
+            else:
+                self.set_status(f"自动连接 {best_port} 失败: {msg}")
+
+    def toggle_connection(self):
+        if self.engine.is_connected():
+            self.engine.disconnect()
+            self.btn_connect.config(text="🔌 连接板卡")
+            self._update_badges_disconnected()
+            self.set_status("串口已主动断开。")
+        else:
+            port = self.port_combo.get().strip()
+            if not port:
+                messagebox.showwarning("提示", "请先选择串口端口！")
+                return
+            baud = int(self.baud_combo.get().strip())
+            ok, msg = self.engine.connect(port, baud)
+            if ok:
+                self.btn_connect.config(text="🔌 断开连接")
+                self.set_status(msg)
+            else:
+                messagebox.showerror("连接失败", msg)
+                self.set_status(msg)
+
+    def _update_badges_disconnected(self):
+        self.lbl_badge_fsm.config(text="[状态: 断开]", bg="#64748b", fg="white")
+        self.lbl_badge_motor.config(text="[电机: 离线]", bg="#64748b", fg="white")
+        self.lbl_badge_calib.config(text="[零位: 未知]", bg="#64748b", fg="white")
+        self.lbl_badge_limit.config(text="[限位: 未知]", bg="#64748b", fg="white")
+
+    # -------------------------------------------------------------------------
+    # 控制指令响应
+    # -------------------------------------------------------------------------
+    def on_emergency_stop(self):
+        """紧急急停 (最高优先级)"""
+        ok = self.engine.send_cmd("X")
+        if ok:
+            self.set_status("🛑 已发送紧急急停指令 (E-STOP)，TB6612 进入动态能耗刹车！")
+        else:
+            self.set_status("⚠️ 串口未连接，急停指令未能发送！请直接按板载 SW1！")
+
+    def on_start_motor(self):
+        """合闸起摆"""
+        if self.latest_frame and not self.latest_frame.calib_done:
+            ans = messagebox.askyesno("零位未标定", "检测到摆杆尚未标定垂直倒立绝对零位 (CA=0)！\n是否立即触发重力零位自校准并合闸起摆？")
+            if not ans:
+                return
+            self.engine.send_cmd("C")
+            time.sleep(0.1)
+
+        # 启动前清零转臂，确保充沛限位预算
+        self.engine.send_cmd("Z")
+        time.sleep(0.05)
+        self.engine.send_cmd("1")
+        self.set_status("🚀 已发送合闸起摆指令 (1)，状态机开始自适应能量泵！")
+
+    def on_calibrate(self):
+        """垂直标定"""
+        self.engine.send_cmd("C")
+        self.set_status("🎯 已发送绝对垂直零位标定指令 (SW3/C)。")
+
+    def on_zero_arm(self):
+        """转臂归零"""
+        self.engine.send_cmd("Z")
+        self.set_status("📐 已发送水平转臂归零指令 (SW2/Z)。")
+
+    def on_mode_switch(self):
+        """模式切换"""
+        self.engine.send_cmd("M")
+        self.set_status("🔄 已发送轨迹模式轮换指令 (SW4/M)。")
+
+    def on_reset_params(self):
+        """恢复硬件默认"""
+        self.engine.send_cmd("R")
+        self.set_status("⏪ 已发送恢复板载默认参数指令 (R)。")
+
+    def on_apply_params(self, silent=False):
+        """发送 23 字节调参数据帧"""
+        p = self.current_params
+        ok = self.engine.send_params(p["K1"], p["K2"], p["K3"], p["K4"], p["KICK"])
+        if ok and not silent:
+            self.set_status(f"📤 参数已毫秒级原子注入 -> K1={p['K1']} K2={p['K2']} K3={p['K3']} K4={p['K4']} KICK={p['KICK']}")
+
+    def on_toggle_scope_pause(self):
+        paused = self.scope.toggle_pause()
+        self.btn_scope_pause.config(text="▶ 继续" if paused else "⏸️ 暂停")
+
+    def on_clear_scope(self):
+        self.scope.clear()
+
+    # -------------------------------------------------------------------------
+    # 评测与自动化
+    # -------------------------------------------------------------------------
+    def on_start_eval(self):
+        if not self.engine.is_connected():
+            messagebox.showwarning("提示", "请先连接串口后再进行评测！")
+            return
+        if self.evaluating:
+            return
+
+        try:
+            sec = float(self.spin_eval_duration.get().strip())
+        except ValueError:
+            sec = 6.0
+
+        self.evaluating = True
+        self.eval_frames.clear()
+        self.btn_run_eval.config(state=tk.DISABLED)
+        self.eval_progress["value"] = 0
+        self.lbl_eval_status.config(text=f"评测中 (0.0 / {sec:.1f}s)...")
+
+        # 后台线程计时评测
+        def eval_worker():
+            t_start = time.time()
+            t_end = t_start + sec
+            # 若电机未开，自动合闸起摆
+            if self.latest_frame and not self.latest_frame.motor_en:
+                self.engine.send_cmd("1")
+                time.sleep(1.0)
+
+            while time.time() < t_end and self.evaluating:
+                now = time.time()
+                elapsed = now - t_start
+                pct = min(100.0, (elapsed / sec) * 100.0)
+                self.root.after(0, lambda p=pct, el=elapsed: self._update_eval_ui_progress(p, el, sec))
+                time.sleep(0.05)
+
+            # 评测到期自动急停刹车 (安全保护)
+            self.engine.send_cmd("X")
+            self.root.after(0, self._finish_evaluation)
+
+        threading.Thread(target=eval_worker, daemon=True).start()
+
+    def _update_eval_ui_progress(self, pct: float, elapsed: float, total: float):
+        self.eval_progress["value"] = pct
+        self.lbl_eval_status.config(text=f"评测中 ({elapsed:.1f} / {total:.1f}s)...")
+
+    def _finish_evaluation(self):
+        self.evaluating = False
+        self.btn_run_eval.config(state=tk.NORMAL)
+        self.eval_progress["value"] = 100
+        self.lbl_eval_status.config(text="评测完成并自动动态刹停。")
+
+        frames = list(self.eval_frames)
+        if not frames:
+            messagebox.showwarning("无数据", "在设定的评测时长内未采集到有效遥测数据！")
+            return
+
+        bal_frames = [f for f in frames if f.is_balanced]
+        bal_ratio = len(bal_frames) / float(len(frames))
+
+        self.lbl_m_ratio.config(text=f"平衡保持率: {bal_ratio * 100:.1f} %")
+
+        if bal_ratio < 0.2:
+            self.lbl_m_th_rms.config(text="摆杆抖动 RMS: 未进入平衡")
+            self.lbl_m_al_err.config(text="转臂稳态静差: 未进入平衡")
+            self.lbl_m_score.config(text="★ 综合性能评分: 400.0+ (未入平衡态)")
+            return
+
+        thetas = [f.theta_deg for f in bal_frames]
+        alphas = [f.alpha_deg for f in bal_frames]
+        pwms = [f.pwm_duty for f in bal_frames]
+
+        th_rms = (sum(t ** 2 for t in thetas) / len(thetas)) ** 0.5
+        al_err = sum(abs(a) for a in alphas) / len(alphas)
+
+        pwm_diffs = [abs(pwms[i] - pwms[i - 1]) for i in range(1, len(pwms))]
+        pwm_chatter = (sum(d ** 2 for d in pwm_diffs) / len(pwm_diffs)) ** 0.5 if pwm_diffs else 0.0
+
+        score = th_rms * 30.0 + al_err * 15.0 + pwm_chatter * 0.20 + (1.0 - bal_ratio) * 100.0
+
+        self.lbl_m_th_rms.config(text=f"摆杆抖动 RMS: {th_rms:.2f}° (判据 <5.0°)")
+        self.lbl_m_al_err.config(text=f"转臂稳态静差: {al_err:.2f}° (拓展 <0.2°)")
+        self.lbl_m_pwm_chatter.config(text=f"PWM 抖动平滑指数: {pwm_chatter:.1f}")
+        self.lbl_m_score.config(text=f"★ 综合性能评分: {score:.2f} (越低越优)")
+
+    def on_export_csv(self):
+        if not self.eval_frames and not self.scope.history_time:
+            messagebox.showinfo("提示", "当前暂无遥测历史数据可导出。")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV 表格", "*.csv")], title="保存遥测数据")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("timestamp,theta_deg,alpha_deg,pwm_duty\n")
+                t_list = list(self.scope.history_time)
+                th_list = list(self.scope.history_theta)
+                al_list = list(self.scope.history_alpha)
+                pwm_list = list(self.scope.history_pwm)
+                for i in range(len(t_list)):
+                    f.write(f"{t_list[i]:.4f},{th_list[i]:.2f},{al_list[i]:.2f},{pwm_list[i]}\n")
+            messagebox.showinfo("成功", f"遥测历史记录已成功导出至:\n{path}")
+        except Exception as ex:
+            messagebox.showerror("导出失败", f"写入文件出错: {ex}")
+
+    def on_clear_log(self):
+        self.raw_log_text.delete("1.0", tk.END)
+
+    def on_run_auto_tune(self):
+        """启动后台全自动闭环梯度寻优"""
+        if not self.engine.is_connected():
+            messagebox.showwarning("提示", "请先连接串口后再启动自动寻优！")
+            return
+        ans = messagebox.askyesno("自动寻优确认", "全自动闭环调参引擎将通过串口轮换微调 K1~K4 与起摆推力，\n并根据姿态抖动与静差打分定位最优参数。\n\n是否立即启动？(随时可按空格键急停)")
+        if not ans:
+            return
+
+        def auto_tune_worker():
+            self.set_status("🤖 正在后台运行全自动寻优...")
+            tuner = HilSerialTuner(port=self.engine.port, baud=self.engine.baud)
+            # 临时复用已经打开的端口 (或调用 CLI 脚本)
+            cmd = [sys.executable, os.path.join(os.path.dirname(__file__), "hil_serial_tuner.py"), "--port", self.engine.port, "--auto"]
+            # 先断开 GUI 的串口占用
+            self.engine.disconnect()
+            self.root.after(0, lambda: self.btn_connect.config(text="🔌 连接板卡"))
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                out = proc.stdout
+                self.root.after(0, lambda: messagebox.showinfo("自动寻优完成", f"自动寻优输出报告:\n\n{out[-800:]}"))
+            except Exception as e:
+                self.root.after(0, lambda: messagebox.showerror("寻优异常", f"执行寻优失败: {e}"))
+            finally:
+                self.root.after(500, self.auto_detect_and_connect)
+
+        threading.Thread(target=auto_tune_worker, daemon=True).start()
+
+    def on_flash_to_fpga(self):
+        """一键固化写回源码并重新烧录 FPGA"""
+        ans = messagebox.askyesno("固化烧录确认", f"准备将当前调参面板中的参数:\n\n"
+                                               f"K1 = {self.current_params['K1']}\n"
+                                               f"K2 = {self.current_params['K2']}\n"
+                                               f"K3 = {self.current_params['K3']}\n"
+                                               f"K4 = {self.current_params['K4']}\n"
+                                               f"KICK = {self.current_params['KICK']}\n\n"
+                                               f"自动写回 Verilog 源码并调用 Gowin EDA 进行综合与 SRAM 烧录？\n"
+                                               f"(耗时约 50 秒)")
+        if not ans:
+            return
+
+        def flash_worker():
+            self.set_status("💾 正在自动更新源码并调用 Gowin EDA 综合与烧录...")
+            cmd = [sys.executable, os.path.join(os.path.dirname(__file__), "hil_serial_tuner.py"),
+                   "--set", str(self.current_params["K1"]), str(self.current_params["K2"]),
+                   str(self.current_params["K3"]), str(self.current_params["K4"]), str(self.current_params["KICK"]),
+                   "--flash"]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                if proc.returncode == 0:
+                    self.root.after(0, lambda: messagebox.showinfo("固化烧录成功", "★ 参数已成功写回 Verilog 并烧录到 FPGA 板卡！"))
+                else:
+                    self.root.after(0, lambda: messagebox.showerror("烧录失败", f"构建或烧录输出:\n{proc.stderr}\n{proc.stdout}"))
+            except Exception as e:
+                self.root.after(0, lambda: messagebox.showerror("执行错误", f"调用构建异常: {e}"))
+            finally:
+                self.set_status("就绪。")
+
+        threading.Thread(target=flash_worker, daemon=True).start()
+
+    # -------------------------------------------------------------------------
+    # 主界面定时刷新循环 (约 30 FPS)
+    # -------------------------------------------------------------------------
+    def _gui_update_loop(self):
+        # 1. 消费 RX 队列中的全部帧
+        last_frame = None
+        n_frames = 0
+        while True:
+            try:
+                f: ParsedFrame = self.rx_queue.get_nowait()
+                last_frame = f
+                n_frames += 1
+                self.scope.add_point(f.theta_deg, f.alpha_deg, f.pwm_duty, f.timestamp)
+                if self.evaluating:
+                    self.eval_frames.append(f)
+            except queue.Empty:
+                break
+
+        # 2. 消费原始串口日志行
+        log_lines = []
+        while True:
+            try:
+                ts, line = self.raw_log_queue.get_nowait()
+                log_lines.append(f"[{time.strftime('%H:%M:%S', time.localtime(ts))}] {line}\n")
+            except queue.Empty:
+                break
+
+        if log_lines:
+            self.raw_log_text.insert(tk.END, "".join(log_lines))
+            # 保持文本长度在 2000 行以内
+            line_cnt = int(self.raw_log_text.index('end-1c').split('.')[0])
+            if line_cnt > 2000:
+                self.raw_log_text.delete("1.0", f"{line_cnt - 1500}.0")
+            if self.chk_auto_scroll.get():
+                self.raw_log_text.see(tk.END)
+
+        # 3. 更新仪表与徽章
+        if last_frame:
+            self.latest_frame = last_frame
+            self._update_telemetry_ui(last_frame)
+
+        # 4. 重绘示波器
+        if n_frames > 0:
+            self.scope.redraw()
+
+        self.root.after(35, self._gui_update_loop)
+
+    def _update_telemetry_ui(self, f: ParsedFrame):
+        # 状态机映射
+        state_map = {
+            0: ("待机挂起 (HANG)", "#64748b", "white"),
+            1: ("起摆冲顶 (SWING)", "#f59e0b", "black"),
+            2: ("倒立自平衡 (BAL)", "#10b981", "white"),
+            3: ("软限位保护 (PROT)", "#ef4444", "white")
+        }
+        text, bg, fg = state_map.get(f.state, (f"状态 {f.state}", "#64748b", "white"))
+        self.lbl_badge_fsm.config(text=f"[{text}]", bg=bg, fg=fg)
+
+        # 电机状态
+        if f.motor_en:
+            self.lbl_badge_motor.config(text="[电机: 运行中]", bg="#10b981", fg="white")
+        else:
+            self.lbl_badge_motor.config(text="[电机: 已急停]", bg="#ef4444", fg="white")
+
+        # 零位标定
+        if f.calib_done:
+            self.lbl_badge_calib.config(text=f"[零位: 已标定({f.zero_offset})]", bg="#0284c7", fg="white")
+        else:
+            self.lbl_badge_calib.config(text="[零位: 未标定]", bg="#f59e0b", fg="black")
+
+        # 限位错误
+        if f.soft_limit:
+            self.lbl_badge_limit.config(text="[限位: 触发报警!]", bg="#ef4444", fg="white")
+        else:
+            self.lbl_badge_limit.config(text="[限位: 正常]", bg="#10b981", fg="white")
+
+        # 仪表文字
+        self.lbl_val_theta.config(text=f"摆杆偏角: {f.theta_deg:+04d}°")
+        self.lbl_val_alpha.config(text=f"转臂偏角: {f.alpha_deg:+04d}°")
+        self.lbl_val_pwm.config(text=f"电机 PWM: {f.pwm_duty:+05d}")
+        self.lbl_val_adc.config(text=f"ADC采样: {f.raw_adc} (零位: {f.zero_offset})")
+        self.lbl_val_pulse.config(text=f"编码器脉冲: {f.pulse_cnt:+06d}")
+        self.lbl_val_fsm_text.config(text=f"状态机: {text}")
+
+
+# =============================================================================
+# 5. 主程序入口
+# =============================================================================
+def main():
+    root = tk.Tk()
+    app = FurutaTunerApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

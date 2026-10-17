@@ -390,48 +390,89 @@ module j280_hw_top #(
     wire               lqr_calc_done;
 
     // -------------------------------------------------------------------------
-    // 10. LQI 转臂位置积分器 (恢复带抗饱和 Freeze Anti-Windup 的条件积分)
+    // 10. 姿态微修偏 (Tilt-Trim) 级联控制算法核 (彻底终结极限环与外环力矩打架)
     // -------------------------------------------------------------------------
-    localparam signed [31:0] INT_LIMIT_Q16        = 32'sd9830;       // 饱和限幅: 收紧至 ±0.15 rad (对应 ~50 PWM 纯消静差力矩，杜绝反客为主造成剧烈过冲)
-    localparam signed [31:0] INT_ACCUM_LIMIT      = 32'sd9835000;    // 累加器上限 (对应 ±0.15 rad 饱和量)
-    localparam signed [31:0] INT_THETA_THRESH_Q16 = 32'sd11439;      // 摆杆自平衡区积分门限: 拓宽至 ±10.0° (0.17453 rad * 65536) 消除实测误冻结
-    reg signed [31:0] alpha_int_accum;
+    // 核心物理机理:
+    // 1. 废除外环向电机推力矩的粗暴机制 (K3 归零)，电机 100% 专注跟踪摆杆目标偏角；
+    // 2. 将转臂位置误差 alpha_err 转化为摆杆目标偏角微修偏量 theta_ref；
+    // 3. 摆杆向转臂偏差方向微倾斜产生连续、无摩擦死区的重力水平分力，极其顺滑地将转臂拖回 0°！
+    // 4. 最大微修偏物理硬限幅: ±0.8° (0.01396 rad * 65536 = 914 Q16)，确保摆杆绝对安全防摔；
+    // 5. 极微积分项 trim_i_accum 自适应消除摆杆机械重心与电位器零位的天然微偏置 (Gravity Bias)。
+    localparam signed [31:0] TRIM_THETA_MAX_Q16 = 32'sd914;  // 摆杆目标微倾角最大硬限幅: ±0.8°
+    localparam signed [31:0] TRIM_INT_LIMIT_Q16  = 32'sd342;  // 重力偏置自适应积分限幅: ±0.3°
+    localparam signed [31:0] INT_THETA_THRESH_Q16 = 32'sd11439; // 自平衡区积分门限: ±10.0°
+    localparam signed [31:0] ARM_ERR_SAT_Q16     = 32'sd22876;  // 转臂误差限幅: ±20.0° (0.3491 rad * 65536)
+    localparam signed [31:0] ARM_VEL_SAT_Q16     = 32'sd229376; // 转臂阻尼限幅: ±3.5 rad/s (3.5 * 65536)
 
-    // 恢复带抗饱和与泄漏衰减的条件 LQI 积分 (Leaky Anti-Windup):
-    // 1. 当摆杆处于自平衡稳定区 (|theta_err_q16| < 10.0°) 且处于 lqr_en 状态时开启累加；
-    // 2. 累加过程叠加极微弱泄漏 (0.024%/ms)，防止死区累积虚高；
-    // 3. 当摆杆脱离 10.0° 稳定区时执行退饱和指数衰减 (~0.4%/ms)，杜绝大幅抖动期积分硬顶锁死！
+    wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :
+                                           ((alpha_err_q16 < -ARM_ERR_SAT_Q16) ? -ARM_ERR_SAT_Q16 : alpha_err_q16);
+    wire signed [31:0] dalpha_err_clamped = (dalpha_err_q16 > ARM_VEL_SAT_Q16) ? ARM_VEL_SAT_Q16 :
+                                            ((dalpha_err_q16 < -ARM_VEL_SAT_Q16) ? -ARM_VEL_SAT_Q16 : dalpha_err_q16);
+
+    // 平衡捕获渐进平滑计数器: 起摆进入自平衡初期 (前 512ms)，微修偏由 0 线性分阶平滑渐入
+    reg [9:0] catch_cnt;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            catch_cnt <= 10'd1023;
+        end else if (reset_integral_pulse) begin
+            catch_cnt <= 10'd0;
+        end else if (sample_done && (catch_cnt < 10'd1023)) begin
+            catch_cnt <= catch_cnt + 10'd1;
+        end
+    end
+
+    // 1. 比例微修偏: k_trim_p = 1/32 (>>> 5)
+    //    当转臂偏离 20° (22876 Q16) 时，产生 714 Q16 (约 0.62°) 的微修偏角
+    wire signed [31:0] trim_p_q16 = - (alpha_err_clamped >>> 5);
+
+    // 2. 阻尼微修偏: k_trim_d = 1/64 (>>> 6)
+    //    对转臂速度进行轻柔前馈微调，防止转臂滑行回正过程中产生速度过冲
+    wire signed [31:0] trim_d_q16 = - (dalpha_err_clamped >>> 6);
+
+    // 3. 重力微偏置自适应微积分器 (消除 Gravity Bias 机械非对称零偏，限幅在 ±0.3°)
     wire int_accum_en = lqr_en && (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16);
-    wire signed [31:0] accum_leaked = alpha_int_accum - (alpha_int_accum >>> 12);
+    reg signed [31:0] trim_i_accum;
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
-            alpha_int_accum <= 32'sd0;
+            trim_i_accum <= 32'sd0;
         end else if (!fsm_motor_active || !lqr_en || reset_integral_pulse || soft_limit_err) begin
-            alpha_int_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间或超限时清零积分 (D2)
+            trim_i_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间或超限时清零
         end else if (sample_done) begin
             if (int_accum_en) begin
-                if (accum_leaked + alpha_err_q16 > INT_ACCUM_LIMIT)
-                    alpha_int_accum <= INT_ACCUM_LIMIT;
-                else if (accum_leaked + alpha_err_q16 < -INT_ACCUM_LIMIT)
-                    alpha_int_accum <= -INT_ACCUM_LIMIT;
+                // 缓慢累加转臂残余微小静差 (修偏积分增益 1/4096 = >>> 12)
+                if (trim_i_accum + (alpha_err_clamped >>> 12) > TRIM_INT_LIMIT_Q16)
+                    trim_i_accum <= TRIM_INT_LIMIT_Q16;
+                else if (trim_i_accum + (alpha_err_clamped >>> 12) < -TRIM_INT_LIMIT_Q16)
+                    trim_i_accum <= -TRIM_INT_LIMIT_Q16;
                 else
-                    alpha_int_accum <= accum_leaked + alpha_err_q16;
-            end else begin
-                // 当偏角脱离稳定区时，温和退饱和衰减 (每毫秒衰减 ~0.4%，杜绝满量程锁死持续对抗)
-                alpha_int_accum <= alpha_int_accum - (alpha_int_accum >>> 8);
+                    trim_i_accum <= trim_i_accum + (alpha_err_clamped >>> 12);
             end
         end
     end
 
-    // 无乘法移位加法实现 alpha_int_accum * 131 / 131072 (误差仅 0.05%)
-    wire signed [33:0] accum_ext = {{2{alpha_int_accum[31]}}, alpha_int_accum};
-    wire signed [33:0] int_x131 = (accum_ext <<< 7) + (accum_ext <<< 1) + accum_ext;
-    wire signed [33:0] int_rounded = int_x131 + 34'sd65536;
-    wire signed [31:0] alpha_int_scaled = int_rounded >>> 17;
-    wire signed [31:0] alpha_int_q16 = (alpha_int_scaled > INT_LIMIT_Q16)  ? INT_LIMIT_Q16 :
-                                       ((alpha_int_scaled < -INT_LIMIT_Q16) ? -INT_LIMIT_Q16 :
-                                       alpha_int_scaled);
+    // 综合修偏设定角并实施 ±0.8° 严格安全饱和截断
+    wire signed [31:0] theta_trim_raw = trim_p_q16 + trim_d_q16 - trim_i_accum;
+    wire signed [31:0] theta_trim_clamped = (theta_trim_raw > TRIM_THETA_MAX_Q16)  ?  TRIM_THETA_MAX_Q16 :
+                                            ((theta_trim_raw < -TRIM_THETA_MAX_Q16) ? -TRIM_THETA_MAX_Q16 :
+                                            theta_trim_raw);
+
+    // 平衡捕获分阶接入与 1 拍流水打拍寄存器: 切断微修偏组合逻辑长路径，确保 50MHz 时序收敛
+    reg signed [31:0] effective_theta_trim;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            effective_theta_trim <= 32'sd0;
+        end else begin
+            case (catch_cnt[9:8])
+                2'b00:   effective_theta_trim <= 32'sd0;                   // 0 ~ 255 ms: 0% 修偏，专注直立接杆
+                2'b01:   effective_theta_trim <= theta_trim_clamped >>> 1; // 256 ~ 511 ms: 50% 修偏平滑过渡
+                default: effective_theta_trim <= theta_trim_clamped;       // >= 512 ms: 100% 满修偏平滑回正
+            endcase
+        end
+    end
+
+    // 内环实际姿态控制误差: theta_err 跟踪设定值 effective_theta_trim
+    wire signed [31:0] cascaded_theta_err_q16 = theta_err_q16 - effective_theta_trim;
 
     // -------------------------------------------------------------------------
     // 11. 例化: 起摆能量泵控制器 (P1 / F1 / F2 / F3 / F4)
@@ -454,63 +495,21 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
-    // 12. 例化: LQR / LQI 定点数硬件乘加流水线计算核
+    // 12. 例化: LQR / LQI 定点数硬件乘加流水线计算核 (解耦外环位置力矩)
     // -------------------------------------------------------------------------
-    // 平衡捕获分阶接入: 起摆进入自平衡初期 (前 768ms)，转臂位置误差分阶平滑接入 (25% -> 50% -> 75% -> 100%)
-    reg [9:0] catch_cnt;
-    always @(posedge clk_50m or negedge rst_n) begin
-        if (!rst_n) begin
-            catch_cnt <= 10'd1023;
-        end else if (reset_integral_pulse) begin
-            catch_cnt <= 10'd0;
-        end else if (sample_done && (catch_cnt < 10'd1023)) begin
-            catch_cnt <= catch_cnt + 10'd1;
-        end
-    end
-
-    // 收紧转臂位置误差限幅至 ±20.0° (Q16: ±22876)，角速度限幅维持 ±3.5 rad/s (Q16: ±229376)
-    // 外环最大力矩被严格限制在 ~100 PWM 以内，摆杆直立内环始终享有 90% 绝对防倒支配权，杜绝内外环抢权打架
-    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd22876;  // ±20.0° (0.3491 rad * 65536)
-    localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
-
-    wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :
-                                           ((alpha_err_q16 < -ARM_ERR_SAT_Q16) ? -ARM_ERR_SAT_Q16 : alpha_err_q16);
-    wire signed [31:0] dalpha_err_clamped = (dalpha_err_q16 > ARM_VEL_SAT_Q16) ? ARM_VEL_SAT_Q16 :
-                                            ((dalpha_err_q16 < -ARM_VEL_SAT_Q16) ? -ARM_VEL_SAT_Q16 : dalpha_err_q16);
-
-    // 平衡捕获分阶接入 (对齐 AGENTS.md §3.4 规范):
-    // 阻尼保持 100% 刚性从第 0ms 立即生效，瞬间踩住转臂飞车旋转；
-    // 位置误差分阶平滑接入 (50% -> 75% -> 100%)，杜绝转臂强行拉杆导致摆杆失衡
-    reg signed [31:0] lqr_alpha_err_q16;
-    reg signed [31:0] lqr_dalpha_err_q16;
-    always @(*) begin
-        lqr_dalpha_err_q16 = dalpha_err_clamped; // 100% 刚性阻尼，瞬时刹停飞车
-        case (catch_cnt[9:8])
-            2'b00: begin // 0 ~ 255 ms: 50% 位置误差接入 (避开电机 0.25V 静摩擦死区)
-                lqr_alpha_err_q16 = alpha_err_clamped >>> 1;
-            end
-            2'b01: begin // 256 ~ 511 ms: 75% 位置误差接入
-                lqr_alpha_err_q16 = (alpha_err_clamped >>> 1) + (alpha_err_clamped >>> 2);
-            end
-            default: begin // >= 512 ms: 100% 全刚度位置闭环
-                lqr_alpha_err_q16 = alpha_err_clamped;
-            end
-        endcase
-    end
-
     furuta_lqr_ctrl u_lqr_core (
         .clk        (clk_50m),
         .rst_n      (rst_n),
         .calc_en    (sample_done),
         .k1_in      (param_k1_18),
         .k2_in      (param_k2_18),
-        .k3_in      (param_k3_18),
-        .k4_in      (param_k4_18),
-        .theta_err  (theta_err_q16),
+        .k3_in      (18'sd0),                 // ★ 彻底设为 0！切断外环直接向电机推力矩的非最小相位反冲途径
+        .k4_in      (param_k4_18),            // 保留 K4 作为转臂纯阻尼制动 (4ms 滑窗与死区已彻底消抖)
+        .theta_err  (cascaded_theta_err_q16), // ★ 姿态微修偏级联姿态误差
         .dtheta     (dtheta_q16),
-        .alpha_err  (lqr_alpha_err_q16),
-        .dalpha     (lqr_dalpha_err_q16),
-        .alpha_int  (alpha_int_q16),
+        .alpha_err  (32'sd0),                 // 外环位置解耦，直接给 0
+        .dalpha     (dalpha_err_clamped),     // 转臂阻尼限幅速度
+        .alpha_int  (32'sd0),                 // 积分项由外环 trim_i_accum 自适应接管
         .pwm_duty   (lqr_pwm_duty),
         .calc_done  (lqr_calc_done)
     );

@@ -191,19 +191,40 @@ module encoder_quad_reader #(
     wire signed [17:0] delta_cnt_18 = (delta_pulse_now > 32'sd131071) ? 18'sd131071 :
                                       ((delta_pulse_now < -32'sd131072) ? -18'sd131072 : delta_pulse_now[17:0]);
 
-    // 拍 1: 角度与角速度基础乘法 (18x18 独立单核)
+    // -------------------------------------------------------------------------
+    // 4-Tap 滑窗 FIR 测速均值滤波 + 速度微动死区消噪 (粉碎 1ms 差分量化噪声)
+    // -------------------------------------------------------------------------
+    // 1. 维护 4-Tap 历史脉冲差值流水寄存器
+    reg signed [17:0] d_pulse_pipe [0:3];
+    reg signed [17:0] d_pulse_clean_r;
+    reg               deadzone_flag_r;
+
+    // 2. 4 拍均值解算 (输入为已寄存的 4-Tap 历史脉冲差，切断时序组合路径)
+    wire signed [19:0] d_pulse_sum_4tap = d_pulse_pipe[0] + d_pulse_pipe[1] + 
+                                          d_pulse_pipe[2] + d_pulse_pipe[3];
+    wire signed [17:0] d_pulse_avg_4tap = d_pulse_sum_4tap >>> 2; // 右移 2 位实现 /4
+
+    // 3. 静止微动死区判决:
+    //    当 4 拍均值绝对值 <= 1 脉冲时 (|speed| < 0.39 rad/s)，判定为静止量化底噪，清零脉冲差；
+    //    彻底粉碎高阻尼 K4 在静止时放大量化噪声引起的电机发麻、啸叫与发烫！
+    wire d_vel_deadzone = (d_pulse_avg_4tap >= -18'sd1) && (d_pulse_avg_4tap <= 18'sd1);
+    wire signed [17:0] d_pulse_clean = d_vel_deadzone ? 18'sd0 : d_pulse_avg_4tap;
+
+    // 拍 0: 角度基础乘法 (18x18 独立单核)
     wire signed [35:0] pulse_mult_36    = pulse_cnt_18 * K_ANGLE_18;
-    wire signed [35:0] delta_mult_36    = delta_cnt_18 * K_VEL_18;
     wire signed [31:0] alpha_shifted    = pulse_mult_36 >>> 10;
 
-    // 拍 2: 基于已打拍的 raw_dalpha_q16 计算差值并送乘法器 (拆分长组合路径)
+    // 拍 2: 基于纯寄存器输出 d_pulse_clean_r 的角速度乘法 (切断时序路径)
+    wire signed [35:0] delta_mult_36    = d_pulse_clean_r * K_VEL_18;
+
+    // 拍 3: 基于已打拍的 raw_dalpha_q16 计算差值并送乘法器
     wire signed [31:0] diff_for_iir     = raw_dalpha_q16 - dalpha_rad_s_q16;
     wire signed [17:0] diff_iir_18      = (diff_for_iir > 32'sd131071) ? 18'sd131071 :
                                           ((diff_for_iir < -32'sd131072) ? -18'sd131072 : diff_for_iir[17:0]);
     wire signed [35:0] iir_diff_mult    = diff_iir_18 * FILTER_ALPHA_18;
     reg  signed [35:0] iir_diff_mult_r;
     wire signed [31:0] iir_diff_shifted = iir_diff_mult_r >>> 16;
-    reg  [1:0]         filter_step;
+    reg  [2:0]         filter_step;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -213,8 +234,14 @@ module encoder_quad_reader #(
             alpha_rad_q16    <= 32'sd0;
             dalpha_rad_s_q16 <= 32'sd0;
             speed_pps        <= 32'sd0;
+            d_pulse_clean_r  <= 18'sd0;
+            deadzone_flag_r  <= 1'b0;
             iir_diff_mult_r  <= 36'sd0;
-            filter_step      <= 2'd0;
+            filter_step      <= 3'd0;
+            d_pulse_pipe[0]  <= 18'sd0;
+            d_pulse_pipe[1]  <= 18'sd0;
+            d_pulse_pipe[2]  <= 18'sd0;
+            d_pulse_pipe[3]  <= 18'sd0;
         end else if (clear_pos || (USE_Z_INDEX && z_rise)) begin
             pulse_count_prev <= 32'sd0;
             delta_pulse      <= 32'sd0;
@@ -222,23 +249,45 @@ module encoder_quad_reader #(
             raw_dalpha_q16   <= 32'sd0;
             dalpha_rad_s_q16 <= 32'sd0;
             speed_pps        <= 32'sd0;
-            filter_step      <= 2'd0;
+            d_pulse_clean_r  <= 18'sd0;
+            deadzone_flag_r  <= 1'b0;
+            iir_diff_mult_r  <= 36'sd0;
+            filter_step      <= 3'd0;
+            d_pulse_pipe[0]  <= 18'sd0;
+            d_pulse_pipe[1]  <= 18'sd0;
+            d_pulse_pipe[2]  <= 18'sd0;
+            d_pulse_pipe[3]  <= 18'sd0;
         end else if (calc_en) begin
-            // 拍 1: 更新角度与原始角速度寄存器 (修复 B11: 当拍 pulse 差即时参与运算，角速度不再滞后 1ms)
+            // 拍 0: 脉冲差推入 4-Tap 历史寄存器，计算角度
+            d_pulse_pipe[0]  <= delta_cnt_18;
+            d_pulse_pipe[1]  <= d_pulse_pipe[0];
+            d_pulse_pipe[2]  <= d_pulse_pipe[1];
+            d_pulse_pipe[3]  <= d_pulse_pipe[2];
             delta_pulse      <= delta_pulse_now;
             pulse_count_prev <= pulse_count;
-            speed_pps        <= delta_pulse_now * 32'sd1000;
             alpha_rad_q16    <= alpha_shifted[31:0];
+            filter_step      <= 3'd1;
+        end else if (filter_step == 3'd1) begin
+            // 拍 1: 对已寄存的 4-Tap 进行均值求和、微动死区消除与打拍
+            d_pulse_clean_r  <= d_pulse_clean;
+            deadzone_flag_r  <= d_vel_deadzone;
+            speed_pps        <= d_pulse_clean * 32'sd1000;
+            filter_step      <= 3'd2;
+        end else if (filter_step == 3'd2) begin
+            // 拍 2: 独立乘法器计算原始角速度 (输入为寄存器 d_pulse_clean_r，零时序级联)
             raw_dalpha_q16   <= delta_mult_36[31:0];
-            filter_step      <= 2'd1;
-        end else if (filter_step == 2'd1) begin
-            // 拍 2: 寄存 IIR 乘法器输出，彻底切断 DSP 与累加器级联
+            filter_step      <= 3'd3;
+        end else if (filter_step == 3'd3) begin
+            // 拍 3: 寄存 IIR 乘法器输出，彻底切断 DSP 与累加器级联
             iir_diff_mult_r  <= iir_diff_mult;
-            filter_step      <= 2'd2;
-        end else if (filter_step == 2'd2) begin
-            // 拍 3: 更新一阶数字滤波角速度
-            dalpha_rad_s_q16 <= dalpha_rad_s_q16 + iir_diff_shifted[31:0];
-            filter_step      <= 2'd0;
+            filter_step      <= 3'd4;
+        end else if (filter_step == 3'd4) begin
+            // 拍 4: 更新一阶数字滤波角速度 (若处于静止微动死区则直接清零)
+            if (deadzone_flag_r)
+                dalpha_rad_s_q16 <= 32'sd0;
+            else
+                dalpha_rad_s_q16 <= dalpha_rad_s_q16 + iir_diff_shifted[31:0];
+            filter_step      <= 3'd0;
         end
     end
 

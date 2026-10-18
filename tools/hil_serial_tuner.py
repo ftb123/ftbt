@@ -51,7 +51,9 @@ DEFAULT_PARAMS = {
     "K1": -24000,       # K1 = -23.438 * 1024 (Q10) 坚实摆杆直立刚度
     "K2": -1200,        # K2 =  -1.172 * 1024 (Q10) 适度阻尼消除晃荡，杜绝 1kHz 啸叫
     "K3": -4000,        # K3 =  -3.906 * 1024 (Q10) 稳健转臂定点约束
-    "K4": -3200,        # K4 =  -3.125 * 1024 (Q10) 充沛刹车阻尼给摆杆提供支撑基座
+    "K4_min": -800,     # K4_min = -0.781 * 1024 (Q10) 低速微动弱阻尼，消除量化离散发麻抽颤
+    "K4_max": -3200,    # K4_max = -3.125 * 1024 (Q10) 高速过冲强阻尼，迅速拉回转臂飞车
+    "K4": -2000,        # 兼容旧单 K4
     "KICK": 1179648,    # 18.0 rad/s^2 * 65536 (Q16) 标称起摆冲顶推力
     "ZERO": 3196        # 垂直绝对倒立平衡点
 }
@@ -219,21 +221,36 @@ class HilSerialTuner:
         else:
             print("[INFO] 归零指令已发送。")
 
-    def send_params(self, k1: int, k2: int, k3: int, k4: int, kick_acc: int) -> bool:
-        """构造并发送 23 字节二进制带校验调参数据帧"""
+    def send_params(self, k1: int, k2: int, k3: int, k4_min: int, k4_max: Optional[int] = None, kick_acc: Optional[int] = None) -> bool:
+        """构造并发送 27 字节二进制带校验调参数据帧 (24 字节载荷: 6 个 int32，兼容 5 参数调用)"""
         if not self.ser or not self.ser.is_open:
             print("[ERROR] 串口未连接，无法发送参数！")
             return False
 
-        # 构造载荷
-        payload = struct.pack(">iiii", int(k1), int(k2), int(k3), int(k4)) + struct.pack(">i", int(kick_acc))
+        if kick_acc is None:
+            # 5 参数调用兼容模式: send_params(k1, k2, k3, k4, kick_acc)
+            actual_kick = k4_max if k4_max is not None else 1179648
+            actual_k4_min = k4_min
+            actual_k4_max = k4_min
+        else:
+            # 6 参数调用标准模式: send_params(k1, k2, k3, k4_min, k4_max, kick_acc)
+            actual_k4_min = k4_min
+            actual_k4_max = k4_max
+            actual_kick = kick_acc
+
+        # 构造 24 字节载荷 (6 个 int32: K1, K2, K3, K4_MIN, K4_MAX, KICK)
+        payload = struct.pack(">iiiiii", int(k1), int(k2), int(k3), int(actual_k4_min), int(actual_k4_max), int(actual_kick))
         chk_sum = (CMD_SET_PARAMS + sum(payload)) & 0xFF
         pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_SET_PARAMS) + payload + struct.pack(">B", chk_sum)
 
         self.ser.write(pkt)
         self.ser.flush()
-        self.current_params = {"K1": k1, "K2": k2, "K3": k3, "K4": k4, "KICK": kick_acc}
-        print(f"[TUNER] 在线参数原子注入完成 -> K1={k1}, K2={k2}, K3={k3}, K4={k4}, KICK={kick_acc}")
+        self.current_params = {
+            "K1": k1, "K2": k2, "K3": k3,
+            "K4_min": actual_k4_min, "K4_max": actual_k4_max,
+            "K4": actual_k4_min, "KICK": actual_kick
+        }
+        print(f"[TUNER] 在线参数原子注入完成 -> K1={k1}, K2={k2}, K3={k3}, K4_min={actual_k4_min}, K4_max={actual_k4_max}, KICK={actual_kick}")
         return True
 
     def send_zero_offset(self, zero_val: int) -> bool:
@@ -417,7 +434,8 @@ class HilSerialTuner:
             ("K1", [-2048, +2048]),                 # 摆杆刚度微调 (±2.0)
             ("K2", [-512, +512]),                   # 摆杆阻尼微调 (±0.5)
             ("K3", [-512, +512]),                   # 转臂刚度微调 (±0.5)
-            ("K4", [-256, +256]),                   # 转臂阻尼微调 (±0.25)
+            ("K4_min", [-200, +200]),               # 转臂低速微动阻尼微调 (±0.2)
+            ("K4_max", [-400, +400]),               # 转臂高速刹车阻尼微调 (±0.4)
         ]
 
         for r in range(max_rounds):
@@ -425,11 +443,13 @@ class HilSerialTuner:
             improved = False
             for param_key, deltas in steps:
                 for delta in deltas:
-                    test_val = best_params[param_key] + delta
+                    test_val = best_params.get(param_key, DEFAULT_PARAMS.get(param_key, -800)) + delta
                     test_p = dict(best_params)
                     test_p[param_key] = test_val
 
-                    self.send_params(test_p["K1"], test_p["K2"], test_p["K3"], test_p["K4"], test_p["KICK"])
+                    k4_min = test_p.get("K4_min", test_p.get("K4", -800))
+                    k4_max = test_p.get("K4_max", test_p.get("K4", -3200))
+                    self.send_params(test_p["K1"], test_p["K2"], test_p["K3"], k4_min, k4_max, test_p["KICK"])
                     time.sleep(0.8)  # 等待系统状态平稳
                     res = self.evaluate(duration_sec=4.0, verbose=False)
 
@@ -453,7 +473,9 @@ class HilSerialTuner:
         print(f"  🎉 自动寻优完成！最佳评分: {best_score:.2f}")
         print(f"  最优参数配置: {best_params}")
         print("=" * 60)
-        self.send_params(best_params["K1"], best_params["K2"], best_params["K3"], best_params["K4"], best_params["KICK"])
+        k4_min = best_params.get("K4_min", best_params.get("K4", -800))
+        k4_max = best_params.get("K4_max", best_params.get("K4", -3200))
+        self.send_params(best_params["K1"], best_params["K2"], best_params["K3"], k4_min, k4_max, best_params["KICK"])
 
     def interactive_shell(self):
         """交互式调试 Shell"""
@@ -488,18 +510,28 @@ class HilSerialTuner:
                     sec = float(tokens[1]) if len(tokens) > 1 else 5.0
                     self.evaluate(sec)
                 elif c in ["set", "p"]:
-                    # set k1=-35843 k2=-3279 ...
+                    # set k1=-35843 k2=-3279 k4_min=-800 k4_max=-3200 ...
                     for token in tokens[1:]:
                         if "=" in token:
                             k, v = token.split("=", 1)
                             k = k.upper()
-                            if k in self.current_params:
+                            if k == "K4":
+                                self.current_params["K4_min"] = int(v)
+                                self.current_params["K4_max"] = int(v)
+                            elif k in ["K4_MIN", "K4MIN"]:
+                                self.current_params["K4_min"] = int(v)
+                            elif k in ["K4_MAX", "K4MAX"]:
+                                self.current_params["K4_max"] = int(v)
+                            elif k in self.current_params:
                                 self.current_params[k] = int(v)
+                    k4_min = self.current_params.get("K4_min", self.current_params.get("K4", -800))
+                    k4_max = self.current_params.get("K4_max", self.current_params.get("K4", -3200))
                     self.send_params(
                         self.current_params["K1"],
                         self.current_params["K2"],
                         self.current_params["K3"],
-                        self.current_params["K4"],
+                        k4_min,
+                        k4_max,
                         self.current_params["KICK"]
                     )
                 elif c in ["flash"]:
@@ -551,7 +583,9 @@ def flash_parameters_to_fpga(params: Dict[str, int]) -> bool:
     swing_file = os.path.join(base_dir, "furuta_lqr_ctrl", "src", "swing_up_ctrl.v")
 
     print(f"\n[FLASH] 准备将最优参数固化至 Verilog 源码...")
-    print(f"  -> K1={params['K1']}, K2={params['K2']}, K3={params['K3']}, K4={params['K4']}, KICK={params['KICK']}")
+    k4_min_val = params.get("K4_min", params.get("K4", -800))
+    k4_max_val = params.get("K4_max", params.get("K4", -3200))
+    print(f"  -> K1={params['K1']}, K2={params['K2']}, K3={params['K3']}, K4_min={k4_min_val}, K4_max={k4_max_val}, KICK={params['KICK']}")
 
     # 更新 uart_cmd_rx.v 默认控制与起摆参数
     cmd_file = os.path.join(base_dir, "furuta_lqr_ctrl", "src", "uart_cmd_rx.v")
@@ -562,7 +596,9 @@ def flash_parameters_to_fpga(params: Dict[str, int]) -> bool:
         content = re.sub(r"DEF_K1\s*=\s*-?18'sd\d+", f"DEF_K1 = -18'sd{abs(params['K1'])}", content)
         content = re.sub(r"DEF_K2\s*=\s*-?18'sd\d+", f"DEF_K2 = -18'sd{abs(params['K2'])}", content)
         content = re.sub(r"DEF_K3\s*=\s*-?18'sd\d+", f"DEF_K3 = -18'sd{abs(params['K3'])}", content)
-        content = re.sub(r"DEF_K4\s*=\s*-?18'sd\d+", f"DEF_K4 = -18'sd{abs(params['K4'])}", content)
+        content = re.sub(r"DEF_K4_MIN\s*=\s*-?18'sd\d+", f"DEF_K4_MIN = -18'sd{abs(k4_min_val)}", content)
+        content = re.sub(r"DEF_K4_MAX\s*=\s*-?18'sd\d+", f"DEF_K4_MAX = -18'sd{abs(k4_max_val)}", content)
+        content = re.sub(r"DEF_K4\s*=\s*-?18'sd\d+", f"DEF_K4 = -18'sd{abs(k4_min_val)}", content)
         if "KICK" in params:
             content = re.sub(r"DEF_KICK_ACC_Q16\s*=\s*32'sd\d+", f"DEF_KICK_ACC_Q16 = 32'sd{params['KICK']}", content)
         if "ZERO" in params:
@@ -621,8 +657,8 @@ def main():
     parser.add_argument("--zero", action="store_true", help="触发水平转臂 0° 绝对坐标清零 (等效 SW2)")
     parser.add_argument("--flash", action="store_true", help="将当前/最佳参数写回 Verilog 源码并重新烧录")
     parser.add_argument("--zero-offset", type=int, default=None, help="设定倒立绝对平衡零位基准 (默认: 3196)")
-    parser.add_argument("--set", type=int, nargs=5, metavar=("K1", "K2", "K3", "K4", "KICK"),
-                        help="直接向板卡注入 5 项控制参数并评估")
+    parser.add_argument("--set", type=int, nargs="+", metavar="PARAMS",
+                        help="直接向板卡注入控制参数并评估 (支持 5 参数: K1 K2 K3 K4 KICK 或 6 参数: K1 K2 K3 K4_MIN K4_MAX KICK)")
     parser.add_argument("--save-csv", type=str, default=None, help="保存遥测帧至指定的 CSV 文件")
     parser.add_argument("--silent", action="store_true", help="静默模式，只在标准输出打印紧凑 JSON 结果，防止终端上下文污染")
     parser.add_argument("--reset-arm", action="store_true", help="评测前先下发 Z 指令清零转臂编码器软限位计数")
@@ -663,14 +699,26 @@ def main():
             tuner.zero_arm()
 
         elif args.set:
-            k1, k2, k3, k4, kick = args.set
-            tuner.send_params(k1, k2, k3, k4, kick)
-            if not args.no_start:
-                tuner.start_motor()
-            run_dur = args.duration if args.duration else 5.0
-            metrics = tuner.evaluate(duration_sec=run_dur, verbose=not args.silent, auto_start=not args.no_start, auto_stop=True, log_csv=args.save_csv)
-            if args.silent:
-                print(json.dumps(metrics, ensure_ascii=False))
+            if len(args.set) == 5:
+                k1, k2, k3, k4, kick = args.set
+                tuner.send_params(k1, k2, k3, k4, k4, kick)
+                tuner.current_params.update({"K1": k1, "K2": k2, "K3": k3, "K4_min": k4, "K4_max": k4, "K4": k4, "KICK": kick})
+            elif len(args.set) >= 6:
+                k1, k2, k3, k4_min, k4_max, kick = args.set[:6]
+                tuner.send_params(k1, k2, k3, k4_min, k4_max, kick)
+                tuner.current_params.update({"K1": k1, "K2": k2, "K3": k3, "K4_min": k4_min, "K4_max": k4_max, "K4": k4_max, "KICK": kick})
+            else:
+                print("[ERROR] --set 参数不足，需提供 5 项或 6 项数值！")
+                sys.exit(1)
+            if args.flash:
+                flash_parameters_to_fpga(tuner.current_params)
+            else:
+                if not args.no_start:
+                    tuner.start_motor()
+                run_dur = args.duration if args.duration else 5.0
+                metrics = tuner.evaluate(duration_sec=run_dur, verbose=not args.silent, auto_start=not args.no_start, auto_stop=True, log_csv=args.save_csv)
+                if args.silent:
+                    print(json.dumps(metrics, ensure_ascii=False))
 
         elif args.eval is not None:
             eval_dur = args.eval if (args.eval > 0) else args.duration

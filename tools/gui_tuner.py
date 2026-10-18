@@ -39,6 +39,8 @@ DEFAULT_FALLBACK_PARAMS = {
     "K1": -16000,
     "K2": -1500,
     "K3": -2400,
+    "K4_min": -800,
+    "K4_max": -3200,
     "K4": -2000,
     "KICK": 857222,
     "ZERO": 3194
@@ -80,7 +82,9 @@ PARAM_PRESETS = {
         "K1": -16000,   # -15.625 (Q10) 高刚度把晃角压制在±2°内，消灭端点抓杆冲击
         "K2": -1500,    # -1.465  (Q10) 临界阻尼比(ζ≈0.70)，彻底平抑2.88Hz微摆晃动
         "K3": -2400,    # -2.344  (Q10) 柔和外环弹簧，平顺收敛消除过冲
-        "K4": -2000,    # -1.953  (Q10) 单脉冲量化冲击腰斩，彻底根除高频发麻抽颤
+        "K4_min": -800, # -0.781  (Q10) 低速微动弱阻尼，彻底根除量化离散发麻抽颤
+        "K4_max": -3200,# -3.125  (Q10) 高速大晃动强阻尼，迅速拉回转臂飞车过冲
+        "K4": -2000,
         "KICK": 857222, # 13.1 rad/s² (Q16) 柔和顺畅起摆推力
         "ZERO": 3194,   # 垂直绝对真物理重心平衡基准(实测均值偏角仅-0.29°)
         "DESC": "实机实测15s满程100%稳定自平衡，转臂晃幅仅±2°，彻底消除荡秋千与单脉冲发麻抽颤。"
@@ -89,7 +93,9 @@ PARAM_PRESETS = {
         "K1": -24000,   # -23.438 (Q10) 坚实直立刚度，杜绝滑落
         "K2": -1200,    # -1.172  (Q10) 适中阻尼消除晃荡，远低于1kHz啸叫门限
         "K3": -4000,    # -3.906  (Q10) 稳健转臂定点约束
-        "K4": -3200,    # -3.125  (Q10) 充沛刹车阻尼给摆杆提供支撑基座
+        "K4_min": -800, # -0.781  (Q10)
+        "K4_max": -3200,# -3.125  (Q10) 充沛刹车阻尼给摆杆提供支撑基座
+        "K4": -3200,
         "KICK": 1179648,# 18.0 rad/s² (Q16) 标称起摆冲顶推力
         "ZERO": 3196,   # 垂直绝对零位平衡基准
         "DESC": "彻底消除电机刺耳啸叫与左右抽动，同时提供坚挺刚度消除软倒滑落。"
@@ -98,7 +104,9 @@ PARAM_PRESETS = {
         "K1": -35843,   # -35.003 (Q10) 摆杆直立刚度
         "K2": -3279,    # -3.202  (Q10) 摆杆速度阻尼
         "K3": -9996,    # -9.7622 (Q10) 转臂位置刚度
-        "K4": -5932,    # -5.7926 (Q10) 转臂速度阻尼
+        "K4_min": -1500,# -1.465  (Q10)
+        "K4_max": -5932,# -5.7926 (Q10) 转臂速度阻尼
+        "K4": -5932,
         "KICK": 1179648,# 18.0 rad/s² (Q16) 起摆踢摆推力
         "ZERO": 3196,
         "DESC": "赛题标准对标参数，高刚度快速接杆。"
@@ -107,7 +115,9 @@ PARAM_PRESETS = {
         "K1": -30720,   # -30.000 (Q10)
         "K2": -2048,    # -2.000  (Q10)
         "K3": -3584,    # -3.500  (Q10)
-        "K4": -3072,    # -3.000  (Q10)
+        "K4_min": -800, # -0.781  (Q10)
+        "K4_max": -3072,# -3.000  (Q10)
+        "K4": -3072,
         "KICK": 1179648,# 18.0 rad/s² (Q16)
         "ZERO": 3196,
         "DESC": "针对非对称重心物理偏心优化，大幅消除转臂持续单向自转漂移。"
@@ -116,7 +126,9 @@ PARAM_PRESETS = {
         "K1": -42000,   # -41.015 (Q10)
         "K2": -3800,    # -3.711  (Q10)
         "K3": -12000,   # -11.719 (Q10)
-        "K4": -7000,    # -6.836  (Q10)
+        "K4_min": -1200,# -1.172  (Q10)
+        "K4_max": -7000,# -6.836  (Q10)
+        "K4": -7000,
         "KICK": 1441792,# 22.0 rad/s² (Q16)
         "ZERO": 3196,
         "DESC": "适合现场演示外力推摆抗扰，姿态刚硬回正极其迅猛。"
@@ -125,6 +137,8 @@ PARAM_PRESETS = {
         "K1": -35843,
         "K2": -3279,
         "K3": -9996,
+        "K4_min": -1500,
+        "K4_max": -5932,
         "K4": -5932,
         "KICK": 1572864,# 24.0 rad/s² (Q16)
         "ZERO": 3196,
@@ -229,13 +243,22 @@ class SerialEngine:
                 print(f"[ERROR] 串口发送指令异常: {e}")
                 return False
 
-    def send_params(self, k1: int, k2: int, k3: int, k4: int, kick_acc: int) -> bool:
-        """发送 23 字节二进制原子调参数据帧"""
+    def send_params(self, k1: int, k2: int, k3: int, k4_min: int, k4_max: Optional[int] = None, kick_acc: Optional[int] = None) -> bool:
+        """发送 27 字节二进制原子调参数据帧 (24 字节载荷: 6 个 int32: K1, K2, K3, K4_MIN, K4_MAX, KICK)"""
         with self.lock:
             if not self.is_connected():
                 return False
             try:
-                payload = struct.pack(">iiii", int(k1), int(k2), int(k3), int(k4)) + struct.pack(">i", int(kick_acc))
+                if kick_acc is None:
+                    actual_kick = k4_max if k4_max is not None else 857222
+                    actual_k4_min = k4_min
+                    actual_k4_max = k4_min
+                else:
+                    actual_k4_min = k4_min
+                    actual_k4_max = k4_max
+                    actual_kick = kick_acc
+
+                payload = struct.pack(">iiiiii", int(k1), int(k2), int(k3), int(actual_k4_min), int(actual_k4_max), int(actual_kick))
                 chk_sum = (CMD_SET_PARAMS + sum(payload)) & 0xFF
                 pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_SET_PARAMS) + payload + struct.pack(">B", chk_sum)
                 self.ser.write(pkt)
@@ -802,7 +825,8 @@ class FurutaTunerApp:
             ("K1", "K1: 摆杆直立刚度", -60000, -10000, self.current_params.get("K1", -16000), 500, "增大使摆杆更刚硬、回正更迅猛；过大会剧烈高频抖颤。"),
             ("K2", "K2: 摆杆速度阻尼", -10000, -500, self.current_params.get("K2", -1500), 100, "增大平抑低频晃动；超过-1600会激发电磁高频啸叫。"),
             ("K3", "K3: 转臂位置刚度", -25000, 0, self.current_params.get("K3", -2400), 200, "增大克服转臂静摩擦死区；过大会引起转臂围绕零点摇晃。"),
-            ("K4", "K4: 转臂速度阻尼", -15000, 0, self.current_params.get("K4", -2000), 200, "增大平抑转臂大动量飞车超调；过小转臂前冲漂移。"),
+            ("K4_min", "K4_min: 转臂微动阻尼 (|ω|≤0.5rad/s)", -6000, 0, self.current_params.get("K4_min", -800), 100, "低速微动区弱阻尼(默认-800)，消除单脉冲量化冲击引起的电机高频发麻抽颤。"),
+            ("K4_max", "K4_max: 转臂刹车阻尼 (|ω|≥2.0rad/s)", -15000, -1000, self.current_params.get("K4_max", -3200), 200, "高速大晃动区强阻尼(默认-3200)，迅速踩死转臂飞车过冲；0.5~2.0rad/s平滑线性过渡。"),
             ("KICK", "KICK: 起摆踢摆推力", 500000, 2500000, self.current_params.get("KICK", 857222), 65536, "果断冲过电位器死区；冲顶欠冲差两三度可增至 1500000。"),
             ("ZERO", "ZERO: 倒立平衡零位", 2800, 3600, self.current_params.get("ZERO", 3194), 1, "绝对垂直平衡基准码值(默认3194)。增大向前倾，减小向后倾；快捷键: '[' / ']' 微调±1, '{' / '}' 粗调±5。"),
         ]
@@ -867,7 +891,7 @@ class FurutaTunerApp:
         int_info.pack(fill=tk.X, pady=(1, 0))
 
     def _format_gain(self, key: str, raw_val: int) -> str:
-        if key in ["K1", "K2", "K3", "K4"]:
+        if key in ["K1", "K2", "K3", "K4", "K4_min", "K4_max"]:
             gain = raw_val / 1024.0
             return f"(增益: {gain:+.3f})"
         elif key == "KICK":
@@ -942,15 +966,24 @@ class FurutaTunerApp:
             self.set_status(f"已载入方案: {sel}，可点击【立即注入】下发。")
 
     def load_params_dict(self, p: Dict[str, int]):
-        for k in ["K1", "K2", "K3", "K4", "KICK", "ZERO"]:
-            if k in p and k in self.param_controls:
-                v = p[k]
+        p_copy = dict(p)
+        # 兼容旧预设中仅包含 K4 的情况
+        if "K4" in p_copy:
+            if "K4_min" not in p_copy:
+                p_copy["K4_min"] = p_copy["K4"]
+            if "K4_max" not in p_copy:
+                p_copy["K4_max"] = p_copy["K4"]
+        for k in ["K1", "K2", "K3", "K4_min", "K4_max", "KICK", "ZERO"]:
+            if k in p_copy and k in self.param_controls:
+                v = p_copy[k]
                 ctrl = self.param_controls[k]
                 ctrl["var"].set(v)
                 ctrl["entry"].delete(0, tk.END)
                 ctrl["entry"].insert(0, str(v))
                 ctrl["lbl_gain"].config(text=self._format_gain(k, v))
                 self.current_params[k] = v
+        # 同步保留 K4 键兼容旧代码调用
+        self.current_params["K4"] = self.current_params.get("K4_max", self.current_params.get("K4_min", -2000))
         if "ZERO" in p and hasattr(self, "lbl_zero_quick"):
             self.lbl_zero_quick.config(text=f"当前零位: {p['ZERO']} {self._format_gain('ZERO', p['ZERO'])}")
 
@@ -965,12 +998,19 @@ class FurutaTunerApp:
                     data = json.load(f)
                 if isinstance(data, dict) and "params" in data:
                     params = data["params"]
+                    # 兼容历史配置文件中仅有 K4 的情形
+                    if "K4" in params:
+                        if "K4_min" not in params:
+                            params["K4_min"] = params["K4"]
+                        if "K4_max" not in params:
+                            params["K4_max"] = params["K4"]
                     valid_params = {}
-                    for k in ["K1", "K2", "K3", "K4", "KICK", "ZERO"]:
+                    for k in ["K1", "K2", "K3", "K4_min", "K4_max", "KICK", "ZERO"]:
                         if k in params and isinstance(params[k], (int, float)):
                             valid_params[k] = int(params[k])
                         else:
                             valid_params[k] = DEFAULT_FALLBACK_PARAMS[k]
+                    valid_params["K4"] = valid_params.get("K4_max", DEFAULT_FALLBACK_PARAMS.get("K4", -2000))
                     data["params"] = valid_params
                     print(f"[CONFIG] 成功从 {CONFIG_FILE} 载入上次保存的调参配置: {valid_params}")
                     return data
@@ -987,7 +1027,7 @@ class FurutaTunerApp:
         try:
             # 优先从当前控件输入框提取实时数值
             live_params = {}
-            for k in ["K1", "K2", "K3", "K4", "KICK", "ZERO"]:
+            for k in ["K1", "K2", "K3", "K4_min", "K4_max", "KICK", "ZERO"]:
                 if hasattr(self, "param_controls") and k in self.param_controls:
                     ctrl = self.param_controls[k]
                     try:
@@ -998,6 +1038,9 @@ class FurutaTunerApp:
                         live_params[k] = self.current_params.get(k, DEFAULT_FALLBACK_PARAMS[k])
                 else:
                     live_params[k] = self.current_params.get(k, DEFAULT_FALLBACK_PARAMS[k])
+
+            # 同步更新 K4 兼容键
+            live_params["K4"] = live_params.get("K4_max", live_params.get("K4_min", -2000))
 
             port_val = self.port_combo.get().strip() if hasattr(self, "port_combo") else ""
             baud_val = self.baud_combo.get().strip() if hasattr(self, "baud_combo") else "115200"
@@ -1038,7 +1081,7 @@ class FurutaTunerApp:
 
     def on_restore_factory_defaults(self):
         """恢复出厂推荐参数"""
-        ans = messagebox.askyesno("恢复出厂推荐", "是否将当前参数重置为出厂推荐最佳参数？\n(K1=-16000, K2=-1500, K3=-2400, K4=-2000, ZERO=3194)")
+        ans = messagebox.askyesno("恢复出厂推荐", "是否将当前参数重置为出厂推荐最佳参数？\n(K1=-16000, K2=-1500, K3=-2400, K4_min=-800, K4_max=-3200, ZERO=3194)")
         if ans:
             self.load_params_dict(DEFAULT_FALLBACK_PARAMS)
             self._save_persisted_config()
@@ -1070,13 +1113,13 @@ class FurutaTunerApp:
         apply_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
 
         ttk.Button(apply_bar, text="🛡️ 应用消除加速自转参数",
-                   command=lambda: self._apply_countermeasure_preset("自转消除", {"K1": -30720, "K2": -2048, "K3": -3584, "K4": -3072, "KICK": 1179648})).pack(side=tk.LEFT, padx=4)
+                   command=lambda: self._apply_countermeasure_preset("自转消除", {"K1": -30720, "K2": -2048, "K3": -3584, "K4_min": -800, "K4_max": -3072, "K4": -3072, "KICK": 1179648})).pack(side=tk.LEFT, padx=4)
 
         ttk.Button(apply_bar, text="🚀 应用大推力防欠冲参数",
-                   command=lambda: self._apply_countermeasure_preset("防欠冲", {"K1": -35843, "K2": -3279, "K3": -9996, "K4": -5932, "KICK": 1572864})).pack(side=tk.LEFT, padx=4)
+                   command=lambda: self._apply_countermeasure_preset("防欠冲", {"K1": -35843, "K2": -3279, "K3": -9996, "K4_min": -1500, "K4_max": -5932, "K4": -5932, "KICK": 1572864})).pack(side=tk.LEFT, padx=4)
 
-        ttk.Button(apply_bar, text="💎 恢复出厂长稳官方基准",
-                   command=lambda: self._apply_countermeasure_preset("出厂基准", PARAM_PRESETS.get("出厂官方基准", list(PARAM_PRESETS.values())[0]))).pack(side=tk.LEFT, padx=4)
+        ttk.Button(apply_bar, text="💎 恢复推荐极致消颤基准",
+                   command=lambda: self._apply_countermeasure_preset("消颤基准", PARAM_PRESETS.get("极致平稳消颤方案 (最新突破推荐)", list(PARAM_PRESETS.values())[0]))).pack(side=tk.LEFT, padx=4)
 
         self._populate_guide_content()
 
@@ -1438,21 +1481,23 @@ class FurutaTunerApp:
             self.on_set_zero_direct(new_zr)
 
     def on_apply_params(self, silent=False):
-        """发送 23 字节调参数据帧与 6 字节零位数据帧"""
+        """发送 27 字节调参数据帧 (24 字节载荷) 与 6 字节零位数据帧"""
         if not self.engine.is_connected():
             if not silent:
                 messagebox.showwarning("串口未连接", "串口尚未建立连接！\n请先在界面左上方选择端口并点击【🔌 连接板卡】。")
                 self.set_status("⚠️ 串口未连接，参数未能注入板卡！")
             return
         p = self.current_params
-        ok_lqr = self.engine.send_params(p["K1"], p["K2"], p["K3"], p["K4"], p["KICK"])
+        k4_min = p.get("K4_min", p.get("K4", -800))
+        k4_max = p.get("K4_max", p.get("K4", -3200))
+        ok_lqr = self.engine.send_params(p["K1"], p["K2"], p["K3"], k4_min, k4_max, p["KICK"])
         ok_zero = True
         if "ZERO" in p:
             ok_zero = self.engine.send_zero_offset(p["ZERO"])
         if ok_lqr and ok_zero:
             if not silent:
-                zr_str = f" ZERO={p.get('ZERO', 3196)}" if "ZERO" in p else ""
-                self.set_status(f"📤 参数已毫秒级原子注入 -> K1={p['K1']} K2={p['K2']} K3={p['K3']} K4={p['K4']}{zr_str}")
+                zr_str = f" ZERO={p.get('ZERO', 3194)}" if "ZERO" in p else ""
+                self.set_status(f"📤 参数已毫秒级原子注入 -> K1={p['K1']} K2={p['K2']} K3={p['K3']} K4_min={k4_min} K4_max={k4_max}{zr_str}")
         else:
             if not silent:
                 self.set_status("⚠️ 参数发送失败，请检查串口连接！")
@@ -1603,12 +1648,15 @@ class FurutaTunerApp:
 
     def on_flash_to_fpga(self):
         """一键固化写回源码并重新烧录 FPGA"""
-        zr_val = self.current_params.get("ZERO", 3196)
+        zr_val = self.current_params.get("ZERO", 3194)
+        k4_min = self.current_params.get("K4_min", self.current_params.get("K4", -800))
+        k4_max = self.current_params.get("K4_max", self.current_params.get("K4", -3200))
         ans = messagebox.askyesno("固化烧录确认", f"准备将当前调参面板中的参数:\n\n"
                                                f"K1 = {self.current_params['K1']}\n"
                                                f"K2 = {self.current_params['K2']}\n"
                                                f"K3 = {self.current_params['K3']}\n"
-                                               f"K4 = {self.current_params['K4']}\n"
+                                               f"K4_min = {k4_min}\n"
+                                               f"K4_max = {k4_max}\n"
                                                f"KICK = {self.current_params['KICK']}\n"
                                                f"ZERO = {zr_val} (零位基准)\n\n"
                                                f"自动写回 Verilog 源码并调用 Gowin EDA 进行综合与 SRAM 烧录？\n"
@@ -1620,7 +1668,7 @@ class FurutaTunerApp:
             self.set_status("💾 正在自动更新源码并调用 Gowin EDA 综合与烧录...")
             cmd = [sys.executable, os.path.join(os.path.dirname(__file__), "hil_serial_tuner.py"),
                    "--set", str(self.current_params["K1"]), str(self.current_params["K2"]),
-                   str(self.current_params["K3"]), str(self.current_params["K4"]), str(self.current_params["KICK"]),
+                   str(self.current_params["K3"]), str(k4_min), str(k4_max), str(self.current_params["KICK"]),
                    "--zero-offset", str(zr_val),
                    "--flash"]
             try:

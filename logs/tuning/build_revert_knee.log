@@ -1,0 +1,84 @@
+
+=== Gowin synthesis + PnR + timing + bitstream ===
+work dir : C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl
+*** GOWIN Tcl Command Line Console  *** 
+Open project C:/Users/28399/Desktop/Gowin/Gowin/furuta_lqr_ctrl/furuta_lqr_ctrl.gprj finished
+GowinSynthesis start
+Running parser ...
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\furuta_lqr_ctrl.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\motor_pwm_driver.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\encoder_quad_reader.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\angle_sensor_reader.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\swing_up_ctrl.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\traj_gen.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\ctrl_fsm.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\j280_hw_top.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\uart_telemetry.v'
+Analyzing Verilog file 'C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\uart_cmd_rx.v'
+Compiling module 'j280_hw_top'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\j280_hw_top.v":23)
+Compiling module 'uart_cmd_rx(DEF_ZERO_OFFSET=12'b110010000000)'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\uart_cmd_rx.v":21)
+Compiling module 'angle_sensor_reader'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\angle_sensor_reader.v":14)
+Compiling module 'encoder_quad_reader'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\encoder_quad_reader.v":13)
+Compiling module 'traj_gen'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\traj_gen.v":14)
+Compiling module 'swing_up_ctrl(MAX_ACC_PUMP=45)'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\swing_up_ctrl.v":15)
+Compiling module 'furuta_lqr_ctrl'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\furuta_lqr_ctrl.v":13)
+Compiling module 'ctrl_fsm'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\ctrl_fsm.v":14)
+Compiling module 'motor_pwm_driver'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\motor_pwm_driver.v":14)
+Compiling module 'uart_telemetry'("C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\uart_telemetry.v":18)
+NOTE  (EX0101) : Current top module is "j280_hw_top"
+[5%] Running netlist conversion ...
+Running device independent optimization ...
+[10%] Optimizing Phase 0 completed
+[15%] Optimizing Phase 1 completed
+[25%] Optimizing Phase 2 completed
+Running inference ...
+[30%] Inferring Phase 0 completed
+[40%] Inferring Phase 1 completed
+[50%] Inferring Phase 2 completed
+[55%] Inferring Phase 3 completed
+Running technical mapping ...
+[60%] Tech-Mapping Phase 0 completed
+[65%] Tech-Mapping Phase 1 completed
+[75%] Tech-Mapping Phase 2 completed
+[80%] Tech-Mapping Phase 3 completed
+[90%] Tech-Mapping Phase 4 completed
+[95%] Generate netlist file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\gwsynthesis\furuta_lqr_ctrl.vg" completed
+[100%] Generate report file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\gwsynthesis\furuta_lqr_ctrl_syn.rpt.html" completed
+GowinSynthesis finish
+Reading netlist file: "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\gwsynthesis\furuta_lqr_ctrl.vg"
+Parsing netlist file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\gwsynthesis\furuta_lqr_ctrl.vg" completed
+Processing netlist completed
+Reading constraint file: "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\src\furuta_lqr_ctrl.cst"
+Physical Constraint parsed completed
+Running placement......
+[10%] Placement Phase 0 completed
+[20%] Placement Phase 1 completed
+[30%] Placement Phase 2 completed
+[50%] Placement Phase 3 completed
+Running routing......
+[60%] Routing Phase 0 completed
+[70%] Routing Phase 1 completed
+[80%] Routing Phase 2 completed
+[90%] Routing Phase 3 completed
+Running timing analysis......
+[95%] Timing analysis completed
+Placement and routing completed
+Bitstream generation in progress......
+Bitstream generation completed
+Running power analysis......
+[100%] Power analysis completed
+Generate file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\pnr\furuta_lqr_ctrl.power.html" completed
+Generate file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\pnr\furuta_lqr_ctrl.pin.html" completed
+Generate file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\pnr\furuta_lqr_ctrl.rpt.html" completed
+Generate file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\pnr\furuta_lqr_ctrl.rpt.txt" completed
+Generate file "C:\Users\28399\Desktop\Gowin\Gowin\furuta_lqr_ctrl\impl\pnr\furuta_lqr_ctrl.tr.html" completed
+Tue Oct 20 21:14:42 2026
+
+gw_sh exit code = 0
+top module : j280_hw_top
+warnings   : 0
+timing     : Actual Fmax Logic Level Entity 1 clk_50m 50.000(MHz) 50.470(MHz) 22 TO
+violations : Setup Violated Endpoints 0 Numbers of Hold Violated Endpoint
+bitstream  : 10/20/2026 21:14:42
+
+»ùÏß£¨0f594e9£©: top=j280_hw_top  Fmax=62.352 MHz  Slack=3.962 ns  Î¥Àý=0/0

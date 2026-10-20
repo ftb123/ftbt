@@ -1,0 +1,61 @@
+[INFO] 自动匹配到候选调试串口: COM3 (USB-SERIAL CH340 (COM3))
+[OK] 成功连接串口: COM3 (Baud: 115200)
+
+[SWEEP 1/4] r10_int8_a
+
+[RUN] r10_int8_a
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r10_int8_a: status=ok THrms=3.43° ALpp=48.0° PWM99=333 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 2/4] r10_int8_b
+
+[RUN] r10_int8_b
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r10_int8_b: status=ok THrms=3.20° ALpp=48.0° PWM99=322 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 3/4] r10_int8_c
+
+[RUN] r10_int8_c
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r10_int8_c: status=ok THrms=3.28° ALpp=47.0° PWM99=306 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 4/4] r10_int8_d
+
+[RUN] r10_int8_d
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r10_int8_d: status=ok THrms=3.07° ALpp=48.0° PWM99=295 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP] 本批最优: r10_int8_c -> {'K1': -16500, 'K2': -500, 'K3': -2400, 'K4_min': -3200, 'K4_max': -3200, 'KICK': 857222, 'ZERO': 3200}
+[INFO] 串口 COM3 已断开。

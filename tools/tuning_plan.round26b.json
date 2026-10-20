@@ -1,0 +1,18 @@
+{
+  "_comment": "第 26 轮续: 电机恢复(COM4)后重跑 K3 上探。上一轮 16 次全部因电机无响应超时，数据无效。",
+  "base": {"K1": -16500, "K2": -600, "K3": -3600, "K4_min": -4800, "K4_max": -3200, "KICK": 857222, "ZERO": 3200},
+  "candidates": [
+    {"label": "r26b_k3_3600_a", "params": {}},
+    {"label": "r26b_k3_3600_b", "params": {}},
+    {"label": "r26b_k3_3600_c", "params": {}},
+    {"label": "r26b_k3_3600_d", "params": {}},
+    {"label": "r26b_k3_4000_a", "params": {"K3": -4000}},
+    {"label": "r26b_k3_4000_b", "params": {"K3": -4000}},
+    {"label": "r26b_k3_4000_c", "params": {"K3": -4000}},
+    {"label": "r26b_k3_4000_d", "params": {"K3": -4000}},
+    {"label": "r26b_k3_4400_a", "params": {"K3": -4400}},
+    {"label": "r26b_k3_4400_b", "params": {"K3": -4400}},
+    {"label": "r26b_k3_4400_c", "params": {"K3": -4400}},
+    {"label": "r26b_k3_4400_d", "params": {"K3": -4400}}
+  ]
+}

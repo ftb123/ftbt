@@ -1,0 +1,117 @@
+[INFO] 自动匹配到候选调试串口: COM4 (USB-SERIAL CH340 (COM4))
+[OK] 成功连接串口: COM4 (Baud: 115200)
+
+[SWEEP 1/8] i05_a
+
+[RUN] i05_a
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_a: status=ok THrms=2.60° ALpp=22.0° PWM99=294 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 2/8] i05_b
+
+[RUN] i05_b
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_b: status=ok THrms=2.41° ALpp=25.0° PWM99=279 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 3/8] i05_c
+
+[RUN] i05_c
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_c: status=ok THrms=2.44° ALpp=24.0° PWM99=290 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 4/8] i05_d
+
+[RUN] i05_d
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_d: status=ok THrms=1.64° ALpp=16.0° PWM99=235 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 5/8] i05_e
+
+[RUN] i05_e
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_e: status=ok THrms=1.71° ALpp=17.0° PWM99=254 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 6/8] i05_f
+
+[RUN] i05_f
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_f: status=ok THrms=2.97° ALpp=24.0° PWM99=316 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 7/8] i05_g
+
+[RUN] i05_g
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_g: status=ok THrms=1.92° ALpp=15.0° PWM99=259 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 8/8] i05_h
+
+[RUN] i05_h
+      K1=-16500 K2=-600 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] i05_h: status=ok THrms=1.72° ALpp=22.0° PWM99=218 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP] 本批最优: i05_g -> {'K1': -16500, 'K2': -600, 'K3': -2600, 'K4_min': -4800, 'K4_max': -3200, 'KICK': 857222, 'ZERO': 3200}
+[INFO] 串口 COM4 已断开。

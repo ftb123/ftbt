@@ -1,0 +1,89 @@
+[INFO] 自动匹配到候选调试串口: COM3 (USB-SERIAL CH340 (COM3))
+[OK] 成功连接串口: COM3 (Baud: 115200)
+
+[SWEEP 1/6] r18_ff60_a
+
+[RUN] r18_ff60_a
+      K1=-16500 K2=-600 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r18_ff60_a: status=ok THrms=2.69° ALpp=44.0° PWM99=316 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 2/6] r18_ff60_b
+
+[RUN] r18_ff60_b
+      K1=-16500 K2=-600 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r18_ff60_b: status=ok THrms=2.03° ALpp=35.0° PWM99=284 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 3/6] r18_ff60_c
+
+[RUN] r18_ff60_c
+      K1=-16500 K2=-600 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r18_ff60_c: status=ok THrms=1.53° ALpp=21.0° PWM99=329 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 4/6] r18_ff60_d
+
+[RUN] r18_ff60_d
+      K1=-16500 K2=-600 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r18_ff60_d: status=ok THrms=2.08° ALpp=32.0° PWM99=311 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 5/6] r18_ff60_e
+
+[RUN] r18_ff60_e
+      K1=-16500 K2=-600 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r18_ff60_e: status=ok THrms=1.59° ALpp=23.0° PWM99=353 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 6/6] r18_ff60_f
+
+[RUN] r18_ff60_f
+      K1=-16500 K2=-600 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r18_ff60_f: status=ok THrms=1.56° ALpp=23.0° PWM99=302 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP] 本批最优: r18_ff60_c -> {'K1': -16500, 'K2': -600, 'K3': -2600, 'K4_min': -3200, 'K4_max': -3200, 'KICK': 857222, 'ZERO': 3200}
+[INFO] 串口 COM3 已断开。

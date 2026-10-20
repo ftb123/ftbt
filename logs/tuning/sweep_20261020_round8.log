@@ -1,0 +1,61 @@
+[INFO] 自动匹配到候选调试串口: COM3 (USB-SERIAL CH340 (COM3))
+[OK] 成功连接串口: COM3 (Baud: 115200)
+
+[SWEEP 1/4] r8_int_small_a
+
+[RUN] r8_int_small_a
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r8_int_small_a: status=ok THrms=3.12° ALpp=51.0° PWM99=320 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 2/4] r8_int_small_b
+
+[RUN] r8_int_small_b
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r8_int_small_b: status=ok THrms=3.41° ALpp=40.0° PWM99=329 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 3/4] r8_int_small_c
+
+[RUN] r8_int_small_c
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r8_int_small_c: status=ok THrms=3.46° ALpp=44.0° PWM99=352 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 4/4] r8_int_small_d
+
+[RUN] r8_int_small_d
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r8_int_small_d: status=ok THrms=2.03° ALpp=0.0° PWM99=263 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP] 本批最优: r8_int_small_d -> {'K1': -16500, 'K2': -500, 'K3': -2400, 'K4_min': -3200, 'K4_max': -3200, 'KICK': 857222, 'ZERO': 3200}
+[INFO] 串口 COM3 已断开。

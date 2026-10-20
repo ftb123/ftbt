@@ -1,0 +1,109 @@
+[INFO] 自动匹配到候选调试串口: COM3 (USB-SERIAL CH340 (COM3))
+[OK] 成功连接串口: COM3 (Baud: 115200)
+
+[SWEEP 1/8] r11_base_a
+
+[RUN] r11_base_a
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_base_a: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 2/8] r11_k3_2200
+
+[RUN] r11_k3_2200
+      K1=-16500 K2=-500 K3=-2200 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2200, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_k3_2200: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 3/8] r11_k3_2600
+
+[RUN] r11_k3_2600
+      K1=-16500 K2=-500 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_k3_2600: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 4/8] r11_k4_3400
+
+[RUN] r11_k4_3400
+      K1=-16500 K2=-500 K3=-2400 K4min=-3400 K4max=-3400 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3400, K4_max=-3400, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_k4_3400: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 5/8] r11_k2_600
+
+[RUN] r11_k2_600
+      K1=-16500 K2=-600 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-600, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_k2_600: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 6/8] r11_base_b
+
+[RUN] r11_base_b
+      K1=-16500 K2=-500 K3=-2400 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2400, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_base_b: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 7/8] r11_k3_2200_b
+
+[RUN] r11_k3_2200_b
+      K1=-16500 K2=-500 K3=-2200 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2200, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_k3_2200_b: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 8/8] r11_k3_2600_b
+
+[RUN] r11_k3_2600_b
+      K1=-16500 K2=-500 K3=-2600 K4min=-3200 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-500, K3=-2600, K4_min=-3200, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r11_k3_2600_b: status=no_balance THrms=0.00° ALpp=0.0° PWM99=0 valid=None abort=balance_timeout
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP] 本批最优: r11_base_a -> {'K1': -16500, 'K2': -500, 'K3': -2400, 'K4_min': -3200, 'K4_max': -3200, 'KICK': 857222, 'ZERO': 3200}
+[INFO] 串口 COM3 已断开。

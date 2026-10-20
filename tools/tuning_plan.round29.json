@@ -1,0 +1,19 @@
+{
+  "_comment": "第 29 轮: K2=-800 首轮 3/4 命中好模态(AL 7~12, TH 1.2~1.3)。加密 -700/-800/-900 统计命中率。",
+  "base": {"K1": -16500, "K2": -800, "K3": -2600, "K4_min": -4800, "K4_max": -3200, "KICK": 857222, "ZERO": 3200},
+  "candidates": [
+    {"label": "r29_k2_700_a", "params": {"K2": -700}},
+    {"label": "r29_k2_700_b", "params": {"K2": -700}},
+    {"label": "r29_k2_700_c", "params": {"K2": -700}},
+    {"label": "r29_k2_700_d", "params": {"K2": -700}},
+    {"label": "r29_k2_800_a", "params": {}},
+    {"label": "r29_k2_800_b", "params": {}},
+    {"label": "r29_k2_800_c", "params": {}},
+    {"label": "r29_k2_800_d", "params": {}},
+    {"label": "r29_k2_800_e", "params": {}},
+    {"label": "r29_k2_800_f", "params": {}},
+    {"label": "r29_k2_900_a", "params": {"K2": -900}},
+    {"label": "r29_k2_900_b", "params": {"K2": -900}},
+    {"label": "r29_k2_900_c", "params": {"K2": -900}}
+  ]
+}

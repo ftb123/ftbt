@@ -1,0 +1,26 @@
+{
+  "_comment": "第 23 轮: 位流已加入 |alpha_err|>6deg 时 K4 x1.5 的幅度调度阻尼。固定 K4_min=-4800，检验坏模态(AL~23)是否被压进好模态。K3 取 2600 与 3200 两组对照。",
+  "base": {
+    "K1": -16500,
+    "K2": -600,
+    "K3": -2600,
+    "K4_min": -4800,
+    "K4_max": -3200,
+    "KICK": 857222,
+    "ZERO": 3200
+  },
+  "candidates": [
+    {"label": "r23_boost_k3_2600_a", "params": {}},
+    {"label": "r23_boost_k3_2600_b", "params": {}},
+    {"label": "r23_boost_k3_2600_c", "params": {}},
+    {"label": "r23_boost_k3_2600_d", "params": {}},
+    {"label": "r23_boost_k3_2600_e", "params": {}},
+    {"label": "r23_boost_k3_2600_f", "params": {}},
+    {"label": "r23_boost_k3_3200_a", "params": {"K3": -3200}},
+    {"label": "r23_boost_k3_3200_b", "params": {"K3": -3200}},
+    {"label": "r23_boost_k3_3200_c", "params": {"K3": -3200}},
+    {"label": "r23_boost_k3_3200_d", "params": {"K3": -3200}},
+    {"label": "r23_boost_k3_3200_e", "params": {"K3": -3200}},
+    {"label": "r23_boost_k3_3200_f", "params": {"K3": -3200}}
+  ]
+}

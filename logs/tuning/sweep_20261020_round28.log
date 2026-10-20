@@ -1,0 +1,173 @@
+[INFO] 自动匹配到候选调试串口: COM4 (USB-SERIAL CH340 (COM4))
+[OK] 成功连接串口: COM4 (Baud: 115200)
+
+[SWEEP 1/12] r28_k2_800_a
+
+[RUN] r28_k2_800_a
+      K1=-16500 K2=-800 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-800, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_800_a: status=ok THrms=1.21° ALpp=12.0° PWM99=408 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 2/12] r28_k2_800_b
+
+[RUN] r28_k2_800_b
+      K1=-16500 K2=-800 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-800, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_800_b: status=ok THrms=1.32° ALpp=11.0° PWM99=402 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 3/12] r28_k2_800_c
+
+[RUN] r28_k2_800_c
+      K1=-16500 K2=-800 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-800, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_800_c: status=ok THrms=1.26° ALpp=7.0° PWM99=391 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 4/12] r28_k2_800_d
+
+[RUN] r28_k2_800_d
+      K1=-16500 K2=-800 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-800, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_800_d: status=ok THrms=2.02° ALpp=32.0° PWM99=447 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 5/12] r28_k2_1000_a
+
+[RUN] r28_k2_1000_a
+      K1=-16500 K2=-1000 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1000, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1000_a: status=ok THrms=1.90° ALpp=32.0° PWM99=495 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 6/12] r28_k2_1000_b
+
+[RUN] r28_k2_1000_b
+      K1=-16500 K2=-1000 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1000, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1000_b: status=ok THrms=1.87° ALpp=36.0° PWM99=582 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 7/12] r28_k2_1000_c
+
+[RUN] r28_k2_1000_c
+      K1=-16500 K2=-1000 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1000, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1000_c: status=ok THrms=1.39° ALpp=18.0° PWM99=523 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 8/12] r28_k2_1000_d
+
+[RUN] r28_k2_1000_d
+      K1=-16500 K2=-1000 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1000, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1000_d: status=ok THrms=1.44° ALpp=25.0° PWM99=512 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 9/12] r28_k2_1200_a
+
+[RUN] r28_k2_1200_a
+      K1=-16500 K2=-1200 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1200, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1200_a: status=ok THrms=1.23° ALpp=9.0° PWM99=542 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 10/12] r28_k2_1200_b
+
+[RUN] r28_k2_1200_b
+      K1=-16500 K2=-1200 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1200, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1200_b: status=ok THrms=1.98° ALpp=36.0° PWM99=604 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 11/12] r28_k2_1200_c
+
+[RUN] r28_k2_1200_c
+      K1=-16500 K2=-1200 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1200, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1200_c: status=ok THrms=1.78° ALpp=33.0° PWM99=510 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP 12/12] r28_k2_1200_d
+
+[RUN] r28_k2_1200_d
+      K1=-16500 K2=-1200 K3=-2600 K4min=-4800 K4max=-3200 KICK=857222
+[TUNER] 在线参数原子注入完成 -> K1=-16500, K2=-1200, K3=-2600, K4_min=-4800, K4_max=-3200, KICK=857222
+[CMD] 发送控制指令: 'Z'
+[CMD] 发送控制指令: '1'
+[INFO] 电机启动指令已发送。
+[BAL] 已进入平衡，开始计时 20s...
+[CMD] 发送控制指令: 'X'
+[OK] 电机已安全急停断开 (EN=0, TB6612 动态刹车制动)。
+[RES] r28_k2_1200_d: status=ok THrms=1.82° ALpp=32.0° PWM99=576 valid=True 
+[REPORT] 已生成 C:\Users\28399\Desktop\Gowin\Gowin\logs\tuning\summary.md
+
+[SWEEP] 本批最优: r28_k2_800_c -> {'K1': -16500, 'K2': -800, 'K3': -2600, 'K4_min': -4800, 'K4_max': -3200, 'KICK': 857222, 'ZERO': 3200}
+[INFO] 串口 COM4 已断开。

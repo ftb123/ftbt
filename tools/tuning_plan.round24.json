@@ -1,0 +1,26 @@
+{
+  "_comment": "第 24 轮: K4 插值转折速度已下移到 0.10~0.30 rad/s。固定 K4_min=-4800，比较 K4_max 的强阻尼档；flat=-4800 作为对照(插值不生效)。",
+  "base": {
+    "K1": -16500,
+    "K2": -600,
+    "K3": -2600,
+    "K4_min": -4800,
+    "K4_max": -6400,
+    "KICK": 857222,
+    "ZERO": 3200
+  },
+  "candidates": [
+    {"label": "r24_k4max6400_a", "params": {}},
+    {"label": "r24_k4max6400_b", "params": {}},
+    {"label": "r24_k4max6400_c", "params": {}},
+    {"label": "r24_k4max6400_d", "params": {}},
+    {"label": "r24_k4max6400_e", "params": {}},
+    {"label": "r24_k4max6400_f", "params": {}},
+    {"label": "r24_flat4800_a", "params": {"K4_max": -4800}},
+    {"label": "r24_flat4800_b", "params": {"K4_max": -4800}},
+    {"label": "r24_flat4800_c", "params": {"K4_max": -4800}},
+    {"label": "r24_k4max7200_a", "params": {"K4_max": -7200}},
+    {"label": "r24_k4max7200_b", "params": {"K4_max": -7200}},
+    {"label": "r24_k4max7200_c", "params": {"K4_max": -7200}}
+  ]
+}

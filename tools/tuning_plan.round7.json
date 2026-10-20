@@ -1,0 +1,18 @@
+{
+  "_comment": "第 7 轮诊断：关闭转臂积分 (INTEGRAL_ENABLE=0)，验证 0.27Hz 慢摆是否来自积分泄漏 (tau=4096ms)。其余参数保持最优。",
+  "base": {
+    "K1": -16500,
+    "K2": -500,
+    "K3": -2400,
+    "K4_min": -3200,
+    "K4_max": -3200,
+    "KICK": 857222,
+    "ZERO": 3200
+  },
+  "candidates": [
+    {"label": "r7_int_off_a", "params": {}},
+    {"label": "r7_int_off_b", "params": {}},
+    {"label": "r7_int_off_c", "params": {}},
+    {"label": "r7_int_off_d", "params": {}}
+  ]
+}

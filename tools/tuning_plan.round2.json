@@ -1,0 +1,32 @@
+{
+  "_comment": "第 2 轮：K4_min 上探 + 新工作点上的 K3/K2/K1 复测 + 重复性。base = 第 1 轮最优。",
+  "base": {
+    "K1": -16000,
+    "K2": -500,
+    "K3": -2400,
+    "K4_min": -2800,
+    "K4_max": -3200,
+    "KICK": 857222,
+    "ZERO": 3200
+  },
+  "candidates": [
+    {"label": "r2_k4min_2800_repA", "params": {},
+     "note": "重复第 1 轮最优，估计跑次噪声"},
+    {"label": "r2_k4min_3200", "params": {"K4_min": -3200},
+     "note": "K4_min 继续上探；K4_min=K4_max 时退化为恒增益"},
+    {"label": "r2_k4min_3200_repA", "params": {"K4_min": -3200},
+     "note": "重复，确认是否真实改善"},
+    {"label": "r2_k4min_3600_k4max_4000", "params": {"K4_min": -3600, "K4_max": -4000},
+     "note": "更高阻尼；K4_max 同步抬高保持插值单调"},
+    {"label": "r2_k4min_3200_k4max_3600", "params": {"K4_min": -3200, "K4_max": -3600},
+     "note": "只加大摆荡段阻尼"},
+    {"label": "r2_k4min_3200_k3_2600", "params": {"K4_min": -3200, "K3": -2600},
+     "note": "新工作点上重测 K3"},
+    {"label": "r2_k4min_3200_k2_600", "params": {"K4_min": -3200, "K2": -600},
+     "note": "新工作点上小幅加摆杆阻尼"},
+    {"label": "r2_k4min_3200_k1_16500", "params": {"K4_min": -3200, "K1": -16500},
+     "note": "新工作点上小幅加内环刚度"},
+    {"label": "r2_k4min_3200_repB", "params": {"K4_min": -3200},
+     "note": "第二次重复，最终裁决用"}
+  ]
+}

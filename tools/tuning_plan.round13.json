@@ -1,0 +1,26 @@
+{
+  "_comment": "第 13 轮：base / K2=-600 / K3=-2600 交替各 4 次，统计好环坏环分布与 AL 均值。",
+  "base": {
+    "K1": -16500,
+    "K2": -500,
+    "K3": -2400,
+    "K4_min": -3200,
+    "K4_max": -3200,
+    "KICK": 857222,
+    "ZERO": 3200
+  },
+  "candidates": [
+    {"label": "r13_base_a", "params": {}},
+    {"label": "r13_k2_600_a", "params": {"K2": -600}},
+    {"label": "r13_k3_2600_a", "params": {"K3": -2600}},
+    {"label": "r13_base_b", "params": {}},
+    {"label": "r13_k2_600_b", "params": {"K2": -600}},
+    {"label": "r13_k3_2600_b", "params": {"K3": -2600}},
+    {"label": "r13_base_c", "params": {}},
+    {"label": "r13_k2_600_c", "params": {"K2": -600}},
+    {"label": "r13_k3_2600_c", "params": {"K3": -2600}},
+    {"label": "r13_base_d", "params": {}},
+    {"label": "r13_k2_600_d", "params": {"K2": -600}},
+    {"label": "r13_k3_2600_d", "params": {"K3": -2600}}
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "_comment": "第 15 轮：确认 K3=-2600+K2=-600 最优，并试 K2=-700 与 K3=-2400+K2=-600 的对照。",
+  "base": {
+    "K1": -16500,
+    "K2": -600,
+    "K3": -2600,
+    "K4_min": -3200,
+    "K4_max": -3200,
+    "KICK": 857222,
+    "ZERO": 3200
+  },
+  "candidates": [
+    {"label": "r15_best_a", "params": {}},
+    {"label": "r15_k2_700_a", "params": {"K2": -700}},
+    {"label": "r15_k3_2400_a", "params": {"K3": -2400}},
+    {"label": "r15_best_b", "params": {}},
+    {"label": "r15_k2_700_b", "params": {"K2": -700}},
+    {"label": "r15_k3_2400_b", "params": {"K3": -2400}},
+    {"label": "r15_best_c", "params": {}},
+    {"label": "r15_best_d", "params": {}}
+  ]
+}

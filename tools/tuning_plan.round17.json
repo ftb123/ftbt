@@ -1,0 +1,20 @@
+{
+  "_comment": "第 17 轮：摩擦前馈 30->50 PWM 对照。参数为最终候选 K1=-16500 K2=-600 K3=-2600 K4=±3200。",
+  "base": {
+    "K1": -16500,
+    "K2": -600,
+    "K3": -2600,
+    "K4_min": -3200,
+    "K4_max": -3200,
+    "KICK": 857222,
+    "ZERO": 3200
+  },
+  "candidates": [
+    {"label": "r17_ff50_a", "params": {}},
+    {"label": "r17_ff50_b", "params": {}},
+    {"label": "r17_ff50_c", "params": {}},
+    {"label": "r17_ff50_d", "params": {}},
+    {"label": "r17_ff50_e", "params": {}},
+    {"label": "r17_ff50_f", "params": {}}
+  ]
+}

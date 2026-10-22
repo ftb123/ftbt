@@ -178,7 +178,12 @@ module encoder_quad_reader #(
     // alpha_q16 = (pulse_cnt_18 * 105414) >>> 10, 误差仅 0.00033%
     localparam signed [17:0] K_ANGLE_18        = 18'sd105414;
     localparam signed [17:0] K_VEL_18          = 18'sd102944; // (pi/2)*65536
-    localparam signed [17:0] FILTER_ALPHA_18   = 18'sd9830;   // 0.15*65536 (滑窗均值与 IIR 级联，彻底消除测速高频离散台阶与电机发麻)
+    // 2026-10-20 第二轮结构改进: IIR 系数由 0.15 降到 0.05 (tau 13ms -> 20ms)。
+    // 8-Tap 滑窗每次进出 1 个脉冲会让 raw_dalpha 跳 0.1963 rad/s，对应 PK4 约
+    // 0.1963 * 3200/1024 * (1000/12) = 51 PWM 的台阶，是平衡时转臂低频顿挫与
+    // 电机发麻的主要来源。0.05 系数把同样台阶压缩到约 2.6 PWM，同时 20ms 时间
+    // 常数对 0.18Hz 慢摆只引入 ~1.3 deg 相位，可忽略。
+    localparam signed [17:0] FILTER_ALPHA_18   = 18'sd3277;   // 0.05*65536 (滑窗均值与 IIR 级联，彻底消除测速高频离散台阶与电机发麻)
 
     reg signed [31:0] pulse_count_prev;
     reg signed [31:0] delta_pulse;
@@ -192,22 +197,41 @@ module encoder_quad_reader #(
                                       ((delta_pulse_now < -32'sd131072) ? -18'sd131072 : delta_pulse_now[17:0]);
 
     // -------------------------------------------------------------------------
-    // 4-Tap 滑窗 FIR 连续测速均值滤波 (消减 75% 差分离散底噪，保持 100% 连续线性，绝无死区突变)
+    // 8-Tap 滑窗 FIR 连续测速均值滤波 (消减 87.5% 差分离散底噪，保持 100% 连续线性，绝无死区突变)
+    //
+    // F10 精度整改: 原实现 d_pulse_sum_4tap >>> 2 先把 4 拍脉冲和截断为整数均值，
+    // 再乘 K_VEL，导致测速分辨率退化为 1 个脉冲 = 1.5708 rad/s；更严重的是算术
+    // 右移向 -∞ 取整，-1 个脉冲/4ms 读成 -1.57 rad/s，而 +1 个脉冲读成 0，正负
+    // 严重不对称，K4 阻尼被天然偏向负方向。
+    // 现改为"先乘 K_VEL，最后统一 >>>2"：分辨率提升 4 倍至 0.3927 rad/s，
+    // 且 K_VEL_18 = 102944 可被 4 整除，±1 脉冲输出严格对称。
+    //
+    // 2026-10-20 结构改进: 滑窗由 4 ms 延长到 8 ms (8-Tap)，最后 >>>3。
+    // 静止时 ±1 脉冲量化噪声对应的角速度由 0.3927 降到 0.1963 rad/s，
+    // K4 速度阻尼项的低速抖颤减半，为 K4 > 3200 提供余量。
+    // 8 ms 均值在 0.27 Hz 慢摆模态上仅引入 ~4 ms 群延迟 (相位 <0.4°)，可忽略。
     // -------------------------------------------------------------------------
-    reg signed [17:0] d_pulse_pipe [0:3];
-    reg signed [17:0] d_pulse_avg_r;
+    reg signed [17:0] d_pulse_pipe [0:7];
+    reg signed [17:0] d_pulse_sum_r;
 
     // 拍 0: 角度乘法 (18x18 独立单核)
     wire signed [35:0] pulse_mult_36    = pulse_cnt_18 * K_ANGLE_18;
     wire signed [31:0] alpha_shifted    = pulse_mult_36 >>> 10;
 
-    // 拍 1: 4-Tap 纯线性连续均值解算 (已寄存输出，切断时序组合路径)
-    wire signed [19:0] d_pulse_sum_4tap = d_pulse_pipe[0] + d_pulse_pipe[1] + 
-                                          d_pulse_pipe[2] + d_pulse_pipe[3];
-    wire signed [17:0] d_pulse_avg_4tap = d_pulse_sum_4tap >>> 2; // 右移 2 位实现 /4，完全连续线性！
+    // 拍 1: 8-Tap 脉冲和 (保留 8 倍分数分辨率，不提前截断)
+    wire signed [21:0] d_pulse_sum_8tap = d_pulse_pipe[0] + d_pulse_pipe[1] +
+                                          d_pulse_pipe[2] + d_pulse_pipe[3] +
+                                          d_pulse_pipe[4] + d_pulse_pipe[5] +
+                                          d_pulse_pipe[6] + d_pulse_pipe[7];
+    // 实际 |sum| 远小于 2^17 (即使 20 rad/s 也仅约 102)，钳位仅作防御
+    wire signed [17:0] d_pulse_sum_18 = (d_pulse_sum_8tap >  22'sd131071) ?  18'sd131071 :
+                                        (d_pulse_sum_8tap < -22'sd131072) ? -18'sd131072 :
+                                        d_pulse_sum_8tap[17:0];
 
-    // 拍 2: 独立乘法器计算原始角速度 (输入为寄存器 d_pulse_avg_r，时序路径仅 3.5ns)
-    wire signed [35:0] delta_mult_36    = d_pulse_avg_r * K_VEL_18;
+    // 拍 2: 独立乘法器计算原始角速度 (输入为寄存器 d_pulse_sum_r，时序路径仅 3.5ns)
+    // sum(8ms) * (pi/2 * 65536) 后统一 >>>3 完成 /8 平均，分辨率 0.1963 rad/s
+    wire signed [35:0] delta_mult_36    = d_pulse_sum_r * K_VEL_18;
+    wire signed [35:0] delta_vel_q16    = delta_mult_36 >>> 3;
 
     // 拍 3: 基于已打拍的 raw_dalpha_q16 计算差值并送乘法器
     wire signed [31:0] diff_for_iir     = raw_dalpha_q16 - dalpha_rad_s_q16;
@@ -226,13 +250,17 @@ module encoder_quad_reader #(
             alpha_rad_q16    <= 32'sd0;
             dalpha_rad_s_q16 <= 32'sd0;
             speed_pps        <= 32'sd0;
-            d_pulse_avg_r    <= 18'sd0;
+            d_pulse_sum_r    <= 18'sd0;
             iir_diff_mult_r  <= 36'sd0;
             filter_step      <= 3'd0;
             d_pulse_pipe[0]  <= 18'sd0;
             d_pulse_pipe[1]  <= 18'sd0;
             d_pulse_pipe[2]  <= 18'sd0;
             d_pulse_pipe[3]  <= 18'sd0;
+            d_pulse_pipe[4]  <= 18'sd0;
+            d_pulse_pipe[5]  <= 18'sd0;
+            d_pulse_pipe[6]  <= 18'sd0;
+            d_pulse_pipe[7]  <= 18'sd0;
         end else if (clear_pos || (USE_Z_INDEX && z_rise)) begin
             pulse_count_prev <= 32'sd0;
             delta_pulse      <= 32'sd0;
@@ -240,31 +268,39 @@ module encoder_quad_reader #(
             raw_dalpha_q16   <= 32'sd0;
             dalpha_rad_s_q16 <= 32'sd0;
             speed_pps        <= 32'sd0;
-            d_pulse_avg_r    <= 18'sd0;
+            d_pulse_sum_r    <= 18'sd0;
             iir_diff_mult_r  <= 36'sd0;
             filter_step      <= 3'd0;
             d_pulse_pipe[0]  <= 18'sd0;
             d_pulse_pipe[1]  <= 18'sd0;
             d_pulse_pipe[2]  <= 18'sd0;
             d_pulse_pipe[3]  <= 18'sd0;
+            d_pulse_pipe[4]  <= 18'sd0;
+            d_pulse_pipe[5]  <= 18'sd0;
+            d_pulse_pipe[6]  <= 18'sd0;
+            d_pulse_pipe[7]  <= 18'sd0;
         end else if (calc_en) begin
-            // 拍 0: 脉冲差推入 4-Tap 历史寄存器，计算角度
+            // 拍 0: 脉冲差推入 8-Tap 历史寄存器，计算角度
             d_pulse_pipe[0]  <= delta_cnt_18;
             d_pulse_pipe[1]  <= d_pulse_pipe[0];
             d_pulse_pipe[2]  <= d_pulse_pipe[1];
             d_pulse_pipe[3]  <= d_pulse_pipe[2];
+            d_pulse_pipe[4]  <= d_pulse_pipe[3];
+            d_pulse_pipe[5]  <= d_pulse_pipe[4];
+            d_pulse_pipe[6]  <= d_pulse_pipe[5];
+            d_pulse_pipe[7]  <= d_pulse_pipe[6];
             delta_pulse      <= delta_pulse_now;
             pulse_count_prev <= pulse_count;
             alpha_rad_q16    <= alpha_shifted[31:0];
             filter_step      <= 3'd1;
         end else if (filter_step == 3'd1) begin
-            // 拍 1: 锁存 4-Tap 连续线性均值脉冲差 (完全连续线性，无死区！)
-            d_pulse_avg_r    <= d_pulse_avg_4tap;
-            speed_pps        <= d_pulse_avg_4tap * 32'sd1000;
+            // 拍 1: 锁存 8-Tap 脉冲和 (保留 8 倍分数分辨率，不提前截断)
+            d_pulse_sum_r    <= d_pulse_sum_18;
+            speed_pps        <= d_pulse_sum_18 * 32'sd125; // sum/8*1000 = sum*125
             filter_step      <= 3'd2;
         end else if (filter_step == 3'd2) begin
-            // 拍 2: 独立乘法器计算原始角速度 (输入为寄存器 d_pulse_avg_r，零时序级联)
-            raw_dalpha_q16   <= delta_mult_36[31:0];
+            // 拍 2: 独立乘法器计算原始角速度 (输入为寄存器 d_pulse_sum_r，零时序级联)
+            raw_dalpha_q16   <= delta_vel_q16[31:0];
             filter_step      <= 3'd3;
         end else if (filter_step == 3'd3) begin
             // 拍 3: 寄存 IIR 乘法器输出，彻底切断 DSP 与累加器级联

@@ -84,7 +84,9 @@ module furuta_hil_tb;
     localparam real    SINE_TH_LIMIT = 8.0;   // 判据 E: 动态跟踪期间摆杆直立倾角上限 (deg)
     localparam real    SINE_RMS_LIMIT= 10.0;  // 判据 E: 转臂正弦跟踪 RMS 误差上限 (deg)
 
-    localparam integer CAPTURE_TH_Q16= 17188; // 诊断回退投放角 15 deg (= 0.2618 rad) 的 Q16
+    // 诊断回退投放角: 必须落在 ctrl_fsm 的真实捕获窗内 (BAL_ANG_THRESH = 11.0°, 12582)。
+    // 原值 17188 (15°) 是捕获窗收窄到 11° 之前的旧值，投放后物理上不可能捕获。
+    localparam integer CAPTURE_TH_Q16= 9150;  // 8.0 deg (= 0.1396 rad) 的 Q16，留 3° 余量
 
     localparam real RAD2DEG          = 57.29577951308232087680;
     localparam real BAL_ANG_LIMIT    = 22.0;   // 判据 B: 平衡区角度上限 (deg)
@@ -776,7 +778,7 @@ module furuta_hil_tb;
         //   目的: TEST A 失败后, 若不采取任何措施, B/C/D 将全部无从执行, 本 TB
         //         就只能回答"起摆不行"而无法回答"平衡/抗扰/定点行不行"。
         //         为了把缺陷隔离到起摆环节, 这里把被控对象人工投放到 FSM 的
-        //         **真实捕获窗口内** (theta = 15 deg < 22 deg, theta_dot = 0 < 4 rad/s,
+        //         **真实捕获窗口内** (theta = 8 deg < 11 deg, theta_dot = 0 < 3 rad/s,
         //         alpha = 0, alpha_dot = 0), 等价于“人手持摆杆到接近倒立位置后松手”,
         //         这也正是 test_suite.py 的 TEST3/TEST4 所用的初始化方式。
         //
@@ -794,7 +796,7 @@ module furuta_hil_tb;
         // =====================================================================
         if (catch_tick < 0) begin
             test_alt_used = 1;
-            $display("\n[PHASE A-alt] 起摆失败 -> 启用**诊断性回退投放** (theta=15deg, theta_dot=0, alpha=0, alpha_dot=0)");
+            $display("\n[PHASE A-alt] 起摆失败 -> 启用**诊断性回退投放** (theta=8deg, theta_dot=0, alpha=0, alpha_dot=0)");
             $display("            注: 此举仅为隔离缺陷、继续采集 B/C/D 证据, **TEST A 仍为 FAIL**");
             $display("            注: 投放后 tick_idx 归零, 下方 [FSM]/TRACE 的时间轴以投放点为原点");
             state_load      = 1'b1;

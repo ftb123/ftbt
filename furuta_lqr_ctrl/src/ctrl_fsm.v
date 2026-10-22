@@ -43,8 +43,8 @@ module ctrl_fsm (
     localparam [1:0] STATE_PROTECT = 2'd3;
 
     // 状态切换阈值 (Q12.16)
-    localparam signed [31:0] BAL_ANG_THRESH = 32'sd12582;   // 11.0 度 (0.192 rad * 65536, 对应 169°~180°，消除"差一点角度"并杜绝提前接杆)
-    localparam signed [31:0] BAL_OMG_THRESH = 32'sd196608;  // 3.0 rad/s * 65536 (兼顾顶点自然减速与果断捕获)
+    localparam signed [31:0] BAL_ANG_THRESH = 32'sd13726;   // 12.0 度 (0.209 rad * 65536)
+    localparam signed [31:0] BAL_OMG_THRESH = 32'sd275251;  // 4.2 rad/s * 65536 (与能量泵终态动能匹配，杜绝多圈旋转等待自然减速)
     localparam signed [31:0] FALL_THRESH    = 32'sd51472;   // 45 度 (0.785 rad * 65536)
 
     // 绝对值计算

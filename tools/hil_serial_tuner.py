@@ -23,7 +23,14 @@ import json
 import struct
 import argparse
 import subprocess
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any
+
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 try:
     import serial
@@ -42,6 +49,15 @@ except ImportError:
             HAS_SERIAL = False
     else:
         HAS_SERIAL = False
+
+try:
+    from diagnostic_engine import analyze_telemetry
+    from report_generator import generate_html_report, generate_markdown_report, export_telemetry_csv
+except ImportError:
+    analyze_telemetry = None
+    generate_html_report = None
+    generate_markdown_report = None
+    export_telemetry_csv = None
 
 
 # =============================================================================
@@ -300,7 +316,7 @@ class HilSerialTuner:
                 )
         return None
 
-    def evaluate(self, duration_sec: float = 5.0, verbose: bool = True, auto_start: bool = True, auto_stop: bool = True, log_csv: Optional[str] = None) -> Dict[str, float]:
+    def evaluate(self, duration_sec: float = 5.0, verbose: bool = True, auto_start: bool = True, auto_stop: bool = True, log_csv: Optional[str] = None, report_html: Optional[str] = None) -> Dict[str, Any]:
         """在当前参数下采集遥测数据并计算多维度性能指标与综合评分"""
         if not self.ser or not self.ser.is_open:
             return {"score": 999.0, "status": "no_serial"}
@@ -335,12 +351,25 @@ class HilSerialTuner:
                 print("[EVAL] 未接收到任何遥测帧，请确认板卡供电及串口波特率 (115200)！")
             return {"score": 999.0, "status": "no_data"}
 
+        # 导出全字段 CSV
         if log_csv:
-            os.makedirs(os.path.dirname(os.path.abspath(log_csv)), exist_ok=True)
-            with open(log_csv, "w", encoding="utf-8") as f:
-                f.write("timestamp,state,motor_en,calib_done,soft_limit,key_mask,raw_adc,zero_offset,theta_deg,alpha_deg,pulse_cnt,pwm_duty\n")
-                for frm in frames:
-                    f.write(f"{frm.timestamp:.4f},{frm.state},{frm.motor_en},{frm.calib_done},{frm.soft_limit},{frm.key_mask},{frm.raw_adc},{frm.zero_offset},{frm.theta_deg},{frm.alpha_deg},{frm.pulse_cnt},{frm.pwm_duty}\n")
+            if export_telemetry_csv:
+                export_telemetry_csv(frames, log_csv)
+            else:
+                os.makedirs(os.path.dirname(os.path.abspath(log_csv)), exist_ok=True)
+                with open(log_csv, "w", encoding="utf-8") as f:
+                    f.write("timestamp,state,motor_en,calib_done,soft_limit,key_mask,raw_adc,zero_offset,theta_deg,alpha_deg,pulse_cnt,pwm_duty\n")
+                    for frm in frames:
+                        f.write(f"{frm.timestamp:.4f},{frm.state},{frm.motor_en},{frm.calib_done},{frm.soft_limit},{frm.key_mask},{frm.raw_adc},{frm.zero_offset},{frm.theta_deg},{frm.alpha_deg},{frm.pulse_cnt},{frm.pwm_duty}\n")
+
+        # 深度子系统健康量化与调参处方签
+        diag_res = None
+        if analyze_telemetry:
+            diag_res = analyze_telemetry(frames, self.current_params)
+            if report_html and generate_html_report:
+                generate_html_report(diag_res, report_html)
+                if generate_markdown_report:
+                    generate_markdown_report(diag_res, os.path.splitext(report_html)[0] + ".md")
 
         # 统计分析
         bal_frames = [f for f in frames if f.is_balanced]
@@ -350,6 +379,8 @@ class HilSerialTuner:
         if bal_ratio < 0.2:
             if verbose:
                 print(f"[EVAL] 提示: 尚未稳定进入倒立平衡态 (平衡帧占比: {bal_ratio*100:.1f}%, 摆杆最高接近倒立点偏角: {min_abs_th}°)")
+                if diag_res:
+                    print(f"[DIAG] 瓶颈归因: {diag_res.get('root_cause_summary')}")
             return {
                 "score": 400.0 + min_abs_th * 3.0 + (1.0 - bal_ratio) * 100.0,
                 "bal_ratio": bal_ratio,
@@ -358,6 +389,7 @@ class HilSerialTuner:
                 "al_err": 99.0,
                 "pwm_chatter": 99.0,
                 "status": "unbalanced",
+                "diagnostic": diag_res,
                 "log_file": log_csv
             }
 
@@ -376,11 +408,12 @@ class HilSerialTuner:
         pwm_chatter = (sum(d ** 2 for d in pwm_diffs) / len(pwm_diffs)) ** 0.5 if pwm_diffs else 0.0
 
         # 综合成本函数 (越小越好):
-        # 摆角抖动 (权重 30) + 转臂静差 (权重 15) + PWM毛刺 (权重 0.2) + 跌落惩罚
         score = th_rms * 30.0 + al_err * 15.0 + pwm_chatter * 0.20 + (1.0 - bal_ratio) * 100.0
 
         metrics = {
             "score": score,
+            "overall_health_score": diag_res.get("overall_score") if diag_res else None,
+            "overall_status": diag_res.get("overall_status") if diag_res else None,
             "bal_ratio": bal_ratio,
             "th_rms": th_rms,
             "th_max": th_max,
@@ -389,20 +422,39 @@ class HilSerialTuner:
             "pwm_chatter": pwm_chatter,
             "samples": len(frames),
             "status": "success",
-            "log_file": log_csv
+            "diagnostic": diag_res,
+            "prescription": diag_res.get("prescription") if diag_res else [],
+            "log_file": log_csv,
+            "report_file": report_html
         }
 
         if verbose:
-            print("=" * 60)
-            print("              J280 姿态控制实测性能评估报告")
-            print("=" * 60)
+            print("=" * 68)
+            print("         J280 姿态控制实测性能评估与子系统健康深度诊断")
+            print("=" * 68)
             print(f" 采集有效帧数     : {len(frames)} 帧 (平衡态帧: {len(bal_frames)})")
             print(f" 平衡态保持率     : {bal_ratio * 100:.1f} %")
             print(f" 摆杆残余抖动 RMS : {th_rms:.2f}°  (最大偏角: {th_max}°)  [赛题要求 < 5.0°]")
             print(f" 转臂稳态静差     : {al_err:.2f}°  (最大偏角: {al_max}°)  [拓展要求 < 0.2°]")
             print(f" 执行器 PWM 抖动  : {pwm_chatter:.1f}  (平滑指数)")
-            print(f" ★ 综合性能评分   : {score:.2f}  (越低越优)")
-            print("=" * 60)
+            if diag_res:
+                print(f" ★ 系统综合健康度 : {diag_res.get('overall_score', 0):.1f} 分 [{diag_res.get('overall_status', '').upper()}]")
+                print("-" * 68)
+                print(" 🛡️ 五大子系统量化评分:")
+                for sid, sub in diag_res.get("subsystems", {}).items():
+                    print(f"   · {sub.get('name', sid):<28} : {sub.get('score', 0):>5.1f} 分 [{sub.get('status', '').upper()}]")
+                print("-" * 68)
+                print(" 🔍 瓶颈根因归因分析:")
+                print(f"   > {diag_res.get('root_cause_summary')}")
+                pres = diag_res.get("prescription", [])
+                if pres:
+                    print("-" * 68)
+                    print(" 💡 智能调参处方签:")
+                    for p in pres:
+                        print(f"   [{p.get('param')}] 当前:{p.get('current')} -> 建议:{p.get('suggested')} ({p.get('delta'):+d}) [{p.get('priority')}]")
+                        print(f"       依据: {p.get('reason')}")
+                        print(f"       预期: {p.get('expected_effect')}")
+            print("=" * 68)
 
         return metrics
 
@@ -660,6 +712,7 @@ def main():
     parser.add_argument("--set", type=int, nargs="+", metavar="PARAMS",
                         help="直接向板卡注入控制参数并评估 (支持 5 参数: K1 K2 K3 K4 KICK 或 6 参数: K1 K2 K3 K4_MIN K4_MAX KICK)")
     parser.add_argument("--save-csv", type=str, default=None, help="保存遥测帧至指定的 CSV 文件")
+    parser.add_argument("--report", type=str, default=None, help="导出交互式 HTML 诊断报告文件路径 (默认: eval_report.html)")
     parser.add_argument("--silent", action="store_true", help="静默模式，只在标准输出打印紧凑 JSON 结果，防止终端上下文污染")
     parser.add_argument("--reset-arm", action="store_true", help="评测前先下发 Z 指令清零转臂编码器软限位计数")
     parser.add_argument("--no-start", action="store_true", help="不自动合闸起摆")
@@ -722,7 +775,21 @@ def main():
 
         elif args.eval is not None:
             eval_dur = args.eval if (args.eval > 0) else args.duration
-            metrics = tuner.evaluate(duration_sec=eval_dur, verbose=not args.silent, auto_start=not args.no_start, auto_stop=True, log_csv=args.save_csv)
+            csv_file = args.save_csv if args.save_csv else "eval_telemetry.csv"
+            html_file = args.report if args.report else "eval_report.html"
+            metrics = tuner.evaluate(
+                duration_sec=eval_dur,
+                verbose=not args.silent,
+                auto_start=not args.no_start,
+                auto_stop=True,
+                log_csv=csv_file,
+                report_html=html_file
+            )
+            if not args.silent:
+                print(f"\n[REPORT] 闭环评测报告与全字段数据已导出:")
+                print(f"  - 交互式 HTML 诊断报告 : {os.path.abspath(html_file)}")
+                print(f"  - Markdown 摘要报告    : {os.path.abspath(os.path.splitext(html_file)[0] + '.md')}")
+                print(f"  - 全字段 12 列 CSV     : {os.path.abspath(csv_file)}")
             if args.silent:
                 print(json.dumps(metrics, ensure_ascii=False))
 

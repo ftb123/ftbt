@@ -40,6 +40,9 @@ module j280_hw_top_tb;
 
     reg [11:0] simulated_adc_data;
 
+    wire       uart_tx_mon;
+    reg        uart_rx_stim;
+
     // 例化待测顶层模块 (DUT)
     j280_hw_top #(
         .CLK_FREQ_HZ          (50_000_000),
@@ -63,8 +66,8 @@ module j280_hw_top_tb;
         .adc_oe_n      (adc_oe_n),
         .adc_data_in   (simulated_adc_data),
         .led           (led),
-        .uart_tx       (),
-        .uart_rx       (1'b1)
+        .uart_tx       (uart_tx_mon),
+        .uart_rx       (uart_rx_stim)
     );
 
     // 产生 50MHz 系统时钟 (周期 20ns)
@@ -72,6 +75,21 @@ module j280_hw_top_tb;
         clk_50m = 1'b0;
         forever #10 clk_50m = ~clk_50m;
     end
+
+    task send_uart_byte;
+        input [7:0] data;
+        integer b;
+        begin
+            uart_rx_stim = 1'b0; // start bit
+            #8680;
+            for (b = 0; b < 8; b = b + 1) begin
+                uart_rx_stim = data[b];
+                #8680;
+            end
+            uart_rx_stim = 1'b1; // stop bit
+            #8680;
+        end
+    endtask
 
     integer test_pass = 1;
     integer ramp_guard;
@@ -87,6 +105,7 @@ module j280_hw_top_tb;
         key_sw         = 4'b1111; // 全部按键释放 (高电平)
         enc_a          = 1'b0;
         enc_b          = 1'b0;
+        uart_rx_stim   = 1'b1;
         simulated_adc_data = 12'd2048; // 模拟当前摆杆正好处于 2048 (垂直中位)
 
         // 复位释放
@@ -247,10 +266,29 @@ module j280_hw_top_tb;
             test_pass = 0;
         end
 
+        // ---------------------------------------------------------------------
+        // TEST 7: 串口在线参数查询与回显指令验证 ('P' / '?')
+        // ---------------------------------------------------------------------
+        $display("\n[TEST 7] 测试串口发送 'P' 触发当前生效参数 ASCII 回显...");
+        // 发送 ASCII 字符 'P' (0x50)
+        send_uart_byte(8'h50);
+        #10000;
+
+        if (u_dut.u_uart_telemetry.param_query_pending || 
+            u_dut.u_uart_telemetry.state == 3'd5 || 
+            u_dut.u_uart_telemetry.state == 3'd6 || 
+            u_dut.u_uart_telemetry.state == 3'd7 || 
+            u_dut.u_uart_telemetry.state == 3'd4) begin
+            $display("  [PASS] 成功检测到 'P' 查询触发并进入参数转换与回显发送状态机!");
+        end else begin
+            $display("  [FAIL] 未触发参数查询回显状态机!");
+            test_pass = 0;
+        end
+
         // 最终汇总判定
         $display("\n-----------------------------------------------------------------");
         if (test_pass) begin
-            $display("   [ALL PASS] J280 硬件顶层模块全部 6 项功能验证通过! (ALL PASSED)  ");
+            $display("   [ALL PASS] J280 硬件顶层模块全部 7 项功能验证通过! (ALL PASSED)  ");
         end else begin
             $display("   [FAIL] 部分测试未通过，请核查上述失败日志!                     ");
         end

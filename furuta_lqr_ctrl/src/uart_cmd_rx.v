@@ -22,12 +22,14 @@ module uart_cmd_rx #(
     parameter integer CLK_FREQ_HZ = 50_000_000,
     parameter integer UART_BAUD   = 115_200,
     // 默认基准控制参数 (实物闭环长稳验证达标最优常数: 保持率与无漂移兼顾)
-    parameter signed [17:0] DEF_K1 = -18'sd30720,           // -30.0 V/rad (柔顺坚实倒立顶位支撑刚度)
-    parameter signed [17:0] DEF_K2 = -18'sd2048,            // -2.0 V/(rad/s) (平抑 10 位 ADC 量化底噪与速度毛刺)
-    parameter signed [17:0] DEF_K3 = -18'sd3584,            // -3.5 V/rad (稳健转臂定点刚度，消除单向漂移发散)
-    parameter signed [17:0] DEF_K4 = -18'sd3072,            // -3.0 V/(rad/s) (强阻尼快速平抑转臂速度过冲)
-    parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd1179648, // 18.0 rad/s^2 * 65536 (实测平滑起摆冲顶推力)
-    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3196      // 默认垂直绝对零位基准
+    parameter signed [17:0] DEF_K1 = -18'sd16500,          // -16.113 V/rad (2026-10-20 实测最优内环刚度)
+    parameter signed [17:0] DEF_K2 = -18'sd800,            // -0.586 V/(rad/s) (实测最优平滑阻尼: 消除测速量化底噪引发的电机抖振)
+    parameter signed [17:0] DEF_K3 = -18'sd2600,           // -2.539 V/rad (2026-10-20 实测: AL 49.5->42.3°)
+    parameter signed [17:0] DEF_K4_MIN = -18'sd4800,       // -4.688 V/(rad/s) (低速强阻尼: 好模态 AL 6~10°, TH 1.1~1.5°)
+    parameter signed [17:0] DEF_K4_MAX = -18'sd3200,       // -3.125 V/(rad/s) (高速段回到弱阻尼, 避免捕获瞬态过制动)
+    parameter signed [17:0] DEF_K4 = DEF_K4_MIN,           // 兼容原有 DEF_K4 参数名
+    parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd857222, // 13.08 rad/s^2 * 65536 (实测平滑起摆冲顶推力)
+    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3200     // 默认垂直绝对零位基准 (实测最优平衡点)
 )(
     input  wire                   clk,
     input  wire                   rst_n,
@@ -41,12 +43,14 @@ module uart_cmd_rx #(
     output reg                    cmd_reset_pulse,     // 'R'/'r': 恢复默认参数
     output reg                    cmd_motor_start_pulse,// 'S'/'s'/'1': 显式启动电机脉冲
     output reg                    cmd_motor_stop_pulse, // 'E'/'e'/'X'/'x'/'Q'/'q'/'0': 显式急停电机脉冲
+    output reg                    cmd_query_params_pulse, // 'P'/'p'/'?': 参数查询与回显脉冲
 
     // 动态在线调参寄存器输出
     output reg  signed [17:0]     param_k1_18,
     output reg  signed [17:0]     param_k2_18,
     output reg  signed [17:0]     param_k3_18,
-    output reg  signed [17:0]     param_k4_18,
+    output reg  signed [17:0]     param_k4_18,         // K4_min (默认 -18'sd800)
+    output reg  signed [17:0]     param_k4_max_18,     // K4_max (默认 -18'sd3200)
     output reg  signed [31:0]     param_kick_acc_q16,
     output reg                    param_updated_pulse, // 参数更新单拍脉冲
 
@@ -163,16 +167,27 @@ module uart_cmd_rx #(
     reg [7:0]  pkt_cmd;
     reg [4:0]  byte_idx;
     reg [7:0]  chk_sum;
-    reg [7:0]  pkt_buf [19:0];
+    reg [7:0]  pkt_buf [23:0];
     reg [23:0] timeout_cnt;
 
     localparam integer TIMEOUT_LIMIT = CLK_FREQ_HZ / 20; // 50ms 超时
+    localparam integer GAP_LIMIT     = CLK_FREQ_HZ / 500; // 2ms 帧间隙定时阈值 (向下兼容 20 字节旧帧)
 
-    wire [31:0] full_k1   = {pkt_buf[0],  pkt_buf[1],  pkt_buf[2],  pkt_buf[3]};
-    wire [31:0] full_k2   = {pkt_buf[4],  pkt_buf[5],  pkt_buf[6],  pkt_buf[7]};
-    wire [31:0] full_k3   = {pkt_buf[8],  pkt_buf[9],  pkt_buf[10], pkt_buf[11]};
-    wire [31:0] full_k4   = {pkt_buf[12], pkt_buf[13], pkt_buf[14], pkt_buf[15]};
-    wire [31:0] full_kick = {pkt_buf[16], pkt_buf[17], pkt_buf[18], pkt_buf[19]};
+    reg [16:0] gap_cnt;
+    reg        gap_timer_en;
+    reg        legacy_20_candidate;
+    reg [7:0]  chk_sum_20;
+
+    wire [31:0] full_k1     = {pkt_buf[0],  pkt_buf[1],  pkt_buf[2],  pkt_buf[3]};
+    wire [31:0] full_k2     = {pkt_buf[4],  pkt_buf[5],  pkt_buf[6],  pkt_buf[7]};
+    wire [31:0] full_k3     = {pkt_buf[8],  pkt_buf[9],  pkt_buf[10], pkt_buf[11]};
+    wire [31:0] full_k4_min = {pkt_buf[12], pkt_buf[13], pkt_buf[14], pkt_buf[15]};
+    wire [31:0] full_k4_max = {pkt_buf[16], pkt_buf[17], pkt_buf[18], pkt_buf[19]};
+    wire [31:0] full_kick   = {pkt_buf[20], pkt_buf[21], pkt_buf[22], pkt_buf[23]};
+
+    // 20 字节旧帧别名定义:
+    wire [31:0] full_k4_legacy   = {pkt_buf[12], pkt_buf[13], pkt_buf[14], pkt_buf[15]};
+    wire [31:0] full_kick_legacy = {pkt_buf[16], pkt_buf[17], pkt_buf[18], pkt_buf[19]};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -183,10 +198,12 @@ module uart_cmd_rx #(
             cmd_reset_pulse          <= 1'b0;
             cmd_motor_start_pulse    <= 1'b0;
             cmd_motor_stop_pulse     <= 1'b0;
+            cmd_query_params_pulse   <= 1'b0;
             param_k1_18              <= DEF_K1;
             param_k2_18              <= DEF_K2;
             param_k3_18              <= DEF_K3;
-            param_k4_18              <= DEF_K4;
+            param_k4_18              <= DEF_K4_MIN;
+            param_k4_max_18          <= DEF_K4_MAX;
             param_kick_acc_q16       <= DEF_KICK_ACC_Q16;
             param_updated_pulse      <= 1'b0;
             param_zero_offset_12     <= DEF_ZERO_OFFSET;
@@ -195,7 +212,11 @@ module uart_cmd_rx #(
             pkt_cmd                  <= 8'd0;
             byte_idx                 <= 5'd0;
             chk_sum                  <= 8'd0;
+            chk_sum_20               <= 8'd0;
             timeout_cnt              <= 24'd0;
+            gap_cnt                  <= 17'd0;
+            gap_timer_en             <= 1'b0;
+            legacy_20_candidate      <= 1'b0;
         end else begin
             // 默认单拍脉冲清零
             cmd_sw1_pulse            <= 1'b0;
@@ -205,6 +226,7 @@ module uart_cmd_rx #(
             cmd_reset_pulse          <= 1'b0;
             cmd_motor_start_pulse    <= 1'b0;
             cmd_motor_stop_pulse     <= 1'b0;
+            cmd_query_params_pulse   <= 1'b0;
             param_updated_pulse      <= 1'b0;
             param_zero_updated_pulse <= 1'b0;
 
@@ -213,11 +235,36 @@ module uart_cmd_rx #(
                 param_zero_offset_12 <= hw_calib_zero_in;
             end
 
+            // 2ms 帧间隙定时器 (向下兼容 20 字节旧调参帧)
+            if (gap_timer_en) begin
+                if (gap_cnt >= GAP_LIMIT) begin
+                    gap_timer_en <= 1'b0;
+                    if (legacy_20_candidate && (pkt_state == PKT_DATA)) begin
+                        // 确认收到 20 字节旧帧并校验通过，且后续无多余字节
+                        param_k1_18         <= full_k1[17:0];
+                        param_k2_18         <= full_k2[17:0];
+                        param_k3_18         <= full_k3[17:0];
+                        param_k4_18         <= full_k4_legacy[17:0];
+                        param_k4_max_18     <= full_k4_legacy[17:0];
+                        param_kick_acc_q16  <= full_kick_legacy;
+                        param_updated_pulse <= 1'b1;
+                    end
+                    legacy_20_candidate <= 1'b0;
+                    pkt_state           <= PKT_IDLE;
+                end else begin
+                    gap_cnt <= gap_cnt + 1'b1;
+                end
+            end else begin
+                gap_cnt <= 17'd0;
+            end
+
             // 超时计数
             if (pkt_state != PKT_IDLE) begin
                 if (timeout_cnt >= TIMEOUT_LIMIT) begin
-                    pkt_state   <= PKT_IDLE;
-                    timeout_cnt <= 24'd0;
+                    pkt_state           <= PKT_IDLE;
+                    timeout_cnt         <= 24'd0;
+                    gap_timer_en        <= 1'b0;
+                    legacy_20_candidate <= 1'b0;
                 end else begin
                     timeout_cnt <= timeout_cnt + 1'b1;
                 end
@@ -246,6 +293,8 @@ module uart_cmd_rx #(
                             cmd_sw3_pulse <= 1'b1;
                         end else if (rx_byte == 8'h4D || rx_byte == 8'h6D) begin // 'M' / 'm' (模式)
                             cmd_sw4_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h50 || rx_byte == 8'h70 || rx_byte == 8'h3F) begin // 'P' / 'p' / '?' (参数查询与回显)
+                            cmd_query_params_pulse <= 1'b1;
                         end else if (rx_byte == 8'h2B) begin                     // '+' (零位微调 +1)
                             param_zero_offset_12     <= param_zero_offset_12 + 12'd1;
                             param_zero_updated_pulse <= 1'b1;
@@ -262,7 +311,8 @@ module uart_cmd_rx #(
                             param_k1_18              <= DEF_K1;
                             param_k2_18              <= DEF_K2;
                             param_k3_18              <= DEF_K3;
-                            param_k4_18              <= DEF_K4;
+                            param_k4_18              <= DEF_K4_MIN;
+                            param_k4_max_18          <= DEF_K4_MAX;
                             param_kick_acc_q16       <= DEF_KICK_ACC_Q16;
                             param_zero_offset_12     <= DEF_ZERO_OFFSET;
                             param_zero_updated_pulse <= 1'b1;
@@ -299,10 +349,34 @@ module uart_cmd_rx #(
                     PKT_DATA: begin
                         pkt_buf[byte_idx] <= rx_byte;
                         chk_sum           <= chk_sum + rx_byte;
+
                         if (pkt_cmd == 8'h02 && byte_idx == 5'd1) begin
+                            // CMD_SET_ZERO: 2 字节载荷结束，等待校验字
                             pkt_state <= PKT_CHK;
-                        end else if (pkt_cmd == 8'h01 && byte_idx == 5'd19) begin
-                            pkt_state <= PKT_CHK;
+                        end else if (pkt_cmd == 8'h01) begin
+                            if (byte_idx == 5'd19) begin
+                                // 收到第 20 个载荷字节，记录此时的前 20 字节累计校验和
+                                chk_sum_20 <= chk_sum + rx_byte;
+                                byte_idx   <= byte_idx + 1'b1;
+                            end else if (byte_idx == 5'd20) begin
+                                // 收到第 21 个字节: 既可能是 20 字节旧帧的校验和，也可能是 24 字节新帧的第 21 个载荷字节
+                                if (rx_byte == chk_sum_20) begin
+                                    legacy_20_candidate <= 1'b1;
+                                    gap_timer_en        <= 1'b1;
+                                    gap_cnt             <= 17'd0;
+                                end
+                                byte_idx <= byte_idx + 1'b1;
+                            end else if (byte_idx == 5'd23) begin
+                                // 24 字节载荷完整收满，清除旧帧候选并转入校验字检查
+                                legacy_20_candidate <= 1'b0;
+                                gap_timer_en        <= 1'b0;
+                                pkt_state           <= PKT_CHK;
+                            end else begin
+                                // 收到新字节，说明是 24 字节新帧，取消旧帧候选
+                                legacy_20_candidate <= 1'b0;
+                                gap_timer_en        <= 1'b0;
+                                byte_idx            <= byte_idx + 1'b1;
+                            end
                         end else begin
                             byte_idx <= byte_idx + 1'b1;
                         end
@@ -311,11 +385,12 @@ module uart_cmd_rx #(
                     PKT_CHK: begin
                         if (rx_byte == chk_sum) begin
                             if (pkt_cmd == 8'h01) begin
-                                // 校验通过，原子装载全部 5 项控制参数
+                                // 24 字节新帧校验通过，原子装载全部 6 项控制参数
                                 param_k1_18         <= full_k1[17:0];
                                 param_k2_18         <= full_k2[17:0];
                                 param_k3_18         <= full_k3[17:0];
-                                param_k4_18         <= full_k4[17:0];
+                                param_k4_18         <= full_k4_min[17:0]; // K4_min
+                                param_k4_max_18     <= full_k4_max[17:0]; // K4_max
                                 param_kick_acc_q16  <= full_kick;
                                 param_updated_pulse <= 1'b1;
                             end else if (pkt_cmd == 8'h02) begin
@@ -324,7 +399,9 @@ module uart_cmd_rx #(
                                 param_zero_updated_pulse <= 1'b1;
                             end
                         end
-                        pkt_state <= PKT_IDLE;
+                        legacy_20_candidate <= 1'b0;
+                        gap_timer_en        <= 1'b0;
+                        pkt_state           <= PKT_IDLE;
                     end
 
                     default: pkt_state <= PKT_IDLE;

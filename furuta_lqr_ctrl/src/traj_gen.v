@@ -83,6 +83,9 @@ module traj_gen #(
         end else if (calc_en) begin
             if (settle_cnt < 12'd2000) begin
                 settle_cnt <= settle_cnt + 12'd1;
+                if (mode_sel == 2'b00 && settle_cnt < 12'd800) begin
+                    captured_alpha_q16 <= alpha_catch_q16;
+                end
             end
             if (mode_sel != 2'b11) begin
                 time_cnt_5s       <= 13'd0;
@@ -300,6 +303,15 @@ module traj_gen #(
                 ramp_pos_q16   <= sine_pos_q16; // 同步当前位置，避免切回定点时发生突变
                 ramp_vel_q16   <= 32'sd0;
                 vel_decay_cnt  <= 2'd0;
+            end else if (mode_sel_r == 2'b00 && settle_cnt < 12'd800) begin
+                // 自平衡捕获平滑着陆期 (前 800ms):
+                // 转臂参考角跟随实际转臂位置，位置误差 alpha_err = 0，
+                // 100% 刚性阻尼 (K4) 顺滑吸收起摆动能刹停转臂，消除横向拖拽反冲引起的 20° 双稳态极限环
+                ramp_pos_q16   <= alpha_catch_q16;
+                ramp_vel_q16   <= 32'sd0;
+                vel_decay_cnt  <= 2'd0;
+                alpha_ref_q16  <= alpha_catch_q16;
+                dalpha_ref_q16 <= 32'sd0;
             end else begin
                 // 定点位置平滑斜坡发生器 (拓展要求 1): 步进 ≤ 0.5度/ms (F8 修复)
                 // 以及正弦模式切入时平滑回 0 过渡

@@ -28,7 +28,7 @@ import queue
 import threading
 import subprocess
 from collections import deque
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any
 
 # 自动处理虚拟环境路径
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +67,16 @@ except Exception:
     HilSerialTuner = None
     TelemetryFrame = None
     flash_parameters_to_fpga = None
+
+try:
+    from diagnostic_engine import analyze_telemetry, TelemetryPoint
+    from report_generator import generate_html_report, generate_markdown_report, export_telemetry_csv
+except Exception as ex:
+    analyze_telemetry = None
+    TelemetryPoint = None
+    generate_html_report = None
+    generate_markdown_report = None
+    export_telemetry_csv = None
 
 # =============================================================================
 # 1. 核心常量与协议定义
@@ -157,12 +167,19 @@ PARAM_PRESETS = {
     }
 }
 
-# 遥测帧正则解析式
+# 遥测帧与参数查询正则解析式 (兼容 86 字节旧帧与 128 字节新帧)
 TELEMETRY_REGEX = re.compile(
     r"S=(?P<S>\d+)\s+EN=(?P<EN>\d+)\s+CA=(?P<CA>\d+)\s+LM=(?P<LM>\d+)\s+K=(?P<K>[01]{4})\s*\|\s*"
     r"ADC=(?P<ADC>\d+)\s+ZR=(?P<ZR>\d+)\s*\|\s*"
     r"TH=(?P<TH>[+-]?\d+)\s+AL=(?P<AL>[+-]?\d+)\s*\|\s*"
     r"PLS=(?P<PLS>[+-]?\d+)\s+PWM=(?P<PWM>[+-]?\d+)"
+    r"(?:\s*\|\s*PK1=(?P<PK1>[+-]?\d+)\s+PK2=(?P<PK2>[+-]?\d+)\s+PK3=(?P<PK3>[+-]?\d+)\s+PK4=(?P<PK4>[+-]?\d+))?"
+)
+
+PARAMS_REGEX = re.compile(
+    r"\[PARAMS\]\s+K1=(?P<K1>[+-]?\d+)\s+K2=(?P<K2>[+-]?\d+)\s+K3=(?P<K3>[+-]?\d+)\s+"
+    r"K4_MIN=(?P<K4_MIN>[+-]?\d+)\s+K4_MAX=(?P<K4_MAX>[+-]?\d+)\s+"
+    r"KICK=(?P<KICK>[+-]?\d+)\s+ZERO=(?P<ZERO>[+-]?\d+)"
 )
 
 
@@ -170,10 +187,12 @@ class ParsedFrame:
     """遥测数据解析模型"""
     __slots__ = ('state', 'motor_en', 'calib_done', 'soft_limit', 'key_mask',
                  'raw_adc', 'zero_offset', 'theta_deg', 'alpha_deg', 'pulse_cnt',
-                 'pwm_duty', 'timestamp')
+                 'pwm_duty', 'timestamp', 'alpha_unwrapped', 'pk1', 'pk2', 'pk3', 'pk4')
 
     def __init__(self, s: int, en: int, ca: int, lm: int, k: str,
-                 adc: int, zr: int, th: int, al: int, pls: int, pwm: int, ts: float):
+                 adc: int, zr: int, th: int, al: int, pls: int, pwm: int, ts: float,
+                 pk1: Optional[int] = None, pk2: Optional[int] = None,
+                 pk3: Optional[int] = None, pk4: Optional[int] = None):
         self.state = s          # 0: HANGING, 1: SWINGUP, 2: BALANCE, 3: PROTECT
         self.motor_en = en      # 1: 运行, 0: 停机
         self.calib_done = ca    # 1: 已标定, 0: 未标定
@@ -186,10 +205,38 @@ class ParsedFrame:
         self.pulse_cnt = pls    # 编码器 4 倍频累计脉冲
         self.pwm_duty = pwm     # 电机 PWM 占空比 (-1000 ~ +1000)
         self.timestamp = ts
+        self.alpha_unwrapped = float(al)
+        self.pk1 = pk1
+        self.pk2 = pk2
+        self.pk3 = pk3
+        self.pk4 = pk4
 
     @property
     def is_balanced(self) -> bool:
         return self.state == 2
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = {
+            "timestamp": self.timestamp,
+            "state": self.state,
+            "motor_en": self.motor_en,
+            "calib_done": self.calib_done,
+            "soft_limit": self.soft_limit,
+            "key_mask": self.key_mask,
+            "raw_adc": self.raw_adc,
+            "zero_offset": self.zero_offset,
+            "theta_deg": self.theta_deg,
+            "alpha_deg": self.alpha_deg,
+            "pulse_cnt": self.pulse_cnt,
+            "pwm_duty": self.pwm_duty,
+            "alpha_unwrapped": self.alpha_unwrapped
+        }
+        if self.pk1 is not None:
+            d["pk1"] = self.pk1
+            d["pk2"] = self.pk2
+            d["pk3"] = self.pk3
+            d["pk4"] = self.pk4
+        return d
 
 
 # =============================================================================
@@ -207,6 +254,9 @@ class SerialEngine:
         self.port: str = ""
         self.baud: int = 115200
         self.lock = threading.Lock()
+        self.history_buffer = deque(maxlen=5000)
+        self.eval_buffer: List[ParsedFrame] = []
+        self.is_collecting_eval: bool = False
 
     def connect(self, port: str, baud: int = 115200) -> Tuple[bool, str]:
         if not HAS_SERIAL:
@@ -296,6 +346,23 @@ class SerialEngine:
                 print(f"[ERROR] 串口发送零位参数异常: {e}")
                 return False
 
+    def start_eval_collection(self):
+        """开始评测采样帧精确收集 (100% 全速采样，绝不因 GUI 丢弃)"""
+        with self.lock:
+            self.eval_buffer.clear()
+            self.is_collecting_eval = True
+
+    def stop_eval_collection(self) -> List[ParsedFrame]:
+        """停止评测并获取全量采集帧"""
+        with self.lock:
+            self.is_collecting_eval = False
+            return list(self.eval_buffer)
+
+    def get_recent_history(self) -> List[ParsedFrame]:
+        """获取近期遥测帧历史环形缓冲"""
+        with self.lock:
+            return list(self.history_buffer)
+
     def _rx_loop(self):
         """后台轮询接收并解析遥测数据帧"""
         while self.running:
@@ -310,8 +377,27 @@ class SerialEngine:
                 if self.raw_log_queue.qsize() < 500:
                     self.raw_log_queue.put((now, line))
 
+                # 检查是否为参数查询回显 [PARAMS]
+                mp = PARAMS_REGEX.search(line)
+                if mp:
+                    p_info = {
+                        "K1": int(mp.group("K1")),
+                        "K2": int(mp.group("K2")),
+                        "K3": int(mp.group("K3")),
+                        "K4_min": int(mp.group("K4_MIN")),
+                        "K4_max": int(mp.group("K4_MAX")),
+                        "KICK": int(mp.group("KICK")),
+                        "ZERO": int(mp.group("ZERO")),
+                    }
+                    self.rx_queue.put(("PARAMS_QUERY_ECHO", p_info))
+                    continue
+
                 m = TELEMETRY_REGEX.search(line)
                 if m:
+                    pk1_val = int(m.group("PK1")) if m.group("PK1") else None
+                    pk2_val = int(m.group("PK2")) if m.group("PK2") else None
+                    pk3_val = int(m.group("PK3")) if m.group("PK3") else None
+                    pk4_val = int(m.group("PK4")) if m.group("PK4") else None
                     frame = ParsedFrame(
                         s=int(m.group("S")),
                         en=int(m.group("EN")),
@@ -324,8 +410,17 @@ class SerialEngine:
                         al=int(m.group("AL")),
                         pls=int(m.group("PLS")),
                         pwm=int(m.group("PWM")),
-                        ts=now
+                        ts=now,
+                        pk1=pk1_val,
+                        pk2=pk2_val,
+                        pk3=pk3_val,
+                        pk4=pk4_val
                     )
+                    with self.lock:
+                        self.history_buffer.append(frame)
+                        if self.is_collecting_eval:
+                            self.eval_buffer.append(frame)
+
                     # 放入 GUI 帧队列 (若队列过长则丢弃旧帧防止延迟)
                     if self.rx_queue.qsize() > 50:
                         try:
@@ -555,7 +650,10 @@ class FurutaTunerApp:
         # 最新帧与统计
         self.latest_frame: Optional[ParsedFrame] = None
         self.eval_frames: List[ParsedFrame] = []
+        self.latest_eval_result: Optional[Dict[str, Any]] = None
+        self.latest_eval_points: List[Any] = []
         self.evaluating = False
+        self.log_visible = True
 
         # 构建界面布局
         self._build_top_bar()
@@ -747,6 +845,13 @@ class FurutaTunerApp:
         self.lbl_val_fsm_text = ttk.Label(meter_card, text="状态机: 待机挂起 (HANGING)", font=("Microsoft YaHei", 9))
         self.lbl_val_fsm_text.grid(row=1, column=2, padx=8, pady=1, sticky="w")
 
+        self.lbl_val_lqr_terms = ttk.Label(
+            meter_card,
+            text="LQR各状态控制分量: PK1=--  PK2=--  PK3=--  PK4=--",
+            font=("Consolas", 9, "bold"), foreground="#059669"
+        )
+        self.lbl_val_lqr_terms.grid(row=2, column=0, columnspan=3, padx=8, pady=2, sticky="w")
+
         # 右侧面板: 参数调节控制器
         right_frame = ttk.Frame(paned, padding=4)
         paned.add(right_frame, weight=2)
@@ -791,7 +896,10 @@ class FurutaTunerApp:
         self.preset_combo.bind("<<ComboboxSelected>>", self._on_preset_selected)
 
         btn_load_preset = ttk.Button(preset_frame, text="📥 载入并填入", command=self._on_load_preset_clicked)
-        btn_load_preset.pack(side=tk.RIGHT)
+        btn_load_preset.pack(side=tk.RIGHT, padx=(2, 0))
+
+        btn_query_hw = ttk.Button(preset_frame, text="🔍 回读硬件 ('P')", command=self.on_query_hardware_params)
+        btn_query_hw.pack(side=tk.RIGHT, padx=(2, 0))
 
         first_preset_key = list(PARAM_PRESETS.keys())[0]
         self.lbl_preset_desc = ttk.Label(preset_frame, text=PARAM_PRESETS[first_preset_key]["DESC"], font=("Microsoft YaHei", 8), foreground="#475569")
@@ -1241,61 +1349,155 @@ class FurutaTunerApp:
     # Tab 3: 📊 性能评估与遥测日志
     # -------------------------------------------------------------------------
     def _build_tab_eval(self, parent):
-        # 评测控制面板
-        eval_ctrl_frame = ttk.LabelFrame(parent, text="闭环自平衡性能量化评测器 (赛题全指标对标)", padding=8)
+        # 1. 顶部评测与操作控制面板
+        eval_ctrl_frame = ttk.LabelFrame(parent, text="闭环自平衡性能量化评测与智能诊断引擎", padding=8)
         eval_ctrl_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
 
         row1 = ttk.Frame(eval_ctrl_frame)
-        row1.pack(fill=tk.X)
+        row1.pack(fill=tk.X, pady=(0, 4))
 
-        ttk.Label(row1, text="评测运行时长 (秒):").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Label(row1, text="评测时长 (秒):").pack(side=tk.LEFT, padx=(0, 4))
         self.spin_eval_duration = ttk.Spinbox(row1, from_=3, to=60, width=5)
         self.spin_eval_duration.set(6)
-        self.spin_eval_duration.pack(side=tk.LEFT, padx=(0, 12))
+        self.spin_eval_duration.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_run_eval = tk.Button(row1, text="▶ 开始性能评测与打分", bg="#0284c7", fg="white", activebackground="#0369a1",
-                                      font=("Microsoft YaHei", 9, "bold"), padx=12, pady=2, cursor="hand2", command=self.on_start_eval)
-        self.btn_run_eval.pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_run_eval = tk.Button(row1, text="▶ 开始性能评测与深度诊断", bg="#0284c7", fg="white", activebackground="#0369a1",
+                                      font=("Microsoft YaHei", 9, "bold"), padx=10, pady=2, cursor="hand2", command=self.on_start_eval)
+        self.btn_run_eval.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.eval_progress = ttk.Progressbar(row1, orient=tk.HORIZONTAL, length=200, mode="determinate")
-        self.eval_progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
+        self.eval_progress = ttk.Progressbar(row1, orient=tk.HORIZONTAL, length=180, mode="determinate")
+        self.eval_progress.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
 
         self.lbl_eval_status = ttk.Label(row1, text="就绪", foreground="#64748b")
         self.lbl_eval_status.pack(side=tk.RIGHT)
 
-        # 评测指标卡片区
-        metrics_frame = ttk.Frame(eval_ctrl_frame)
-        metrics_frame.pack(fill=tk.X, pady=(8, 0))
+        # 操作工具栏按钮行
+        row_tools = ttk.Frame(eval_ctrl_frame)
+        row_tools.pack(fill=tk.X, pady=(4, 0))
 
-        self.lbl_m_ratio = ttk.Label(metrics_frame, text="平衡保持率: -- %", font=("Consolas", 10, "bold"))
-        self.lbl_m_ratio.grid(row=0, column=0, padx=12, pady=2, sticky="w")
+        self.btn_apply_prescription = tk.Button(
+            row_tools, text="💡 一键采纳调参建议", bg="#10b981", fg="white", activebackground="#059669",
+            font=("Microsoft YaHei", 9, "bold"), padx=10, pady=2, cursor="hand2", state=tk.DISABLED,
+            command=self.on_apply_prescription
+        )
+        self.btn_apply_prescription.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.lbl_m_th_rms = ttk.Label(metrics_frame, text="摆杆抖动 RMS: -- ° (判据 <5.0°)", font=("Consolas", 10, "bold"), foreground="#0369a1")
-        self.lbl_m_th_rms.grid(row=0, column=1, padx=12, pady=2, sticky="w")
+        ttk.Button(row_tools, text="🔍 回读硬件参数 ('P')", command=self.on_query_hardware_params).pack(side=tk.LEFT, padx=(0, 6))
 
-        self.lbl_m_al_err = ttk.Label(metrics_frame, text="转臂稳态静差: -- ° (拓展 <0.2°)", font=("Consolas", 10, "bold"), foreground="#d97706")
-        self.lbl_m_al_err.grid(row=0, column=2, padx=12, pady=2, sticky="w")
+        self.btn_export_report = ttk.Button(row_tools, text="📊 导出详细诊断报告 (HTML/MD)", command=self.on_export_diagnostic_report)
+        self.btn_export_report.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.lbl_m_pwm_chatter = ttk.Label(metrics_frame, text="PWM 抖动平滑指数: --", font=("Consolas", 10))
-        self.lbl_m_pwm_chatter.grid(row=1, column=0, padx=12, pady=2, sticky="w")
+        self.btn_export_csv = ttk.Button(row_tools, text="💾 导出全字段遥测 CSV", command=self.on_export_csv)
+        self.btn_export_csv.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.lbl_m_score = ttk.Label(metrics_frame, text="★ 综合性能评分: -- (越低越优)", font=("Microsoft YaHei", 10, "bold"), foreground="#7c3aed")
-        self.lbl_m_score.grid(row=1, column=1, columnspan=2, padx=12, pady=2, sticky="w")
+        self.btn_toggle_log = ttk.Button(row_tools, text="▼ 折叠原始串口流", command=self.on_toggle_log)
+        self.btn_toggle_log.pack(side=tk.LEFT, padx=(0, 6))
 
-        # 遥测日志监控与导出
-        log_frame = ttk.LabelFrame(parent, text="实时遥测帧流监控与导出 (1ms 硬件遥测)", padding=8)
-        log_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        ttk.Button(row_tools, text="🧹 清空日志", command=self.on_clear_log).pack(side=tk.LEFT)
 
-        tool_row = ttk.Frame(log_frame)
-        tool_row.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
+        # 2. 中部诊断结果卡片区域
+        diag_container = ttk.Frame(parent)
+        diag_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 4))
+
+        # A. 综合健康度大徽章
+        banner_frame = ttk.Frame(diag_container)
+        banner_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
+
+        self.lbl_overall_score = tk.Label(
+            banner_frame, text="★ 系统综合健康度评分: 就绪 (请点击上方按钮开始闭环评测)",
+            bg="#f1f5f9", fg="#475569", font=("Microsoft YaHei", 10, "bold"), padx=10, pady=3, relief=tk.GROOVE
+        )
+        self.lbl_overall_score.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # B. 五大子系统健康状态卡片区 (横向 5 列等宽)
+        cards_frame = ttk.LabelFrame(diag_container, text="🛡️ 五大控制子系统健康度与缺陷量化模型", padding=6)
+        cards_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
+
+        for c in range(5):
+            cards_frame.columnconfigure(c, weight=1, uniform="subcard")
+
+        self.sub_card_widgets = {}
+        sub_meta = [
+            ("swingup_catch", "① 起摆狭角捕获", "冲顶与接杆"),
+            ("attitude_stiffness", "② 姿态刚度 (K1)", "抖动与荡秋千"),
+            ("damping_chatter", "③ 阻尼消颤 (K2/K4)", "量化微颤与发麻"),
+            ("arm_autorotation", "④ 防自转 (K3/ZERO)", "自转与重力偏心"),
+            ("actuator_margin", "⑤ 动力裕量 (PWM)", "电压饱和削波")
+        ]
+
+        for col_idx, (sid, title, subtitle) in enumerate(sub_meta):
+            c_frame = tk.Frame(cards_frame, bg="#ffffff", relief=tk.SOLID, bd=1, padx=6, pady=4)
+            c_frame.grid(row=0, column=col_idx, padx=3, pady=2, sticky="nsew")
+
+            lbl_t = tk.Label(c_frame, text=title, font=("Microsoft YaHei", 8, "bold"), bg="#ffffff", fg="#334155")
+            lbl_t.pack(anchor="w")
+
+            lbl_score = tk.Label(c_frame, text="-- 分", font=("Consolas", 12, "bold"), bg="#ffffff", fg="#64748b")
+            lbl_score.pack(anchor="w", pady=(1, 0))
+
+            lbl_badge = tk.Label(c_frame, text="[ 就绪 ]", font=("Microsoft YaHei", 8), bg="#f1f5f9", fg="#64748b")
+            lbl_badge.pack(anchor="w", pady=(1, 2))
+
+            lbl_metric = tk.Label(c_frame, text=subtitle, font=("Microsoft YaHei", 7), bg="#ffffff", fg="#94a3b8")
+            lbl_metric.pack(anchor="w")
+
+            self.sub_card_widgets[sid] = {
+                "frame": c_frame,
+                "score": lbl_score,
+                "badge": lbl_badge,
+                "metric": lbl_metric
+            }
+
+        # C. 深度瓶颈归因分析卡片
+        rc_frame = ttk.LabelFrame(diag_container, text="🔍 子系统瓶颈与故障归因深度剖析", padding=6)
+        rc_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
+
+        self.lbl_root_cause = tk.Label(
+            rc_frame, text="系统处于待机就绪状态。评测完成后将根据动力学模型自动诊断瓶颈机理并给出对策。",
+            font=("Microsoft YaHei", 8), bg="#fffbeb", fg="#92400e", padx=8, pady=3, anchor="w", justify=tk.LEFT
+        )
+        self.lbl_root_cause.pack(fill=tk.X)
+
+        # D. 智能调参处方签表格
+        rx_frame = ttk.LabelFrame(diag_container, text="💡 智能调参处方签 (根据量化指标自动反解微调参数)", padding=6)
+        rx_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 2))
+
+        tree_cols = ("param", "name", "current", "suggested", "delta", "priority", "reason", "expected")
+        self.tree_prescription = ttk.Treeview(rx_frame, columns=tree_cols, show="headings", height=3)
+        self.tree_prescription.heading("param", text="参数")
+        self.tree_prescription.heading("name", text="中文释义")
+        self.tree_prescription.heading("current", text="当前值")
+        self.tree_prescription.heading("suggested", text="建议值")
+        self.tree_prescription.heading("delta", text="调整 (Δ)")
+        self.tree_prescription.heading("priority", text="优先级")
+        self.tree_prescription.heading("reason", text="根因物理依据")
+        self.tree_prescription.heading("expected", text="预期物理效果")
+
+        self.tree_prescription.column("param", width=65, anchor="center")
+        self.tree_prescription.column("name", width=120, anchor="w")
+        self.tree_prescription.column("current", width=70, anchor="center")
+        self.tree_prescription.column("suggested", width=75, anchor="center")
+        self.tree_prescription.column("delta", width=65, anchor="center")
+        self.tree_prescription.column("priority", width=65, anchor="center")
+        self.tree_prescription.column("reason", width=250, anchor="w")
+        self.tree_prescription.column("expected", width=230, anchor="w")
+
+        tree_scroll = ttk.Scrollbar(rx_frame, orient=tk.VERTICAL, command=self.tree_prescription.yview)
+        self.tree_prescription.configure(yscrollcommand=tree_scroll.set)
+        self.tree_prescription.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # 3. 底部可折叠原始串口流监控
+        self.log_container_frame = ttk.LabelFrame(parent, text="实时原始遥测流监控 (1ms 硬件遥测)", padding=4)
+        self.log_container_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(2, 0))
+
+        tool_row = ttk.Frame(self.log_container_frame)
+        tool_row.pack(side=tk.TOP, fill=tk.X, pady=(0, 2))
 
         self.chk_auto_scroll = tk.BooleanVar(value=True)
         ttk.Checkbutton(tool_row, text="自动滚屏", variable=self.chk_auto_scroll).pack(side=tk.LEFT, padx=(0, 8))
 
-        ttk.Button(tool_row, text="💾 导出历史遥测为 CSV", command=self.on_export_csv).pack(side=tk.LEFT, padx=4)
-        ttk.Button(tool_row, text="🧹 清空日志", command=self.on_clear_log).pack(side=tk.LEFT, padx=4)
-
-        self.raw_log_text = scrolledtext.ScrolledText(log_frame, wrap=tk.NONE, font=("Consolas", 9), bg="#0f172a", fg="#e2e8f0")
+        self.raw_log_text = scrolledtext.ScrolledText(self.log_container_frame, wrap=tk.NONE, font=("Consolas", 8), bg="#0f172a", fg="#e2e8f0", height=4)
         self.raw_log_text.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
     # -------------------------------------------------------------------------
@@ -1523,6 +1725,9 @@ class FurutaTunerApp:
     # -------------------------------------------------------------------------
     # 评测与自动化
     # -------------------------------------------------------------------------
+    # -------------------------------------------------------------------------
+    # 评测与自动化
+    # -------------------------------------------------------------------------
     def on_start_eval(self):
         if not self.engine.is_connected():
             messagebox.showwarning("提示", "请先连接串口后再进行评测！")
@@ -1537,7 +1742,9 @@ class FurutaTunerApp:
 
         self.evaluating = True
         self.eval_frames.clear()
+        self.engine.start_eval_collection()
         self.btn_run_eval.config(state=tk.DISABLED)
+        self.btn_apply_prescription.config(state=tk.DISABLED)
         self.eval_progress["value"] = 0
         self.lbl_eval_status.config(text=f"评测中 (0.0 / {sec:.1f}s)...")
 
@@ -1573,58 +1780,199 @@ class FurutaTunerApp:
         self.eval_progress["value"] = 100
         self.lbl_eval_status.config(text="评测完成并自动动态刹停。")
 
-        frames = list(self.eval_frames)
+        # 停止采集并获取帧 (全速率，绝无抽稀遗漏)
+        frames = self.engine.stop_eval_collection()
+        if not frames:
+            frames = list(self.eval_frames)
+
         if not frames:
             messagebox.showwarning("无数据", "在设定的评测时长内未采集到有效遥测数据！")
             return
 
-        bal_frames = [f for f in frames if f.is_balanced]
-        bal_ratio = len(bal_frames) / float(len(frames))
+        self.latest_eval_points = frames
 
-        self.lbl_m_ratio.config(text=f"平衡保持率: {bal_ratio * 100:.1f} %")
+        # 调用深度诊断分析引擎
+        if analyze_telemetry:
+            eval_res = analyze_telemetry(frames, self.current_params)
+        else:
+            # 极简回退逻辑 (理论不触发)
+            eval_res = {"status": "error", "message": "diagnostic_engine 模块未载入"}
 
-        if bal_ratio < 0.2:
-            self.lbl_m_th_rms.config(text="摆杆抖动 RMS: 未进入平衡")
-            self.lbl_m_al_err.config(text="转臂稳态静差: 未进入平衡")
-            self.lbl_m_score.config(text="★ 综合性能评分: 400.0+ (未入平衡态)")
+        self.latest_eval_result = eval_res
+        self._update_eval_diagnosis_ui(eval_res)
+
+    def _update_eval_diagnosis_ui(self, eval_res: Dict[str, Any]):
+        if not eval_res or eval_res.get("status") == "error":
+            messagebox.showwarning("评测失败", eval_res.get("message", "评测数据解析异常"))
             return
 
-        thetas = [f.theta_deg for f in bal_frames]
-        alphas = [f.alpha_deg for f in bal_frames]
-        pwms = [f.pwm_duty for f in bal_frames]
+        self.latest_eval_result = eval_res
 
-        th_rms = (sum(t ** 2 for t in thetas) / len(thetas)) ** 0.5
-        al_err = sum(abs(a) for a in alphas) / len(alphas)
+        overall_score = eval_res.get("overall_score", 0.0)
+        overall_status = eval_res.get("overall_status", "yellow")
+        status_map = {
+            "green": ("#10b981", "#d1fae5", "优秀 / 稳定自平衡"),
+            "yellow": ("#f59e0b", "#fef3c7", "预警 / 需微调参数"),
+            "red": ("#ef4444", "#fee2e2", "异常 / 存在性能瓶颈")
+        }
+        fg_col, bg_col, desc = status_map.get(overall_status, ("#64748b", "#f1f5f9", "就绪"))
 
-        pwm_diffs = [abs(pwms[i] - pwms[i - 1]) for i in range(1, len(pwms))]
-        pwm_chatter = (sum(d ** 2 for d in pwm_diffs) / len(pwm_diffs)) ** 0.5 if pwm_diffs else 0.0
+        self.lbl_overall_score.config(
+            text=f"★ 系统综合健康度评分: {overall_score:.1f} 分  [{desc}]",
+            bg=bg_col, fg=fg_col
+        )
 
-        score = th_rms * 30.0 + al_err * 15.0 + pwm_chatter * 0.20 + (1.0 - bal_ratio) * 100.0
+        # 更新 5 大子系统卡片
+        subs = eval_res.get("subsystems", {})
+        for sid, widgets in self.sub_card_widgets.items():
+            sub = subs.get(sid, {})
+            score = sub.get("score", 0.0)
+            st = sub.get("status", "yellow")
+            s_fg, s_bg, s_desc = status_map.get(st, ("#64748b", "#f1f5f9", "未知"))
 
-        self.lbl_m_th_rms.config(text=f"摆杆抖动 RMS: {th_rms:.2f}° (判据 <5.0°)")
-        self.lbl_m_al_err.config(text=f"转臂稳态静差: {al_err:.2f}° (拓展 <0.2°)")
-        self.lbl_m_pwm_chatter.config(text=f"PWM 抖动平滑指数: {pwm_chatter:.1f}")
-        self.lbl_m_score.config(text=f"★ 综合性能评分: {score:.2f} (越低越优)")
+            widgets["score"].config(text=f"{score:.1f} 分", fg=s_fg)
+            widgets["badge"].config(text=f"[{s_desc[:2]}]", fg=s_fg, bg=s_bg)
 
-    def on_export_csv(self):
-        if not self.eval_frames and not self.scope.history_time:
-            messagebox.showinfo("提示", "当前暂无遥测历史数据可导出。")
+            # 根据不同子系统显示最关键指标
+            m = sub.get("metrics", {})
+            if sid == "swingup_catch":
+                txt = f"耗时:{m.get('swing_duration_sec', '--')}s | 偏角:{m.get('min_abs_theta_deg', '--')}°"
+            elif sid == "attitude_stiffness":
+                txt = f"RMS:{m.get('th_rms_deg', '--')}° | 跨度:{m.get('th_span_deg', '--')}°"
+            elif sid == "damping_chatter":
+                txt = f"跳变:{m.get('pwm_diff_mean', '--')} | 换向:{m.get('sign_switch_rate_pct', '--')}%"
+            elif sid == "arm_autorotation":
+                txt = f"漂移:{m.get('omega_avg_deg_s', '--')}°/s | ZERO:{m.get('suggested_zero', '--')}"
+            else:
+                txt = f"裕量:{m.get('headroom_pct', '--')}% | 饱和:{m.get('pwm_sat_ratio_pct', '--')}%"
+            widgets["metric"].config(text=txt)
+
+        # 更新瓶颈归因剖析
+        self.lbl_root_cause.config(text=eval_res.get("root_cause_summary", "无异常"))
+
+        # 更新调参处方签表格
+        for item in self.tree_prescription.get_children():
+            self.tree_prescription.delete(item)
+
+        pres = eval_res.get("prescription", [])
+        if pres:
+            for p in pres:
+                pri = p.get("priority", "MEDIUM")
+                delta_str = f"{p.get('delta', 0):+d}"
+                self.tree_prescription.insert(
+                    "", tk.END,
+                    values=(
+                        p.get("param"),
+                        p.get("name"),
+                        p.get("current"),
+                        p.get("suggested"),
+                        delta_str,
+                        pri,
+                        p.get("reason"),
+                        p.get("expected_effect")
+                    )
+                )
+            self.btn_apply_prescription.config(state=tk.NORMAL)
+        else:
+            self.tree_prescription.insert(
+                "", tk.END,
+                values=("ALL", "各项指标卓越", "--", "--", "0", "OPTIMAL", "各子系统指标健康", "无需调整参数")
+            )
+            self.btn_apply_prescription.config(state=tk.DISABLED)
+
+    def on_toggle_log(self):
+        if self.log_visible:
+            self.log_container_frame.pack_forget()
+            self.btn_toggle_log.config(text="▲ 展开原始串口流")
+            self.log_visible = False
+        else:
+            self.log_container_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(2, 0))
+            self.btn_toggle_log.config(text="▼ 折叠原始串口流")
+            self.log_visible = True
+
+    def on_apply_prescription(self):
+        """一键采纳调参处方签：同步到界面控件并立即毫秒级原子下发至 FPGA"""
+        if not hasattr(self, "latest_eval_result") or not self.latest_eval_result:
             return
-        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV 表格", "*.csv")], title="保存遥测数据")
+        pres = self.latest_eval_result.get("prescription", [])
+        if not pres:
+            messagebox.showinfo("提示", "当前处方签中无需要调整的参数。")
+            return
+
+        updated_keys = []
+        for p in pres:
+            k = p.get("param")
+            sug = p.get("suggested")
+            if sug is None:
+                continue
+            sug = int(sug)
+            self.current_params[k] = sug
+            if hasattr(self, "param_controls") and k in self.param_controls:
+                ctrl = self.param_controls[k]
+                ctrl["var"].set(sug)
+                ctrl["entry"].delete(0, tk.END)
+                ctrl["entry"].insert(0, str(sug))
+            if k == "ZERO" and self.engine.is_connected():
+                self.engine.send_zero_offset(sug)
+            updated_keys.append(f"{k}: {p.get('current')} -> {sug}")
+
+        # 下发 24 字节 LQR 参数包
+        if self.engine.is_connected():
+            self.on_apply_params(show_msg=False)
+
+        self.set_status(f"💡 成功采纳并下发处方参数: {', '.join(updated_keys)}")
+        messagebox.showinfo(
+            "处方参数已采纳",
+            f"已成功将智能调参处方参数同步至界面并毫秒级下发至 FPGA 板卡:\n\n" + "\n".join(updated_keys) + "\n\n硬件参数已立即生效！"
+        )
+
+    def on_export_diagnostic_report(self):
+        """导出自包含单文件交互式 HTML 诊断报告与 Markdown 报告"""
+        if not hasattr(self, "latest_eval_result") or not self.latest_eval_result:
+            messagebox.showinfo("提示", "请先点击【开始性能评测与深度诊断】获取评估结果后再导出报告。")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".html",
+            filetypes=[("交互式 HTML 报告", "*.html")],
+            title="导出闭环诊断分析报告"
+        )
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("timestamp,theta_deg,alpha_deg,pwm_duty\n")
-                t_list = list(self.scope.history_time)
-                th_list = list(self.scope.history_theta)
-                al_list = list(self.scope.history_alpha)
-                pwm_list = list(self.scope.history_pwm)
-                for i in range(len(t_list)):
-                    f.write(f"{t_list[i]:.4f},{th_list[i]:.2f},{al_list[i]:.2f},{pwm_list[i]}\n")
-            messagebox.showinfo("成功", f"遥测历史记录已成功导出至:\n{path}")
+            generate_html_report(self.latest_eval_result, path)
+            md_path = os.path.splitext(path)[0] + ".md"
+            generate_markdown_report(self.latest_eval_result, md_path)
+            csv_path = os.path.splitext(path)[0] + "_telemetry.csv"
+            export_telemetry_csv(self.latest_eval_result.get("points", []), csv_path)
+
+            ans = messagebox.askyesno(
+                "导出成功",
+                f"诊断报告已生成:\n- HTML: {path}\n- Markdown: {md_path}\n- CSV: {csv_path}\n\n是否立即在默认浏览器中打开 HTML 报告？"
+            )
+            if ans:
+                import webbrowser
+                webbrowser.open(os.path.abspath(path))
         except Exception as ex:
-            messagebox.showerror("导出失败", f"写入文件出错: {ex}")
+            messagebox.showerror("导出失败", f"生成报告出错: {ex}")
+
+    def on_export_csv(self):
+        """导出全字段 12 列完整 1ms 硬件遥测 CSV"""
+        frames = getattr(self, "latest_eval_points", None) or self.engine.get_recent_history()
+        if not frames:
+            messagebox.showinfo("提示", "当前暂无遥测历史数据可导出。")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("全字段 CSV 表格", "*.csv")],
+            title="保存全字段遥测数据 (12列完整数据)"
+        )
+        if not path:
+            return
+        ok = export_telemetry_csv(frames, path)
+        if ok:
+            messagebox.showinfo("成功", f"全字段 12 列遥测数据已成功导出至:\n{path}\n共 {len(frames)} 帧。")
+        else:
+            messagebox.showerror("导出失败", "写入 CSV 失败！")
 
     def on_clear_log(self):
         self.raw_log_text.delete("1.0", tk.END)
@@ -1704,7 +2052,11 @@ class FurutaTunerApp:
         n_frames = 0
         while True:
             try:
-                f: ParsedFrame = self.rx_queue.get_nowait()
+                item = self.rx_queue.get_nowait()
+                if isinstance(item, tuple) and len(item) == 2 and item[0] == "PARAMS_QUERY_ECHO":
+                    self._on_hardware_params_received(item[1])
+                    continue
+                f: ParsedFrame = item
                 last_frame = f
                 n_frames += 1
                 self.scope.add_point(f.theta_deg, f.alpha_deg, f.pwm_duty, f.timestamp)
@@ -1742,6 +2094,32 @@ class FurutaTunerApp:
 
         self.root.after(35, self._gui_update_loop)
 
+    def on_query_hardware_params(self):
+        """发送 'P' 触发 FPGA 硬件参数查询回显"""
+        if not self.engine.is_connected():
+            messagebox.showwarning("提示", "请先连接串口后再查询硬件参数！")
+            return
+        ok = self.engine.send_cmd('P')
+        if ok:
+            self.set_status("📡 已发送 'P' 查询指令，正在从 FPGA 物理寄存器回读参数...")
+        else:
+            messagebox.showerror("失败", "发送查询指令失败，请检查串口连接！")
+
+    def _on_hardware_params_received(self, params: Dict[str, int]):
+        """从 FPGA 硬件寄存器成功读取当前生效参数回显"""
+        for k, v in params.items():
+            self.current_params[k] = v
+            if hasattr(self, "param_controls") and k in self.param_controls:
+                ctrl = self.param_controls[k]
+                ctrl["var"].set(v)
+                ctrl["entry"].delete(0, tk.END)
+                ctrl["entry"].insert(0, str(v))
+        k1 = params.get("K1", "--")
+        k2 = params.get("K2", "--")
+        k3 = params.get("K3", "--")
+        zr = params.get("ZERO", "--")
+        self.set_status(f"✅ 成功从 FPGA 芯片读取硬件生效参数: K1={k1}, K2={k2}, K3={k3}, ZERO={zr}")
+
     def _update_telemetry_ui(self, f: ParsedFrame):
         # 状态机映射
         state_map = {
@@ -1778,6 +2156,13 @@ class FurutaTunerApp:
         self.lbl_val_adc.config(text=f"ADC采样: {f.raw_adc} (零位: {f.zero_offset})")
         self.lbl_val_pulse.config(text=f"编码器脉冲: {f.pulse_cnt:+06d}")
         self.lbl_val_fsm_text.config(text=f"状态机: {text}")
+
+        if f.pk1 is not None and f.pk2 is not None and f.pk3 is not None and f.pk4 is not None:
+            self.lbl_val_lqr_terms.config(
+                text=f"LQR实测力矩分量: PK1(倾角刚度)={f.pk1:+05d}  PK2(速度阻尼)={f.pk2:+05d}  PK3(转臂位置)={f.pk3:+05d}  PK4(转臂阻尼)={f.pk4:+05d}"
+            )
+        else:
+            self.lbl_val_lqr_terms.config(text="LQR各状态控制分量: 正在等待硬件扩展帧...")
 
 
 # =============================================================================

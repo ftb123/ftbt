@@ -20,6 +20,7 @@
         <File path="src/furuta_plant_model.v" type="file.verilog" enable="0"/>
         <File path="src/j280_hw_top_tb.v" type="file.verilog" enable="0"/>
         <File path="src/swing_up_ctrl_tb.v" type="file.verilog" enable="0"/>
+        <File path="src/uart_telemetry_tb.v" type="file.verilog" enable="0"/>
         <File path="src/furuta_lqr_ctrl.cst" type="file.cst" enable="1"/>
         <File path="src/furuta_lqr_ctrl.sdc" type="file.sdc" enable="1"/>
     </FileList>

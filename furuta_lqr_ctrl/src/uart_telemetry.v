@@ -1,12 +1,18 @@
 // =============================================================================
 // 全国大学生嵌入式芯片与系统设计竞赛 - 选题一 (J280 姿态控制系统)
 // 模块名称: uart_telemetry
-// 功能描述: 硬件调试串口遥测模块 (115200 bps, 8-N-1)
-//           将 J280 核心控制姿态、ADC 码值、零位标定、按键状态及电机控制量
-//           以纯 ASCII 格式周期性 (20Hz / 50ms) 发送至上位机/串口助手。
+// 功能描述: 硬件调试串口遥测与参数查询回显模块 (115200 bps, 8-N-1)
+//           支持双模式输出:
+//           1. 周期性全状态物理级遥测帧 (20Hz / 50ms):
+//              包含 FSM状态、按键、ADC码值、零位标定、摆杆角、转臂角、脉冲、
+//              总输出PWM，以及 4 项 LQR 状态反馈瞬时 PWM 控制分量 (PK1~PK4)。
+//              格式:
+//              S=0 EN=0 CA=0 LM=0 K=1111 | ADC=2048 ZR=2048 | TH=+180 AL=+000 | PLS=+00000 PWM=+0000 | PK1=+0000 PK2=+0000 PK3=+0000 PK4=+0000\r\n
 //
-// 格式范例:
-// S=0 EN=0 CA=0 LM=0 K=1111 | ADC=2048 ZR=2048 | TH=+180 AL=+000 | PLS=+00000 PWM=+0000\r\n
+//           2. 动态参数查询即时回显 ('P' / '?' 指令触发):
+//              以标准 ASCII 键值对格式回显当前生效的 6 项控制增益与零位物理寄存器值。
+//              格式:
+//              [PARAMS] K1=-12000 K2=-500 K3=-2400 K4_MIN=-600 K4_MAX=-3200 KICK=857222 ZERO=3200\r\n
 // =============================================================================
 
 module uart_telemetry #(
@@ -30,6 +36,21 @@ module uart_telemetry #(
     input  wire signed [31:0]     pulse_count,      // 编码器绝对脉冲计数值
     input  wire signed [15:0]     pwm_duty,         // 电机最终输出占空比
     input  wire [3:0]             key_sw_raw,       // 板载 4 位按键当前原始电平 (低有效)
+
+    // 4 项 LQR 状态反馈瞬时 PWM 控制分量输入 (signed [15:0])
+    input  wire signed [15:0]     pwm_k1,           // 摆杆倾角恢复分量
+    input  wire signed [15:0]     pwm_k2,           // 摆杆速度阻尼分量
+    input  wire signed [15:0]     pwm_k3,           // 转臂位置回拉分量
+    input  wire signed [15:0]     pwm_k4,           // 转臂速度刹车分量
+
+    // 参数查询与即时回显交互接口
+    input  wire                   query_params_trigger, // 来自 uart_cmd_rx 的单拍查询脉冲 ('P'/'?')
+    input  wire signed [17:0]     param_k1,
+    input  wire signed [17:0]     param_k2,
+    input  wire signed [17:0]     param_k3,
+    input  wire signed [17:0]     param_k4_min,
+    input  wire signed [17:0]     param_k4_max,
+    input  wire signed [31:0]     param_kick_acc,
 
     // 物理 UART 输出
     output reg                    uart_tx
@@ -59,16 +80,36 @@ module uart_telemetry #(
     // 2. 数值预处理与角度/绝对值换算
     // -------------------------------------------------------------------------
     // 摆杆角度換算为度 (0 ~ 180): mag_theta * 14668 >>> 24
+    // 采用移位加法 (8192 + 4096 + 2048 + 256 + 64 + 8 + 4) 替代 DSP 硬件乘法器，彻底避免遥测占用稀缺 DSP 资源
     wire        th_neg     = theta_err_q16[31];
     wire [31:0] th_abs_q16 = th_neg ? (-theta_err_q16) : theta_err_q16;
-    wire [35:0] th_prod    = {18'd0, th_abs_q16[17:0]} * 36'd14668;
+    wire [35:0] th_x       = {18'd0, th_abs_q16[17:0]};
+    wire [35:0] th_prod    = (th_x << 13) + (th_x << 12) + (th_x << 11) + (th_x << 8) + (th_x << 6) + (th_x << 3) + (th_x << 2);
     wire [15:0] th_deg     = th_prod[35:24];
 
     // 转臂角度換算为度 (0 ~ 720): mag_alpha * 14668 >>> 24
     wire        al_neg     = alpha_rad_q16[31];
     wire [31:0] al_abs_q16 = al_neg ? (-alpha_rad_q16) : alpha_rad_q16;
-    wire [35:0] al_prod    = {18'd0, al_abs_q16[17:0]} * 36'd14668;
+    wire [35:0] al_x       = {18'd0, al_abs_q16[17:0]};
+    wire [35:0] al_prod    = (al_x << 13) + (al_x << 12) + (al_x << 11) + (al_x << 8) + (al_x << 6) + (al_x << 3) + (al_x << 2);
     wire [15:0] al_deg     = al_prod[35:24];
+
+    // 插入 1 拍流水打拍寄存器，彻底切断传感器跨模块乘加到 BCD 转换器的组合长路径 (保障 50MHz 时序收敛)
+    reg [15:0] th_deg_reg, al_deg_reg;
+    reg        th_neg_reg, al_neg_reg;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            th_deg_reg <= 16'd0;
+            al_deg_reg <= 16'd0;
+            th_neg_reg <= 1'b0;
+            al_neg_reg <= 1'b0;
+        end else begin
+            th_deg_reg <= th_deg;
+            al_deg_reg <= al_deg;
+            th_neg_reg <= th_neg;
+            al_neg_reg <= al_neg;
+        end
+    end
 
     // 编码器脉冲绝对值 (0 ~ 32767)
     wire        pls_neg    = pulse_count[31];
@@ -78,30 +119,107 @@ module uart_telemetry #(
     wire        pwm_neg    = pwm_duty[15];
     wire [15:0] pwm_abs    = pwm_neg ? (-pwm_duty) : pwm_duty;
 
+    // 4 项 LQR 状态分量绝对值与符号
+    wire        pk1_neg    = pwm_k1[15];
+    wire [15:0] pk1_abs    = pk1_neg ? (-pwm_k1) : pwm_k1;
+
+    wire        pk2_neg    = pwm_k2[15];
+    wire [15:0] pk2_abs    = pk2_neg ? (-pwm_k2) : pwm_k2;
+
+    wire        pk3_neg    = pwm_k3[15];
+    wire [15:0] pk3_abs    = pk3_neg ? (-pwm_k3) : pwm_k3;
+
+    wire        pk4_neg    = pwm_k4[15];
+    wire [15:0] pk4_abs    = pk4_neg ? (-pwm_k4) : pwm_k4;
+
+    // 参数查询回显寄存器绝对值与符号
+    wire        pk1_param_neg  = param_k1[17];
+    wire [15:0] pk1_param_abs  = pk1_param_neg ? (-param_k1[15:0]) : param_k1[15:0];
+
+    wire        pk2_param_neg  = param_k2[17];
+    wire [15:0] pk2_param_abs  = pk2_param_neg ? (-param_k2[15:0]) : param_k2[15:0];
+
+    wire        pk3_param_neg  = param_k3[17];
+    wire [15:0] pk3_param_abs  = pk3_param_neg ? (-param_k3[15:0]) : param_k3[15:0];
+
+    wire        pk4m_param_neg = param_k4_min[17];
+    wire [15:0] pk4m_param_abs = pk4m_param_neg ? (-param_k4_min[15:0]) : param_k4_min[15:0];
+
+    wire        pk4x_param_neg = param_k4_max[17];
+    wire [15:0] pk4x_param_abs = pk4x_param_neg ? (-param_k4_max[15:0]) : param_k4_max[15:0];
+
+    wire [19:0] kick_abs       = (param_kick_acc[31]) ? (-param_kick_acc[19:0]) : param_kick_acc[19:0];
+
     // -------------------------------------------------------------------------
-    // 3. 16 位二进制转 5 位 BCD 函数 (Double-Dabble 算法)
+    // 3. 二进制转 BCD 函数 (Double-Dabble, 两级流水)
     // -------------------------------------------------------------------------
-    function [19:0] bin_to_bcd(input [15:0] val);
+    // 原实现把 16 轮迭代塞进单拍，Gowin 实测组合深度 20.36 ns，
+    // 在 50 MHz 下产生 45 个 Setup 违例 (实际 Fmax 仅 49.034 MHz)。
+    // 现拆成「高 8 位先转、低 8 位再转」两级，每级 8 轮，组合深度减半；
+    // 源值在两拍之间用寄存器锁存，保证同一次采样的高/低字节一致。
+    // 遥测刷新率仅 20 Hz，多出的 20 ns 转换时间无任何影响。
+    function [19:0] dabble8(input [19:0] bcd_in, input [7:0] data);
         integer k;
-        reg [19:0] bcd;
+        reg [19:0] b;
         begin
-            bcd = 20'd0;
-            for (k = 0; k < 16; k = k + 1) begin
-                if (bcd[3:0]   >= 4'd5) bcd[3:0]   = bcd[3:0]   + 4'd3;
-                if (bcd[7:4]   >= 4'd5) bcd[7:4]   = bcd[7:4]   + 4'd3;
-                if (bcd[11:8]  >= 4'd5) bcd[11:8]  = bcd[11:8]  + 4'd3;
-                if (bcd[15:12] >= 4'd5) bcd[15:12] = bcd[15:12] + 4'd3;
-                if (bcd[19:16] >= 4'd5) bcd[19:16] = bcd[19:16] + 4'd3;
-                bcd = {bcd[18:0], val[15 - k]};
+            b = bcd_in;
+            for (k = 0; k < 8; k = k + 1) begin
+                if (b[3:0]   >= 4'd5) b[3:0]   = b[3:0]   + 4'd3;
+                if (b[7:4]   >= 4'd5) b[7:4]   = b[7:4]   + 4'd3;
+                if (b[11:8]  >= 4'd5) b[11:8]  = b[11:8]  + 4'd3;
+                if (b[15:12] >= 4'd5) b[15:12] = b[15:12] + 4'd3;
+                if (b[19:16] >= 4'd5) b[19:16] = b[19:16] + 4'd3;
+                b = {b[18:0], data[7 - k]};
             end
-            bin_to_bcd = bcd;
+            dabble8 = b;
         end
     endfunction
+
+    // 24 位 BCD 版本 (KICK 20 位参数, 分 8+8+4 三级)
+    function [23:0] dabble8_24(input [23:0] bcd_in, input [7:0] data);
+        integer k;
+        reg [23:0] b;
+        begin
+            b = bcd_in;
+            for (k = 0; k < 8; k = k + 1) begin
+                if (b[3:0]   >= 4'd5) b[3:0]   = b[3:0]   + 4'd3;
+                if (b[7:4]   >= 4'd5) b[7:4]   = b[7:4]   + 4'd3;
+                if (b[11:8]  >= 4'd5) b[11:8]  = b[11:8]  + 4'd3;
+                if (b[15:12] >= 4'd5) b[15:12] = b[15:12] + 4'd3;
+                if (b[19:16] >= 4'd5) b[19:16] = b[19:16] + 4'd3;
+                if (b[23:20] >= 4'd5) b[23:20] = b[23:20] + 4'd3;
+                b = {b[22:0], data[7 - k]};
+            end
+            dabble8_24 = b;
+        end
+    endfunction
+
+    function [23:0] dabble4_24(input [23:0] bcd_in, input [3:0] data);
+        integer k;
+        reg [23:0] b;
+        begin
+            b = bcd_in;
+            for (k = 0; k < 4; k = k + 1) begin
+                if (b[3:0]   >= 4'd5) b[3:0]   = b[3:0]   + 4'd3;
+                if (b[7:4]   >= 4'd5) b[7:4]   = b[7:4]   + 4'd3;
+                if (b[11:8]  >= 4'd5) b[11:8]  = b[11:8]  + 4'd3;
+                if (b[15:12] >= 4'd5) b[15:12] = b[15:12] + 4'd3;
+                if (b[19:16] >= 4'd5) b[19:16] = b[19:16] + 4'd3;
+                if (b[23:20] >= 4'd5) b[23:20] = b[23:20] + 4'd3;
+                b = {b[22:0], data[3 - k]};
+            end
+            dabble4_24 = b;
+        end
+    endfunction
+
+    // 12 位传感器量统一扩展到 16 位，供两级流水取高/低字节
+    wire [15:0] adc16 = {4'd0, raw_adc};
+    wire [15:0] zr16  = {4'd0, zero_offset};
 
     // -------------------------------------------------------------------------
     // 4. 字符串帧缓冲区装载与打拍
     // -------------------------------------------------------------------------
-    localparam FRAME_LEN = 86;
+    localparam FRAME_LEN = 128; // 周期遥测帧长 128 字节; 参数查询帧长 85 字节 (K4_MIN 4 位)
     reg [7:0] frame_buf [0:FRAME_LEN-1];
 
     reg [19:0] bcd_adc;
@@ -110,16 +228,52 @@ module uart_telemetry #(
     reg [19:0] bcd_al;
     reg [19:0] bcd_pls;
     reg [19:0] bcd_pwm;
+    reg [19:0] bcd_pk1;
+    reg [19:0] bcd_pk2;
+    reg [19:0] bcd_pk3;
+    reg [19:0] bcd_pk4;
 
-    reg [6:0] byte_idx;
+    // 两级流水：源值锁存 + 第一级中间值 (高 8 位已转换)
+    reg [15:0] s1_adc, s1_zr, s1_th, s1_al, s1_pls;
+    reg [19:0] p1_adc, p1_zr, p1_th, p1_al, p1_pls;
+    reg [15:0] s2_pwm, s2_pk1, s2_pk2, s2_pk3, s2_pk4;
+    reg [19:0] p2_pwm, p2_pk1, p2_pk2, p2_pk3, p2_pk4;
+    reg [15:0] sp_k1, sp_k2, sp_k3, sp_k4m, sp_k4x, sp_zr;
+    reg [19:0] pp_k1, pp_k2, pp_k3, pp_k4m, pp_k4x, pp_zr;
+    reg [19:0] sp_kick;
+    reg [23:0] pp_kick0, pp_kick1;
+
+    // 参数回显专用 BCD 寄存器
+    reg [19:0] bcd_param_k1;
+    reg [19:0] bcd_param_k2;
+    reg [19:0] bcd_param_k3;
+    reg [19:0] bcd_param_k4m;
+    reg [19:0] bcd_param_k4x;
+    reg [23:0] bcd_param_kick;
+    reg [19:0] bcd_param_zr;
+
+    reg [7:0] byte_idx;
+    reg [7:0] tx_frame_len;
     reg       tx_busy;
+    reg       param_query_pending;
 
-    // 格式装载 FSM
-    localparam ST_IDLE    = 2'd0;
-    localparam ST_CONVERT = 2'd1;
-    localparam ST_LOAD    = 2'd2;
-    localparam ST_SEND    = 2'd3;
-    reg [1:0]  state;
+    // 格式装载与仲裁 FSM
+    localparam [3:0] ST_IDLE       = 4'd0;
+    localparam [3:0] ST_CONVERT_1  = 4'd1;
+    localparam [3:0] ST_CONVERT_2  = 4'd2;
+    localparam [3:0] ST_LOAD       = 4'd3;
+    localparam [3:0] ST_SEND       = 4'd4;
+    localparam [3:0] ST_PCONV_1    = 4'd5;
+    localparam [3:0] ST_PCONV_2    = 4'd6;
+    localparam [3:0] ST_PLOAD      = 4'd7;
+    // 两级 BCD 流水的第二拍状态
+    localparam [3:0] ST_CONVERT_1B = 4'd8;
+    localparam [3:0] ST_CONVERT_2B = 4'd9;
+    localparam [3:0] ST_PCONV_1B   = 4'd10;
+    localparam [3:0] ST_PCONV_2B   = 4'd11;
+    localparam [3:0] ST_PCONV_2C   = 4'd12;
+
+    reg [3:0] state;
 
     // 单字节 UART 发送控制
     localparam integer BAUD_DIV = CLK_FREQ_HZ / UART_BAUD;
@@ -130,129 +284,365 @@ module uart_telemetry #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state        <= ST_IDLE;
-            byte_idx     <= 7'd0;
-            tx_busy      <= 1'b0;
-            byte_sending <= 1'b0;
-            baud_cnt     <= 16'd0;
-            bit_idx      <= 4'd0;
-            tx_shift     <= 10'h3FF;
-            uart_tx      <= 1'b1;
+            state               <= ST_IDLE;
+            byte_idx            <= 8'd0;
+            tx_frame_len        <= 8'd0;
+            tx_busy             <= 1'b0;
+            param_query_pending <= 1'b0;
+            byte_sending        <= 1'b0;
+            baud_cnt            <= 16'd0;
+            bit_idx             <= 4'd0;
+            tx_shift            <= 10'h3FF;
+            uart_tx             <= 1'b1;
         end else begin
+            // 异步查询请求锁存 (最高即时响应优先级)
+            if (query_params_trigger) begin
+                param_query_pending <= 1'b1;
+            end
+
             case (state)
                 ST_IDLE: begin
-                    if (send_trigger && !tx_busy) begin
-                        state <= ST_CONVERT;
+                    if (param_query_pending) begin
+                        // 参数查询回显优先占用发送通道
+                        param_query_pending <= 1'b0;
+                        state               <= ST_PCONV_1;
+                    end else if (send_trigger && !tx_busy) begin
+                        // 周期性遥测发送
+                        state               <= ST_CONVERT_1;
                     end
                 end
 
-                ST_CONVERT: begin
-                    bcd_adc <= bin_to_bcd({4'd0, raw_adc});
-                    bcd_zr  <= bin_to_bcd({4'd0, zero_offset});
-                    bcd_th  <= bin_to_bcd(th_deg);
-                    bcd_al  <= bin_to_bcd(al_deg);
-                    bcd_pls <= bin_to_bcd(pls_abs);
-                    bcd_pwm <= bin_to_bcd(pwm_abs);
+                // --- 周期遥测数据转换 (每组拆两级, 每级 8 轮 Double-Dabble) ---
+                ST_CONVERT_1: begin
+                    s1_adc <= adc16;
+                    s1_zr  <= zr16;
+                    s1_th  <= th_deg_reg;
+                    s1_al  <= al_deg_reg;
+                    s1_pls <= pls_abs;
+                    p1_adc <= dabble8(20'd0, adc16[15:8]);
+                    p1_zr  <= dabble8(20'd0, zr16[15:8]);
+                    p1_th  <= dabble8(20'd0, th_deg_reg[15:8]);
+                    p1_al  <= dabble8(20'd0, al_deg_reg[15:8]);
+                    p1_pls <= dabble8(20'd0, pls_abs[15:8]);
+                    state  <= ST_CONVERT_1B;
+                end
+
+                ST_CONVERT_1B: begin
+                    bcd_adc <= dabble8(p1_adc, s1_adc[7:0]);
+                    bcd_zr  <= dabble8(p1_zr,  s1_zr[7:0]);
+                    bcd_th  <= dabble8(p1_th,  s1_th[7:0]);
+                    bcd_al  <= dabble8(p1_al,  s1_al[7:0]);
+                    bcd_pls <= dabble8(p1_pls, s1_pls[7:0]);
+                    state   <= ST_CONVERT_2;
+                end
+
+                ST_CONVERT_2: begin
+                    s2_pwm <= pwm_abs;
+                    s2_pk1 <= pk1_abs;
+                    s2_pk2 <= pk2_abs;
+                    s2_pk3 <= pk3_abs;
+                    s2_pk4 <= pk4_abs;
+                    p2_pwm <= dabble8(20'd0, pwm_abs[15:8]);
+                    p2_pk1 <= dabble8(20'd0, pk1_abs[15:8]);
+                    p2_pk2 <= dabble8(20'd0, pk2_abs[15:8]);
+                    p2_pk3 <= dabble8(20'd0, pk3_abs[15:8]);
+                    p2_pk4 <= dabble8(20'd0, pk4_abs[15:8]);
+                    state  <= ST_CONVERT_2B;
+                end
+
+                ST_CONVERT_2B: begin
+                    bcd_pwm <= dabble8(p2_pwm, s2_pwm[7:0]);
+                    bcd_pk1 <= dabble8(p2_pk1, s2_pk1[7:0]);
+                    bcd_pk2 <= dabble8(p2_pk2, s2_pk2[7:0]);
+                    bcd_pk3 <= dabble8(p2_pk3, s2_pk3[7:0]);
+                    bcd_pk4 <= dabble8(p2_pk4, s2_pk4[7:0]);
                     state   <= ST_LOAD;
                 end
 
                 ST_LOAD: begin
-                    // "S=x EN=x CA=x LM=x K=xxxx | ADC=xxxx ZR=xxxx | TH=±xxx AL=±xxx | PLS=±xxxxx PWM=±xxxx\r\n"
-                    frame_buf[0]  <= "S";
-                    frame_buf[1]  <= "=";
-                    frame_buf[2]  <= 8'h30 + {6'd0, fsm_state};
-                    frame_buf[3]  <= " ";
-                    frame_buf[4]  <= "E";
-                    frame_buf[5]  <= "N";
-                    frame_buf[6]  <= "=";
-                    frame_buf[7]  <= motor_en ? "1" : "0";
+                    // "S=x EN=x CA=x LM=x K=xxxx | ADC=xxxx ZR=xxxx | TH=±xxx AL=±xxx | PLS=±xxxxx PWM=±xxxx | PK1=±xxxx PK2=±xxxx PK3=±xxxx PK4=±xxxx\r\n"
+                    frame_buf[0]   <= "S";
+                    frame_buf[1]   <= "=";
+                    frame_buf[2]   <= 8'h30 + {6'd0, fsm_state};
+                    frame_buf[3]   <= " ";
+                    frame_buf[4]   <= "E";
+                    frame_buf[5]   <= "N";
+                    frame_buf[6]   <= "=";
+                    frame_buf[7]   <= motor_en ? "1" : "0";
+                    frame_buf[8]   <= " ";
+                    frame_buf[9]   <= "C";
+                    frame_buf[10]  <= "A";
+                    frame_buf[11]  <= "=";
+                    frame_buf[12]  <= calib_done ? "1" : "0";
+                    frame_buf[13]  <= " ";
+                    frame_buf[14]  <= "L";
+                    frame_buf[15]  <= "M";
+                    frame_buf[16]  <= "=";
+                    frame_buf[17]  <= soft_limit_err ? "1" : "0";
+                    frame_buf[18]  <= " ";
+                    frame_buf[19]  <= "K";
+                    frame_buf[20]  <= "=";
+                    frame_buf[21]  <= key_sw_raw[0] ? "1" : "0";
+                    frame_buf[22]  <= key_sw_raw[1] ? "1" : "0";
+                    frame_buf[23]  <= key_sw_raw[2] ? "1" : "0";
+                    frame_buf[24]  <= key_sw_raw[3] ? "1" : "0";
+                    frame_buf[25]  <= " ";
+                    frame_buf[26]  <= "|";
+                    frame_buf[27]  <= " ";
+                    frame_buf[28]  <= "A";
+                    frame_buf[29]  <= "D";
+                    frame_buf[30]  <= "C";
+                    frame_buf[31]  <= "=";
+                    frame_buf[32]  <= 8'h30 + bcd_adc[15:12];
+                    frame_buf[33]  <= 8'h30 + bcd_adc[11:8];
+                    frame_buf[34]  <= 8'h30 + bcd_adc[7:4];
+                    frame_buf[35]  <= 8'h30 + bcd_adc[3:0];
+                    frame_buf[36]  <= " ";
+                    frame_buf[37]  <= "Z";
+                    frame_buf[38]  <= "R";
+                    frame_buf[39]  <= "=";
+                    frame_buf[40]  <= 8'h30 + bcd_zr[15:12];
+                    frame_buf[41]  <= 8'h30 + bcd_zr[11:8];
+                    frame_buf[42]  <= 8'h30 + bcd_zr[7:4];
+                    frame_buf[43]  <= 8'h30 + bcd_zr[3:0];
+                    frame_buf[44]  <= " ";
+                    frame_buf[45]  <= "|";
+                    frame_buf[46]  <= " ";
+                    frame_buf[47]  <= "T";
+                    frame_buf[48]  <= "H";
+                    frame_buf[49]  <= "=";
+                    frame_buf[50]  <= th_neg_reg ? "-" : "+";
+                    frame_buf[51]  <= 8'h30 + bcd_th[11:8];
+                    frame_buf[52]  <= 8'h30 + bcd_th[7:4];
+                    frame_buf[53]  <= 8'h30 + bcd_th[3:0];
+                    frame_buf[54]  <= " ";
+                    frame_buf[55]  <= "A";
+                    frame_buf[56]  <= "L";
+                    frame_buf[57]  <= "=";
+                    frame_buf[58]  <= al_neg_reg ? "-" : "+";
+                    frame_buf[59]  <= 8'h30 + bcd_al[11:8];
+                    frame_buf[60]  <= 8'h30 + bcd_al[7:4];
+                    frame_buf[61]  <= 8'h30 + bcd_al[3:0];
+                    frame_buf[62]  <= " ";
+                    frame_buf[63]  <= "|";
+                    frame_buf[64]  <= " ";
+                    frame_buf[65]  <= "P";
+                    frame_buf[66]  <= "L";
+                    frame_buf[67]  <= "S";
+                    frame_buf[68]  <= "=";
+                    frame_buf[69]  <= pls_neg ? "-" : "+";
+                    frame_buf[70]  <= 8'h30 + bcd_pls[15:12];
+                    frame_buf[71]  <= 8'h30 + bcd_pls[11:8];
+                    frame_buf[72]  <= 8'h30 + bcd_pls[7:4];
+                    frame_buf[73]  <= 8'h30 + bcd_pls[3:0];
+                    frame_buf[74]  <= " ";
+                    frame_buf[75]  <= "P";
+                    frame_buf[76]  <= "W";
+                    frame_buf[77]  <= "M";
+                    frame_buf[78]  <= "=";
+                    frame_buf[79]  <= pwm_neg ? "-" : "+";
+                    frame_buf[80]  <= 8'h30 + bcd_pwm[15:12]; // 千位
+                    frame_buf[81]  <= 8'h30 + bcd_pwm[11:8];  // 百位
+                    frame_buf[82]  <= 8'h30 + bcd_pwm[7:4];   // 十位
+                    frame_buf[83]  <= 8'h30 + bcd_pwm[3:0];   // 个位
+                    frame_buf[84]  <= " ";
+                    frame_buf[85]  <= "|";
+                    frame_buf[86]  <= " ";
+                    frame_buf[87]  <= "P";
+                    frame_buf[88]  <= "K";
+                    frame_buf[89]  <= "1";
+                    frame_buf[90]  <= "=";
+                    frame_buf[91]  <= pk1_neg ? "-" : "+";
+                    frame_buf[92]  <= 8'h30 + bcd_pk1[15:12];
+                    frame_buf[93]  <= 8'h30 + bcd_pk1[11:8];
+                    frame_buf[94]  <= 8'h30 + bcd_pk1[7:4];
+                    frame_buf[95]  <= 8'h30 + bcd_pk1[3:0];
+                    frame_buf[96]  <= " ";
+                    frame_buf[97]  <= "P";
+                    frame_buf[98]  <= "K";
+                    frame_buf[99]  <= "2";
+                    frame_buf[100] <= "=";
+                    frame_buf[101] <= pk2_neg ? "-" : "+";
+                    frame_buf[102] <= 8'h30 + bcd_pk2[15:12];
+                    frame_buf[103] <= 8'h30 + bcd_pk2[11:8];
+                    frame_buf[104] <= 8'h30 + bcd_pk2[7:4];
+                    frame_buf[105] <= 8'h30 + bcd_pk2[3:0];
+                    frame_buf[106] <= " ";
+                    frame_buf[107] <= "P";
+                    frame_buf[108] <= "K";
+                    frame_buf[109] <= "3";
+                    frame_buf[110] <= "=";
+                    frame_buf[111] <= pk3_neg ? "-" : "+";
+                    frame_buf[112] <= 8'h30 + bcd_pk3[15:12];
+                    frame_buf[113] <= 8'h30 + bcd_pk3[11:8];
+                    frame_buf[114] <= 8'h30 + bcd_pk3[7:4];
+                    frame_buf[115] <= 8'h30 + bcd_pk3[3:0];
+                    frame_buf[116] <= " ";
+                    frame_buf[117] <= "P";
+                    frame_buf[118] <= "K";
+                    frame_buf[119] <= "4";
+                    frame_buf[120] <= "=";
+                    frame_buf[121] <= pk4_neg ? "-" : "+";
+                    frame_buf[122] <= 8'h30 + bcd_pk4[15:12];
+                    frame_buf[123] <= 8'h30 + bcd_pk4[11:8];
+                    frame_buf[124] <= 8'h30 + bcd_pk4[7:4];
+                    frame_buf[125] <= 8'h30 + bcd_pk4[3:0];
+                    frame_buf[126] <= 8'h0D; // \r
+                    frame_buf[127] <= 8'h0A; // \n
+
+                    tx_frame_len   <= 8'd128;
+                    byte_idx       <= 8'd0;
+                    tx_busy        <= 1'b1;
+                    state          <= ST_SEND;
+                end
+
+                // --- 参数查询回显数据转换 (同样拆两级) ---
+                ST_PCONV_1: begin
+                    sp_k1  <= pk1_param_abs;
+                    sp_k2  <= pk2_param_abs;
+                    sp_k3  <= pk3_param_abs;
+                    sp_k4m <= pk4m_param_abs;
+                    pp_k1  <= dabble8(20'd0, pk1_param_abs[15:8]);
+                    pp_k2  <= dabble8(20'd0, pk2_param_abs[15:8]);
+                    pp_k3  <= dabble8(20'd0, pk3_param_abs[15:8]);
+                    pp_k4m <= dabble8(20'd0, pk4m_param_abs[15:8]);
+                    state  <= ST_PCONV_1B;
+                end
+
+                ST_PCONV_1B: begin
+                    bcd_param_k1  <= dabble8(pp_k1,  sp_k1[7:0]);
+                    bcd_param_k2  <= dabble8(pp_k2,  sp_k2[7:0]);
+                    bcd_param_k3  <= dabble8(pp_k3,  sp_k3[7:0]);
+                    bcd_param_k4m <= dabble8(pp_k4m, sp_k4m[7:0]);
+                    state         <= ST_PCONV_2;
+                end
+
+                ST_PCONV_2: begin
+                    sp_k4x   <= pk4x_param_abs;
+                    sp_zr    <= zr16;
+                    sp_kick  <= kick_abs;
+                    pp_k4x   <= dabble8(20'd0, pk4x_param_abs[15:8]);
+                    pp_zr    <= dabble8(20'd0, zr16[15:8]);
+                    pp_kick0 <= dabble8_24(24'd0, kick_abs[19:12]);
+                    state    <= ST_PCONV_2B;
+                end
+
+                ST_PCONV_2B: begin
+                    bcd_param_k4x <= dabble8(pp_k4x, sp_k4x[7:0]);
+                    bcd_param_zr  <= dabble8(pp_zr,  sp_zr[7:0]);
+                    pp_kick1      <= dabble8_24(pp_kick0, sp_kick[11:4]);
+                    state         <= ST_PCONV_2C;
+                end
+
+                ST_PCONV_2C: begin
+                    bcd_param_kick <= dabble4_24(pp_kick1, sp_kick[3:0]);
+                    state          <= ST_PLOAD;
+                end
+
+                ST_PLOAD: begin
+                    // 格式: "[PARAMS] K1=-16500 K2=-500 K3=-2400 K4_MIN=-3200 K4_MAX=-3200 KICK=857222 ZERO=3200\r\n" (85 字节)
+                    frame_buf[0]  <= "[";
+                    frame_buf[1]  <= "P";
+                    frame_buf[2]  <= "A";
+                    frame_buf[3]  <= "R";
+                    frame_buf[4]  <= "A";
+                    frame_buf[5]  <= "M";
+                    frame_buf[6]  <= "S";
+                    frame_buf[7]  <= "]";
                     frame_buf[8]  <= " ";
-                    frame_buf[9]  <= "C";
-                    frame_buf[10] <= "A";
+                    frame_buf[9]  <= "K";
+                    frame_buf[10] <= "1";
                     frame_buf[11] <= "=";
-                    frame_buf[12] <= calib_done ? "1" : "0";
-                    frame_buf[13] <= " ";
-                    frame_buf[14] <= "L";
-                    frame_buf[15] <= "M";
-                    frame_buf[16] <= "=";
-                    frame_buf[17] <= soft_limit_err ? "1" : "0";
+                    frame_buf[12] <= pk1_param_neg ? "-" : "+";
+                    frame_buf[13] <= 8'h30 + bcd_param_k1[19:16];
+                    frame_buf[14] <= 8'h30 + bcd_param_k1[15:12];
+                    frame_buf[15] <= 8'h30 + bcd_param_k1[11:8];
+                    frame_buf[16] <= 8'h30 + bcd_param_k1[7:4];
+                    frame_buf[17] <= 8'h30 + bcd_param_k1[3:0];
+
                     frame_buf[18] <= " ";
                     frame_buf[19] <= "K";
-                    frame_buf[20] <= "=";
-                    frame_buf[21] <= key_sw_raw[0] ? "1" : "0";
-                    frame_buf[22] <= key_sw_raw[1] ? "1" : "0";
-                    frame_buf[23] <= key_sw_raw[2] ? "1" : "0";
-                    frame_buf[24] <= key_sw_raw[3] ? "1" : "0";
-                    frame_buf[25] <= " ";
-                    frame_buf[26] <= "|";
-                    frame_buf[27] <= " ";
-                    frame_buf[28] <= "A";
-                    frame_buf[29] <= "D";
-                    frame_buf[30] <= "C";
-                    frame_buf[31] <= "=";
-                    frame_buf[32] <= 8'h30 + bcd_adc[15:12];
-                    frame_buf[33] <= 8'h30 + bcd_adc[11:8];
-                    frame_buf[34] <= 8'h30 + bcd_adc[7:4];
-                    frame_buf[35] <= 8'h30 + bcd_adc[3:0];
-                    frame_buf[36] <= " ";
-                    frame_buf[37] <= "Z";
-                    frame_buf[38] <= "R";
-                    frame_buf[39] <= "=";
-                    frame_buf[40] <= 8'h30 + bcd_zr[15:12];
-                    frame_buf[41] <= 8'h30 + bcd_zr[11:8];
-                    frame_buf[42] <= 8'h30 + bcd_zr[7:4];
-                    frame_buf[43] <= 8'h30 + bcd_zr[3:0];
-                    frame_buf[44] <= " ";
-                    frame_buf[45] <= "|";
-                    frame_buf[46] <= " ";
-                    frame_buf[47] <= "T";
-                    frame_buf[48] <= "H";
-                    frame_buf[49] <= "=";
-                    frame_buf[50] <= th_neg ? "-" : "+";
-                    frame_buf[51] <= 8'h30 + bcd_th[11:8];
-                    frame_buf[52] <= 8'h30 + bcd_th[7:4];
-                    frame_buf[53] <= 8'h30 + bcd_th[3:0];
-                    frame_buf[54] <= " ";
-                    frame_buf[55] <= "A";
-                    frame_buf[56] <= "L";
-                    frame_buf[57] <= "=";
-                    frame_buf[58] <= al_neg ? "-" : "+";
-                    frame_buf[59] <= 8'h30 + bcd_al[11:8];
-                    frame_buf[60] <= 8'h30 + bcd_al[7:4];
-                    frame_buf[61] <= 8'h30 + bcd_al[3:0];
-                    frame_buf[62] <= " ";
-                    frame_buf[63] <= "|";
-                    frame_buf[64] <= " ";
-                    frame_buf[65] <= "P";
-                    frame_buf[66] <= "L";
-                    frame_buf[67] <= "S";
-                    frame_buf[68] <= "=";
-                    frame_buf[69] <= pls_neg ? "-" : "+";
-                    frame_buf[70] <= 8'h30 + bcd_pls[15:12];
-                    frame_buf[71] <= 8'h30 + bcd_pls[11:8];
-                    frame_buf[72] <= 8'h30 + bcd_pls[7:4];
-                    frame_buf[73] <= 8'h30 + bcd_pls[3:0];
-                    frame_buf[74] <= " ";
-                    frame_buf[75] <= "P";
-                    frame_buf[76] <= "W";
-                    frame_buf[77] <= "M";
-                    frame_buf[78] <= "=";
-                    frame_buf[79] <= pwm_neg ? "-" : "+";
-                    frame_buf[80] <= 8'h30 + bcd_pwm[15:12]; // 千位: 1 或 0 (消除 1000 变 000 假象)
-                    frame_buf[81] <= 8'h30 + bcd_pwm[11:8];  // 百位
-                    frame_buf[82] <= 8'h30 + bcd_pwm[7:4];   // 十位
-                    frame_buf[83] <= 8'h30 + bcd_pwm[3:0];   // 个位
-                    frame_buf[84] <= 8'h0D; // \r
-                    frame_buf[85] <= 8'h0A; // \n
+                    frame_buf[20] <= "2";
+                    frame_buf[21] <= "=";
+                    frame_buf[22] <= pk2_param_neg ? "-" : "+";
+                    frame_buf[23] <= 8'h30 + bcd_param_k2[11:8];
+                    frame_buf[24] <= 8'h30 + bcd_param_k2[7:4];
+                    frame_buf[25] <= 8'h30 + bcd_param_k2[3:0];
 
-                    byte_idx <= 7'd0;
-                    tx_busy  <= 1'b1;
-                    state    <= ST_SEND;
+                    frame_buf[26] <= " ";
+                    frame_buf[27] <= "K";
+                    frame_buf[28] <= "3";
+                    frame_buf[29] <= "=";
+                    frame_buf[30] <= pk3_param_neg ? "-" : "+";
+                    frame_buf[31] <= 8'h30 + bcd_param_k3[15:12];
+                    frame_buf[32] <= 8'h30 + bcd_param_k3[11:8];
+                    frame_buf[33] <= 8'h30 + bcd_param_k3[7:4];
+                    frame_buf[34] <= 8'h30 + bcd_param_k3[3:0];
+
+                    frame_buf[35] <= " ";
+                    frame_buf[36] <= "K";
+                    frame_buf[37] <= "4";
+                    frame_buf[38] <= "_";
+                    frame_buf[39] <= "M";
+                    frame_buf[40] <= "I";
+                    frame_buf[41] <= "N";
+                    frame_buf[42] <= "=";
+                    frame_buf[43] <= pk4m_param_neg ? "-" : "+";
+                    frame_buf[44] <= 8'h30 + bcd_param_k4m[15:12];
+                    frame_buf[45] <= 8'h30 + bcd_param_k4m[11:8];
+                    frame_buf[46] <= 8'h30 + bcd_param_k4m[7:4];
+                    frame_buf[47] <= 8'h30 + bcd_param_k4m[3:0];
+
+                    frame_buf[48] <= " ";
+                    frame_buf[49] <= "K";
+                    frame_buf[50] <= "4";
+                    frame_buf[51] <= "_";
+                    frame_buf[52] <= "M";
+                    frame_buf[53] <= "A";
+                    frame_buf[54] <= "X";
+                    frame_buf[55] <= "=";
+                    frame_buf[56] <= pk4x_param_neg ? "-" : "+";
+                    frame_buf[57] <= 8'h30 + bcd_param_k4x[15:12];
+                    frame_buf[58] <= 8'h30 + bcd_param_k4x[11:8];
+                    frame_buf[59] <= 8'h30 + bcd_param_k4x[7:4];
+                    frame_buf[60] <= 8'h30 + bcd_param_k4x[3:0];
+
+                    frame_buf[61] <= " ";
+                    frame_buf[62] <= "K";
+                    frame_buf[63] <= "I";
+                    frame_buf[64] <= "C";
+                    frame_buf[65] <= "K";
+                    frame_buf[66] <= "=";
+                    frame_buf[67] <= 8'h30 + bcd_param_kick[23:20];
+                    frame_buf[68] <= 8'h30 + bcd_param_kick[19:16];
+                    frame_buf[69] <= 8'h30 + bcd_param_kick[15:12];
+                    frame_buf[70] <= 8'h30 + bcd_param_kick[11:8];
+                    frame_buf[71] <= 8'h30 + bcd_param_kick[7:4];
+                    frame_buf[72] <= 8'h30 + bcd_param_kick[3:0];
+
+                    frame_buf[73] <= " ";
+                    frame_buf[74] <= "Z";
+                    frame_buf[75] <= "E";
+                    frame_buf[76] <= "R";
+                    frame_buf[77] <= "O";
+                    frame_buf[78] <= "=";
+                    frame_buf[79] <= 8'h30 + bcd_param_zr[15:12];
+                    frame_buf[80] <= 8'h30 + bcd_param_zr[11:8];
+                    frame_buf[81] <= 8'h30 + bcd_param_zr[7:4];
+                    frame_buf[82] <= 8'h30 + bcd_param_zr[3:0];
+
+                    frame_buf[83] <= 8'h0D; // \r
+                    frame_buf[84] <= 8'h0A; // \n
+
+                    tx_frame_len  <= 8'd85;
+                    byte_idx      <= 8'd0;
+                    tx_busy       <= 1'b1;
+                    state         <= ST_SEND;
                 end
 
                 ST_SEND: begin
                     if (!byte_sending) begin
-                        if (byte_idx < 7'd86) begin
+                        if (byte_idx < tx_frame_len) begin
                             // 启动发送当前字节 (1起始位 + 8数据位 + 1停止位)
                             tx_shift     <= {1'b1, frame_buf[byte_idx], 1'b0};
                             bit_idx      <= 4'd10;

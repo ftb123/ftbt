@@ -19,9 +19,54 @@ import json
 import argparse
 from typing import Dict, List, Any, Optional
 
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+try:
+    from diagnostic_engine import analyze_telemetry
+    from report_generator import generate_markdown_report, generate_html_report
+except ImportError:
+    analyze_telemetry = None
+    generate_markdown_report = None
+    generate_html_report = None
+
 def analyze_csv(csv_path: str) -> Dict[str, Any]:
     if not os.path.exists(csv_path):
         return {"error": f"File not found: {csv_path}", "status": "error"}
+
+    if analyze_telemetry:
+        res = analyze_telemetry(csv_path)
+        res["csv_path"] = csv_path
+        if "score" not in res and "overall_score" in res:
+            res["score"] = res["overall_score"]
+        subs = res.get("subsystems", {})
+        if "th_rms_deg" not in res:
+            res["th_rms_deg"] = subs.get("attitude_stiffness", {}).get("metrics", {}).get("th_rms_deg")
+        if "al_err_deg" not in res:
+            res["al_err_deg"] = subs.get("arm_autorotation", {}).get("metrics", {}).get("al_err_mean_deg")
+        if "al_drift_rate_deg_s" not in res:
+            res["al_drift_rate_deg_s"] = subs.get("arm_autorotation", {}).get("metrics", {}).get("omega_avg_deg_s")
+        if "pwm_chatter" not in res:
+            res["pwm_chatter"] = subs.get("damping_chatter", {}).get("metrics", {}).get("pwm_diff_mean")
+        if "pwm_sat_ratio" not in res:
+            sat_pct = subs.get("actuator_margin", {}).get("metrics", {}).get("pwm_sat_ratio_pct")
+            res["pwm_sat_ratio"] = (sat_pct / 100.0) if sat_pct is not None else 0.0
+        if "min_abs_theta_deg" not in res:
+            res["min_abs_theta_deg"] = subs.get("swingup_catch", {}).get("metrics", {}).get("min_abs_theta_deg")
+        if "diagnoses" not in res:
+            all_diags = []
+            if res.get("root_cause_summary"):
+                all_diags.append(res["root_cause_summary"])
+            for s in subs.values():
+                for d in s.get("diagnoses", []):
+                    if d not in all_diags:
+                        all_diags.append(d)
+            res["diagnoses"] = all_diags
+        return res
 
     rows: List[Dict[str, Any]] = []
     with open(csv_path, "r", encoding="utf-8") as f:
@@ -202,27 +247,31 @@ def main():
     res = analyze_csv(args.csv_path)
 
     if args.json or (not args.markdown):
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        res_clean = {k: v for k, v in res.items() if k != "points"}
+        print(json.dumps(res_clean, ensure_ascii=False, indent=2))
 
     if args.markdown:
-        print("\n### 📊 硬件遥测闭环诊断分析报告\n")
-        print(f"- **日志文件**: `{res.get('csv_path')}`")
-        print(f"- **总采样时长**: {res.get('duration_sec')} 秒 ({res.get('total_frames')} 帧 @ {res.get('sample_rate_hz')} Hz)")
-        print(f"- **倒立平衡保持率**: {res.get('bal_ratio', 0)*100:.1f} %")
-        if res.get("time_to_first_bal"):
-            print(f"- **首次进入平衡耗时**: {res.get('time_to_first_bal')} 秒")
-        print(f"- **摆杆最高接近倒立点偏角**: {res.get('min_abs_theta_deg')}°")
-        if res.get("th_rms_deg") is not None:
-            print(f"- **摆杆残余抖动 RMS**: {res.get('th_rms_deg')}° (峰值: {res.get('th_max_deg')}°)")
-            print(f"- **转臂稳态静差**: {res.get('al_err_deg')}° (漂移率: {res.get('al_drift_rate_deg_s'):+.2f}°/s)")
-            print(f"- **执行器 PWM 抖动**: {res.get('pwm_chatter')} (饱和帧比例: {res.get('pwm_sat_ratio', 0)*100:.1f}%)")
-        print(f"- **★ 综合性能评分**: **{res.get('score')}** (越低越优)")
-        print("\n#### 🔍 机械与控制痛点诊断:")
-        if res.get("diagnoses"):
-            for d in res["diagnoses"]:
-                print(f"- {d}")
+        if generate_markdown_report and "subsystems" in res:
+            print(generate_markdown_report(res))
         else:
-            print("- ✅ 未检测到显著痛点，起摆捕获平稳，平衡态维持良好！")
+            print("\n### 📊 硬件遥测闭环诊断分析报告\n")
+            print(f"- **日志文件**: `{res.get('csv_path')}`")
+            print(f"- **总采样时长**: {res.get('duration_sec')} 秒 ({res.get('total_frames')} 帧 @ {res.get('sample_rate_hz')} Hz)")
+            print(f"- **倒立平衡保持率**: {res.get('bal_ratio', 0)*100:.1f} %")
+            if res.get("time_to_first_bal"):
+                print(f"- **首次进入平衡耗时**: {res.get('time_to_first_bal')} 秒")
+            print(f"- **摆杆最高接近倒立点偏角**: {res.get('min_abs_theta_deg')}°")
+            if res.get("th_rms_deg") is not None:
+                print(f"- **摆杆残余抖动 RMS**: {res.get('th_rms_deg')}° (峰值: {res.get('th_max_deg')}°)")
+                print(f"- **转臂稳态静差**: {res.get('al_err_deg')}° (漂移率: {res.get('al_drift_rate_deg_s'):+.2f}°/s)")
+                print(f"- **执行器 PWM 抖动**: {res.get('pwm_chatter')} (饱和帧比例: {res.get('pwm_sat_ratio', 0)*100:.1f}%)")
+            print(f"- **★ 综合性能评分**: **{res.get('score')}** (越低越优)")
+            print("\n#### 🔍 机械与控制痛点诊断:")
+            if res.get("diagnoses"):
+                for d in res["diagnoses"]:
+                    print(f"- {d}")
+            else:
+                print("- ✅ 未检测到显著痛点，起摆捕获平稳，平衡态维持良好！")
 
 if __name__ == "__main__":
     main()

@@ -21,6 +21,10 @@ module furuta_lqr_ctrl_tb;
     // 模块输出
     wire signed [15:0] pwm_duty;
     wire               calc_done;
+    wire signed [15:0] pwm_k1;
+    wire signed [15:0] pwm_k2;
+    wire signed [15:0] pwm_k3;
+    wire signed [15:0] pwm_k4;
 
     // -------------------------------------------------------------------------
     // 被测模块 (DUT) 例化
@@ -39,7 +43,11 @@ module furuta_lqr_ctrl_tb;
         .dalpha     (dalpha),
         .alpha_int  (alpha_int),
         .pwm_duty   (pwm_duty),
-        .calc_done  (calc_done)
+        .calc_done  (calc_done),
+        .pwm_k1     (pwm_k1),
+        .pwm_k2     (pwm_k2),
+        .pwm_k3     (pwm_k3),
+        .pwm_k4     (pwm_k4)
     );
 
     // -------------------------------------------------------------------------

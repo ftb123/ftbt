@@ -21,10 +21,11 @@ vlog -work work ../src/uart_telemetry.v
 vlog -work work ../src/uart_cmd_rx.v
 vlog -work work ../src/j280_hw_top.v
 
-# ---- Testbench 文件 (3 个: 开环单元/集成激励) ----
+# ---- Testbench 文件 (4 个: 开环单元/集成激励) ----
 vlog -work work ../src/swing_up_ctrl_tb.v
 vlog -work work ../src/j280_hw_top_tb.v
 vlog -work work ../src/furuta_lqr_ctrl_tb.v
+vlog -work work ../src/uart_telemetry_tb.v
 
 # ---- F13-b 闭环硬件在环 (HIL) 仿真组件 (2 个, 仅仿真, 不参与综合) ----
 # furuta_plant_model.v 必须在 furuta_hil_tb.v 之前编译 (后者例化前者)

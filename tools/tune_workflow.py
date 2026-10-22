@@ -249,6 +249,8 @@ def run_one(tuner: Any,
         params["K1"], params["K2"], params["K3"],
         params["K4_min"], params["K4_max"], params["KICK"],
     )
+    if "ZERO" in params and params["ZERO"] is not None:
+        tuner.send_zero_offset(int(params["ZERO"]))
     time.sleep(0.2)
 
     frames: List[Dict[str, Any]] = []
@@ -491,6 +493,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     params = _params_from_list(args.params)
     if not params:
         raise SystemExit("run 需要 --params K1 K2 K3 K4_min K4_max KICK")
+    if getattr(args, "zero", None) is not None:
+        params["ZERO"] = int(args.zero)
     if args.dry_run:
         print(f"[DRY] {args.label}: {params}")
         return 0
@@ -747,6 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="K1 K2 K3 K4_min K4_max KICK")
     p.add_argument("--duration", type=float, default=20.0, help="进入平衡后采集秒数")
     p.add_argument("--max-wait", type=float, default=45.0, help="从启动到放弃的总超时")
+    p.add_argument("--zero", type=int, default=None, help="Gravity zero offset")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_run)
 
@@ -755,6 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--duration", type=float, default=20.0)
     p.add_argument("--max-wait", type=float, default=45.0)
     p.add_argument("--between", type=float, default=1.0, help="候选间隔秒数")
+    p.add_argument("--zero", type=int, default=None, help="Gravity zero offset")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_sweep)
 
@@ -766,6 +772,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--axes", default=None, help="逗号分隔，如 K4_min,K3,K1")
     p.add_argument("--duration", type=float, default=20.0)
     p.add_argument("--max-wait", type=float, default=45.0)
+    p.add_argument("--zero", type=int, default=None, help="Gravity zero offset")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_auto)
 

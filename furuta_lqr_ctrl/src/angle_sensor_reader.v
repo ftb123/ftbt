@@ -191,8 +191,22 @@ module angle_sensor_reader #(
     reg signed [31:0] theta_prev_q16;
     reg signed [31:0] diff_raw_r;       // 拍1 寄存: 未解卷绕的角度差值
     reg signed [31:0] diff_unwrapped_r; // 拍2 寄存: 解卷绕后的角度差值 (切断 20ns 关键路径)
-    reg signed [31:0] raw_dtheta_q16;   // 拍3 寄存: 解卷绕并 ×1000 后的原始角速度
-    reg        [1:0]  filter_step;      // 4 状态流水步进
+    reg signed [31:0] raw_dtheta_q16;   // 拍4 寄存: 8ms 均值换算后的原始角速度
+    reg        [2:0]  filter_step;      // 5 状态流水步进
+
+    // 8-Tap 摆杆角速度滑窗 (2026-10-20):
+    // 3PA1030 实际有效分辨率为 10 bit (原始码值按 4 递增)，单步角度量化
+    // 0.352 deg = 6.15 mrad。直接 1ms 差分时，±1 LSB 就对应 ±6.15 rad/s 的
+    // 速度噪声，IIR(beta=0.12) 只能把它压到 0.74 rad/s，K2=-600 下仍有约
+    // 36 PWM 的持续抖动 —— 这是平衡态电机嗡鸣的主要来源之一。
+    // 改为 8ms 均值后分辨率提升到 0.77 rad/s (8 倍)，群延迟仅 4ms，
+    // 对 1.58Hz 的摆杆不稳定极点相位影响约 2.3 deg，可忽略。
+    reg signed [31:0] dtheta_step_pipe [0:7];
+    reg signed [31:0] dtheta_sum_r;     // 拍3 寄存: 8ms 解卷绕差值累加
+    wire signed [31:0] dtheta_sum_now = dtheta_step_pipe[0] + dtheta_step_pipe[1] +
+                                       dtheta_step_pipe[2] + dtheta_step_pipe[3] +
+                                       dtheta_step_pipe[4] + dtheta_step_pipe[5] +
+                                       dtheta_step_pipe[6] + dtheta_step_pipe[7];
 
     // 拍 1 组合逻辑: 角度尺度变换结果与前一拍角度相减
     // diff_rad_q16 已含一次 64 位乘法 + >>>12，故本拍只做减法，不再串接后续乘法
@@ -212,9 +226,9 @@ module angle_sensor_reader #(
                                            ((diff_raw_r < -32'sd205888) ? (diff_raw_r + 32'sd411775) :
                                                                           diff_raw_r);
 
-    // 拍 3 组合逻辑: 差分角度换算为 rad/s (×1000) 并执行物理安全限幅
+    // 拍 3 组合逻辑: 8ms 差值累加除以 8 换算为 rad/s (×125) 并执行物理安全限幅
     // 独立占一拍，避免与解卷绕比较逻辑串联导致 20.2ns 时序违例
-    wire signed [47:0] raw_dtheta_mult    = $signed(diff_unwrapped_r) * 32'sd1000;
+    wire signed [47:0] raw_dtheta_mult    = $signed(dtheta_sum_r) * 32'sd125;
     wire signed [31:0] raw_dtheta_calc    = raw_dtheta_mult[31:0];
 
     // 针对官方 FAQ 指出的 WDD35D4 电位器 345° 盲区 (约 15° 绝缘间隙) 的防御性限幅:
@@ -240,30 +254,52 @@ module angle_sensor_reader #(
             diff_unwrapped_r <= 32'sd0;
             raw_dtheta_q16   <= 32'sd0;
             dtheta_q16       <= 32'sd0;
+            dtheta_sum_r     <= 32'sd0;
+            dtheta_step_pipe[0] <= 32'sd0;
+            dtheta_step_pipe[1] <= 32'sd0;
+            dtheta_step_pipe[2] <= 32'sd0;
+            dtheta_step_pipe[3] <= 32'sd0;
+            dtheta_step_pipe[4] <= 32'sd0;
+            dtheta_step_pipe[5] <= 32'sd0;
+            dtheta_step_pipe[6] <= 32'sd0;
+            dtheta_step_pipe[7] <= 32'sd0;
             sample_done      <= 1'b0;
-            filter_step      <= 2'd0;
-        end else if (filter_step == 2'd1) begin
-            // 流水拍 2: 最短角位移解卷绕
-            diff_unwrapped_r <= diff_theta_step;
-            filter_step      <= 2'd2;
-            sample_done      <= 1'b0;
-        end else if (filter_step == 2'd2) begin
-            // 流水拍 3: ×1000 换算为 rad/s 并执行 ±35 rad/s 盲区物理限幅
-            raw_dtheta_q16   <= raw_dtheta_clamped;
-            filter_step      <= 2'd3;
-            sample_done      <= 1'b0;
-        end else if (filter_step == 2'd3) begin
-            // 流水拍 4: IIR 低通滤波并产生 sample_done 脉冲
-            dtheta_q16       <= dtheta_q16 + filter_diff_q16;
-            filter_step      <= 2'd0;
-            sample_done      <= 1'b1;
+            filter_step      <= 3'd0;
+        end else if (filter_step == 3'd1) begin
+            // 流水拍 2: 最短角位移解卷绕 + 推入 8-Tap 滑窗
+            diff_unwrapped_r    <= diff_theta_step;
+            dtheta_step_pipe[0] <= diff_theta_step;
+            dtheta_step_pipe[1] <= dtheta_step_pipe[0];
+            dtheta_step_pipe[2] <= dtheta_step_pipe[1];
+            dtheta_step_pipe[3] <= dtheta_step_pipe[2];
+            dtheta_step_pipe[4] <= dtheta_step_pipe[3];
+            dtheta_step_pipe[5] <= dtheta_step_pipe[4];
+            dtheta_step_pipe[6] <= dtheta_step_pipe[5];
+            dtheta_step_pipe[7] <= dtheta_step_pipe[6];
+            filter_step         <= 3'd2;
+            sample_done         <= 1'b0;
+        end else if (filter_step == 3'd2) begin
+            // 流水拍 3: 8ms 解卷绕差值累加
+            dtheta_sum_r <= dtheta_sum_now;
+            filter_step  <= 3'd3;
+            sample_done  <= 1'b0;
+        end else if (filter_step == 3'd3) begin
+            // 流水拍 4: ×125 换算为 rad/s 并执行 ±35 rad/s 盲区物理限幅
+            raw_dtheta_q16 <= raw_dtheta_clamped;
+            filter_step    <= 3'd4;
+            sample_done    <= 1'b0;
+        end else if (filter_step == 3'd4) begin
+            // 流水拍 5: IIR 低通滤波并产生 sample_done 脉冲
+            dtheta_q16  <= dtheta_q16 + filter_diff_q16;
+            filter_step <= 3'd0;
+            sample_done <= 1'b1;
         end else if (process_trigger) begin
             // 流水拍 1: 锁存 ADC 码值、更新角度、寄存未解卷绕差值
             raw_adc_data     <= active_raw_adc;
             theta_err_q16    <= current_theta_q16;
             theta_prev_q16   <= current_theta_q16;
             diff_raw_r       <= diff_theta_raw;
-            filter_step      <= 2'd1;
+            filter_step      <= 3'd1;
             sample_done      <= 1'b0;
         end else begin
             sample_done      <= 1'b0;

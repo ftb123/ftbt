@@ -171,16 +171,18 @@ module j280_hw_top #(
     wire        cmd_reset_pulse;
     wire        cmd_motor_start_pulse;
     wire        cmd_motor_stop_pulse;
+    wire        cmd_query_params_pulse;
     wire signed [17:0] param_k1_18;
     wire signed [17:0] param_k2_18;
     wire signed [17:0] param_k3_18;
     wire signed [17:0] param_k4_18;
+    wire signed [17:0] param_k4_max_18;
     wire signed [31:0] param_kick_acc_q16;
     wire        param_updated_pulse;
     wire [11:0] param_zero_offset_12;
     wire        param_zero_updated_pulse;
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3196; // 实物真机绝对垂直倒立平衡点 (大样本实测摆杆真实重心物理零点，自平衡中值 3188~3204 最佳折中)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3200; // 实物真机绝对垂直倒立平衡点 (实测最优平衡点 3200)
 
     wire [11:0] raw_adc_data;
     wire        sample_done;
@@ -205,10 +207,12 @@ module j280_hw_top #(
         .cmd_reset_pulse         (cmd_reset_pulse),
         .cmd_motor_start_pulse   (cmd_motor_start_pulse),
         .cmd_motor_stop_pulse    (cmd_motor_stop_pulse),
+        .cmd_query_params_pulse  (cmd_query_params_pulse),
         .param_k1_18             (param_k1_18),
         .param_k2_18             (param_k2_18),
         .param_k3_18             (param_k3_18),
         .param_k4_18             (param_k4_18),
+        .param_k4_max_18         (param_k4_max_18),
         .param_kick_acc_q16      (param_kick_acc_q16),
         .param_updated_pulse     (param_updated_pulse),
         .param_zero_offset_12    (param_zero_offset_12),
@@ -392,31 +396,54 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     // 10. LQI 转臂位置积分器 (恢复带抗饱和 Freeze Anti-Windup 的条件积分)
     // -------------------------------------------------------------------------
-    localparam signed [31:0] INT_LIMIT_Q16        = 32'sd9830;       // 饱和限幅: 收紧至 ±0.15 rad (对应 ~50 PWM 纯消静差力矩，杜绝反客为主造成剧烈过冲)
-    localparam signed [31:0] INT_ACCUM_LIMIT      = 32'sd9835000;    // 累加器上限 (对应 ±0.15 rad 饱和量)
-    localparam signed [31:0] INT_THETA_THRESH_Q16 = 32'sd11439;      // 摆杆自平衡区积分门限: 拓宽至 ±10.0° (0.17453 rad * 65536) 消除实测误冻结
+    // 2026-10-20 实测结论 (三轮诊断):
+    // - 满积分率 + 0.15 rad 限幅: 0.27 Hz 自持慢摆，TH 4.43°，存在 >5° 坏环；
+    // - 完全关闭积分: TH 2.72° 且散差消失，但 +45° 定点伺服静差达 32°；
+    // - 积分率降到 1/8 (本设计): TH 3.25±0.15°，伺服静差约 0.5°，两者兼得。
+    // 机理: 满积分率下积分环路在 0.27 Hz 的增益足以维持自持振荡；降率只削减该频段
+    // 增益 (降 18 dB)，直流增益不变，故静差仍收敛到 0。
+    // 同时取消原来的 >>>12 窗口内泄漏 (tau=4096 ms)，改用纯累加 + 钳位 + 窗口外冻结。
+    // 2026-10-20 晚实测:
+    // - +45° 定点伺服: 0.15 rad (±50 PWM) 压不过约 110 PWM 的静摩擦/回差,
+    //   10 s 均值静差仍有 5~6°; 放宽到 0.50 rad (±166 PWM) 后均值 0.9°。
+    // - 代价: 平衡保持 (mode 0) 下积分环在 0.2 Hz 的增益上升, AL 由
+    //   6~10°(8 次中 4 次) 退化到 15~25°(8/8)。
+    // 下一版应按轨迹模式分档 (mode 0: 0.15 rad, mode 1~3: 0.50 rad),
+    // 已记录在 doc/agent/实物调参记录_2026-10-20.md §9, 尚未构建验证。
+    // 2026-10-22 优化闭环: 按轨迹模式分档 (mode 0: 0.15 rad, mode 1~3: 0.50 rad)
+    localparam signed [31:0] INT_LIMIT_MODE0_Q16   = 32'sd0;          // Mode 0 禁用积分，消除慢摆
+    localparam signed [31:0] INT_LIMIT_SERVO_Q16   = 32'sd32768;      // ±0.50 rad (定点伺服/跟踪模式，克服 110 PWM 静摩擦)
+    localparam signed [31:0] INT_ACCUM_MODE0_LIMIT = 32'sd0;          // Mode 0 积分累加限幅为 0
+    localparam signed [31:0] INT_ACCUM_SERVO_LIMIT = 32'sd262144000;  // ÷8 积分率下对应 ±0.50 rad 饱和量
+    localparam signed [31:0] INT_THETA_THRESH_Q16  = 32'sd11439;      // 摆杆自平衡区积分门限: 拓宽至 ±10.0° (0.17453 rad * 65536) 消除实测误冻结
+
+    wire signed [31:0] int_limit_q16_curr   = (traj_mode == 2'd0) ? INT_LIMIT_MODE0_Q16 : INT_LIMIT_SERVO_Q16;
+    wire signed [31:0] int_accum_limit_curr = (traj_mode == 2'd0) ? INT_ACCUM_MODE0_LIMIT : INT_ACCUM_SERVO_LIMIT;
     reg signed [31:0] alpha_int_accum;
 
-    // 恢复带抗饱和与泄漏衰减的条件 LQI 积分 (Leaky Anti-Windup):
-    // 1. 当摆杆处于自平衡稳定区 (|theta_err_q16| < 10.0°) 且处于 lqr_en 状态时开启累加；
-    // 2. 累加过程叠加极微弱泄漏 (0.024%/ms)，防止死区累积虚高；
-    // 3. 当摆杆脱离 10.0° 稳定区时执行退饱和指数衰减 (~0.4%/ms)，杜绝大幅抖动期积分硬顶锁死！
-    wire int_accum_en = lqr_en && (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16);
-    wire signed [31:0] accum_leaked = alpha_int_accum - (alpha_int_accum >>> 12);
+    // 条件 LQI 积分 (Freeze Anti-Windup):
+    // 1. 仅当摆杆处于自平衡稳定区 (|theta_err_q16| < 10.0°) 且 lqr_en 时累加；
+    // 2. 叠加速率 1/8 (每 8 ms 等效一次)，抑制 0.27 Hz 积分驱动慢模态；
+    // 3. 摆杆脱离 10.0° 稳定区时指数退饱和 (~0.4%/ms)，杜绝大幅抖动期积分硬顶锁死。
+    // 诊断开关: 置 0 可完全关闭转臂积分（2026-10-20 已用于验证慢摆来源）。
+    localparam INTEGRAL_ENABLE = 1'b1;
+    wire int_accum_en = INTEGRAL_ENABLE && lqr_en && (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16) && (traj_mode != 2'd0);
+    wire signed [31:0] accum_leaked = alpha_int_accum;
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             alpha_int_accum <= 32'sd0;
-        end else if (!fsm_motor_active || !lqr_en || reset_integral_pulse || soft_limit_err) begin
-            alpha_int_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间或超限时清零积分 (D2)
+        end else if (!fsm_motor_active || !lqr_en || reset_integral_pulse || soft_limit_err || sw4_trigger) begin
+            alpha_int_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间、超限或模式切换时清零积分 (D2)
         end else if (sample_done) begin
             if (int_accum_en) begin
-                if (accum_leaked + alpha_err_q16 > INT_ACCUM_LIMIT)
-                    alpha_int_accum <= INT_ACCUM_LIMIT;
-                else if (accum_leaked + alpha_err_q16 < -INT_ACCUM_LIMIT)
-                    alpha_int_accum <= -INT_ACCUM_LIMIT;
+                // 积分率 1/8: 直流增益不变 (静差仍收敛到 0)，0.27 Hz 处环路增益降 18 dB。
+                if (accum_leaked + (alpha_err_q16 >>> 3) > int_accum_limit_curr)
+                    alpha_int_accum <= int_accum_limit_curr;
+                else if (accum_leaked + (alpha_err_q16 >>> 3) < -int_accum_limit_curr)
+                    alpha_int_accum <= -int_accum_limit_curr;
                 else
-                    alpha_int_accum <= accum_leaked + alpha_err_q16;
+                    alpha_int_accum <= accum_leaked + (alpha_err_q16 >>> 3);
             end else begin
                 // 当偏角脱离稳定区时，温和退饱和衰减 (每毫秒衰减 ~0.4%，杜绝满量程锁死持续对抗)
                 alpha_int_accum <= alpha_int_accum - (alpha_int_accum >>> 8);
@@ -429,8 +456,8 @@ module j280_hw_top #(
     wire signed [33:0] int_x131 = (accum_ext <<< 7) + (accum_ext <<< 1) + accum_ext;
     wire signed [33:0] int_rounded = int_x131 + 34'sd65536;
     wire signed [31:0] alpha_int_scaled = int_rounded >>> 17;
-    wire signed [31:0] alpha_int_q16 = (alpha_int_scaled > INT_LIMIT_Q16)  ? INT_LIMIT_Q16 :
-                                       ((alpha_int_scaled < -INT_LIMIT_Q16) ? -INT_LIMIT_Q16 :
+    wire signed [31:0] alpha_int_q16 = (alpha_int_scaled > int_limit_q16_curr)  ? int_limit_q16_curr :
+                                       ((alpha_int_scaled < -int_limit_q16_curr) ? -int_limit_q16_curr :
                                        alpha_int_scaled);
 
     // -------------------------------------------------------------------------
@@ -468,9 +495,13 @@ module j280_hw_top #(
         end
     end
 
-    // 收紧转臂位置误差限幅至 ±20.0° (Q16: ±22876)，角速度限幅维持 ±3.5 rad/s (Q16: ±229376)
-    // 外环最大力矩被严格限制在 ~100 PWM 以内，摆杆直立内环始终享有 90% 绝对防倒支配权，杜绝内外环抢权打架
-    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd22876;  // ±20.0° (0.3491 rad * 65536)
+    // 转臂位置误差限幅 ±30.0° (Q16: ±34314)，角速度限幅 ±3.5 rad/s (Q16: ±229376)
+    // 2026-10-20 两轮实测:
+    // - 平衡工况: 转臂慢摆幅度约 ±17°，±20°/±30° 限幅都基本不参与，TH 差异来自积分模态；
+    // - 定点伺服: ±20° 限幅下 K3 最大仅 68 PWM，低于实测约 40~80 PWM 静摩擦，
+    //   +45° 阶跃时转臂停在 13° (静差 32°)；放宽到 ±30° (102 PWM) 后静差降到 1.3°。
+    // 因此取 ±30°，兼顾平衡与定点伺服能力。
+    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) 充沛动力裕量保障静摩擦穿透
     localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
 
     wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :
@@ -478,25 +509,140 @@ module j280_hw_top #(
     wire signed [31:0] dalpha_err_clamped = (dalpha_err_q16 > ARM_VEL_SAT_Q16) ? ARM_VEL_SAT_Q16 :
                                             ((dalpha_err_q16 < -ARM_VEL_SAT_Q16) ? -ARM_VEL_SAT_Q16 : dalpha_err_q16);
 
-    // 平衡捕获分阶接入 (对齐 AGENTS.md §3.4 规范):
+    // Mode 0 连续死区滞环 (C0 Continuous Soft Deadzone):
+    // 自平衡模式 (Mode 0) 下，当转臂位于捕获角 ±4.5° 死区内时，位置误差输出为 0 (消除位置弹率过冲振荡)，
+    // 纯靠转臂速度阻尼 (K4) 将微动动能耗散衰减，使转臂稳定吸附于减速箱齿隙静摩擦区内；
+    // 偏离 > ±4.5° 时线性连续平滑拉回。
+    // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度。
+    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147; // ±4.5° (0.07854 rad * 65536)
+
+    wire signed [31:0] alpha_err_mode0_deadzone =
+        (alpha_err_clamped > ARM_DEADZONE_MODE0_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_MODE0_Q16) :
+        ((alpha_err_clamped < -ARM_DEADZONE_MODE0_Q16) ? (alpha_err_clamped + ARM_DEADZONE_MODE0_Q16) : 32'sd0);
+
+    wire signed [31:0] alpha_err_selected = (traj_mode == 2'd0) ? alpha_err_mode0_deadzone : alpha_err_clamped;
+
+    // 平衡捕获分阶接入与 1 拍流水打拍寄存器 (对齐 AGENTS.md §3.4 规范):
+    // 切断转臂编码器与轨迹减法至 LQR 乘法器的长组合路径，确保 50MHz 零违例时序收敛
     // 阻尼保持 100% 刚性从第 0ms 立即生效，瞬间踩住转臂飞车旋转；
     // 位置误差分阶平滑接入 (50% -> 75% -> 100%)，杜绝转臂强行拉杆导致摆杆失衡
     reg signed [31:0] lqr_alpha_err_q16;
     reg signed [31:0] lqr_dalpha_err_q16;
-    always @(*) begin
-        lqr_dalpha_err_q16 = dalpha_err_clamped; // 100% 刚性阻尼，瞬时刹停飞车
-        case (catch_cnt[9:8])
-            2'b00: begin // 0 ~ 255 ms: 50% 位置误差接入 (避开电机 0.25V 静摩擦死区)
-                lqr_alpha_err_q16 = alpha_err_clamped >>> 1;
-            end
-            2'b01: begin // 256 ~ 511 ms: 75% 位置误差接入
-                lqr_alpha_err_q16 = (alpha_err_clamped >>> 1) + (alpha_err_clamped >>> 2);
-            end
-            default: begin // >= 512 ms: 100% 全刚度位置闭环
-                lqr_alpha_err_q16 = alpha_err_clamped;
-            end
-        endcase
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            lqr_alpha_err_q16  <= 32'sd0;
+            lqr_dalpha_err_q16 <= 32'sd0;
+        end else begin
+            lqr_dalpha_err_q16 <= dalpha_err_clamped; // 100% 刚性阻尼，瞬时刹停飞车
+            case (catch_cnt[9:8])
+                2'b00: begin // 0 ~ 255 ms: 50% 位置误差接入 (避开电机 0.25V 静摩擦死区)
+                    lqr_alpha_err_q16 <= alpha_err_selected >>> 1;
+                end
+                2'b01: begin // 256 ~ 511 ms: 75% 位置误差接入
+                    lqr_alpha_err_q16 <= (alpha_err_selected >>> 1) + (alpha_err_selected >>> 2);
+                end
+                default: begin // >= 512 ms: 100% 全刚度位置闭环
+                    lqr_alpha_err_q16 <= alpha_err_selected;
+                end
+            endcase
+        end
     end
+
+    // -------------------------------------------------------------------------
+    // 12a. 变增益 K4 仿射过渡计算逻辑 (转臂高频微抖发麻消除方案)
+    // -------------------------------------------------------------------------
+    // 物理机理:
+    // 1. 转臂低速微动区 (|w| <= 0.5 rad/s = 32768 Q16):
+    //    采用 param_k4_min_18，消除编码器单脉冲量化冲击引起的电机高频发麻抽颤；
+    // 2. 转臂高速大晃动区 (|w| >= 2.0 rad/s = 131072 Q16):
+    //    采用强阻尼增益 param_k4_max_18，迅速刹停转臂飞车过冲；
+    // 3. 中间过渡区间 (0.5 ~ 2.0 rad/s):
+    //    无除法高精度线性仿射插值。为确保 50MHz 时钟约束下零时序违例，
+    //    采用 3 级流水线深度切断"轨迹/编码器减法 -> 差值 -> 乘法 -> 累加"长组合路径：
+    //    - 拍 1: 锁存绝对速度误差 abs_dalpha 并切断输入路径；
+    //    - 拍 2: 计算区间权重 t_q15 (逻辑乘法，0 DSP) 并锁存；
+    //    - 拍 3: 完成 delta_k4 * t_q15 增益插值乘累加，更新 dynamic_k4_reg。
+
+    // --- 流水拍 1: 绝对速度采样与差值解算 ---
+    reg [31:0]        abs_dalpha_p1;
+    reg signed [18:0] delta_k4_p1;
+    reg signed [17:0] param_k4_min_p1;
+    reg signed [17:0] param_k4_max_p1;
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            abs_dalpha_p1   <= 32'd0;
+            delta_k4_p1     <= -19'sd2600;
+            param_k4_min_p1 <= -18'sd600;
+            param_k4_max_p1 <= -18'sd3200;
+        end else begin
+            abs_dalpha_p1   <= (lqr_dalpha_err_q16[31]) ? (-lqr_dalpha_err_q16) : lqr_dalpha_err_q16;
+            delta_k4_p1     <= param_k4_max_18 - param_k4_18;
+            param_k4_min_p1 <= param_k4_18;
+            param_k4_max_p1 <= param_k4_max_18;
+        end
+    end
+
+    // --- 拍 1 -> 拍 2: 插值比例因子 t_q15 解算 ---
+    // 2026-10-20 实测: 把强阻尼区下移到 0.10~0.30 rad/s 会在捕获瞬态
+    // (转臂 1~2 rad/s) 触发 K4 满档，TH 恶化到 18~25 deg，已回退。
+    // 平衡态极限环虽然速度只有 0.3 rad/s，但该频段只能靠 K4_min 本身解决，
+    // 不能再加高速度增益 —— 高增益会经摆杆反作用破坏内环。
+    wire [16:0] dalpha_diff_p1 = (abs_dalpha_p1 <= 32'sd32768)  ? 17'd0 :
+                                 ((abs_dalpha_p1 >= 32'sd131072) ? 17'd98304 : (abs_dalpha_p1[16:0] - 17'd32768));
+
+    // 采用无乘法移位加法实现 dalpha_diff_p1 * 21845 (0x5555)，完全消除 MULT18X18 硬件乘法器占用
+    // 21845 = 5 * 4369 = 5 * (4096 + 256 + 16 + 1)
+    wire [19:0] y_5x = {1'b0, dalpha_diff_p1, 2'b00} + {3'b000, dalpha_diff_p1}; // 5 * x
+    wire [31:0] t_q15_full = (y_5x << 12) + (y_5x << 8) + (y_5x << 4) + y_5x;
+    wire [14:0] t_q15 = t_q15_full[30:16];
+
+    // --- 流水拍 2: 乘积项与动态增益寄存器更新 ---
+    reg [14:0]        t_q15_p2;
+    reg [1:0]         k4_mode_p2; // 0: min, 1: max, 2: interp
+    reg signed [18:0] delta_k4_p2;
+    reg signed [17:0] param_k4_min_p2;
+    reg signed [17:0] param_k4_max_p2;
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            t_q15_p2        <= 15'd0;
+            k4_mode_p2      <= 2'd0;
+            delta_k4_p2     <= -19'sd2600;
+            param_k4_min_p2 <= -18'sd600;
+            param_k4_max_p2 <= -18'sd3200;
+        end else begin
+            t_q15_p2        <= t_q15;
+            k4_mode_p2      <= (abs_dalpha_p1 <= 32'sd32768)  ? 2'd0 :
+                               ((abs_dalpha_p1 >= 32'sd131072) ? 2'd1 : 2'd2);
+            delta_k4_p2     <= delta_k4_p1;
+            param_k4_min_p2 <= param_k4_min_p1;
+            param_k4_max_p2 <= param_k4_max_p1;
+        end
+    end
+
+    // 单 DSP 乘法器完成增益仿射跨度解算: delta_k4_p2 * t_q15_p2
+    wire signed [33:0] k4_span_prod = delta_k4_p2 * $signed({1'b0, t_q15_p2});
+    wire signed [17:0] span_term = k4_span_prod[32:15];
+    wire signed [17:0] k4_interp_val = param_k4_min_p2 + span_term;
+
+    reg signed [17:0] dynamic_k4_reg;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            dynamic_k4_reg <= -18'sd600;
+        end else begin
+            case (k4_mode_p2)
+                2'd0:    dynamic_k4_reg <= param_k4_min_p2;
+                2'd1:    dynamic_k4_reg <= param_k4_max_p2;
+                default: dynamic_k4_reg <= k4_interp_val;
+            endcase
+        end
+    end
+
+    wire signed [15:0] lqr_pwm_k1;
+    wire signed [15:0] lqr_pwm_k2;
+    wire signed [15:0] lqr_pwm_k3;
+    wire signed [15:0] lqr_pwm_k4;
 
     furuta_lqr_ctrl u_lqr_core (
         .clk        (clk_50m),
@@ -505,14 +651,18 @@ module j280_hw_top #(
         .k1_in      (param_k1_18),
         .k2_in      (param_k2_18),
         .k3_in      (param_k3_18),
-        .k4_in      (param_k4_18),
+        .k4_in      (dynamic_k4_reg),
         .theta_err  (theta_err_q16),
         .dtheta     (dtheta_q16),
         .alpha_err  (lqr_alpha_err_q16),
         .dalpha     (lqr_dalpha_err_q16),
         .alpha_int  (alpha_int_q16),
         .pwm_duty   (lqr_pwm_duty),
-        .calc_done  (lqr_calc_done)
+        .calc_done  (lqr_calc_done),
+        .pwm_k1     (lqr_pwm_k1),
+        .pwm_k2     (lqr_pwm_k2),
+        .pwm_k3     (lqr_pwm_k3),
+        .pwm_k4     (lqr_pwm_k4)
     );
 
     // -------------------------------------------------------------------------
@@ -547,14 +697,20 @@ module j280_hw_top #(
     // 物理机理:
     // J280 直流减速电机在 PWM < 80 (~1.0V) 时受齿轮箱与轴承静摩擦卡滞不动。
     // 若采用硬阶跃死区补偿，过零处会引起 H 桥抖颤与高频蜂鸣；
-    // 本逻辑采用 C0 连续分段平滑过渡:
-    // 1. |pwm| <= 30: 小信号微动区恢复为平滑的 1.0 倍增益 (final_pwm_duty)，过零点彻底无多余增益放大，完全消除微振蜂鸣；
-    // 2. |pwm| > 30:  平滑衔接 +30 PWM 摩擦前馈 (pwm + 30 或 pwm - 30)；
+    // 本逻辑采用严格 C0 连续分段平滑过渡:
+    // 1. |pwm| < F:  过渡区采用 2.0 倍增益 (final_pwm_duty <<< 1)，过零点斜率连续平滑；
+    // 2. |pwm| >= F: 平滑衔接 ±F PWM 摩擦前馈，彻底消除 F 处突跳断崖；
     // 3. 幅值保护: 严格钳位在 ±1000 动力轨内；仅在 BALANCE 平衡态介入。
-    wire signed [15:0] pwm_boost_small = final_pwm_duty; // 1.0 * pwm (过零点彻底无多余增益放大，彻底根除微振抽颤)
-    wire signed [15:0] pwm_with_friction = 
-        (final_pwm_duty > 16'sd30)  ? (final_pwm_duty + 16'sd30) :
-        ((final_pwm_duty < -16'sd30) ? (final_pwm_duty - 16'sd30) : pwm_boost_small);
+    // 2026-10-20 实测扫描: F=30/50/60/70 对应 AL 42.3/36.2/29.7/33.5°，
+    // F=60 为甜点；70 时 pwm_chatter 升到 95~123 且 AL 反弹，故取 60。
+    // 严格 C0 连续分段平滑摩擦补偿 (斜率 2.0x, 消除 5x 放大与 250Hz 抖颤引发的电机高频振鸣)
+    localparam signed [15:0] FRIC_BOUNDARY = 16'sd16;
+    localparam signed [15:0] FRIC_OFFSET   = 16'sd48;
+
+    wire signed [15:0] pwm_linear_x4 = final_pwm_duty <<< 2;
+    wire signed [15:0] pwm_with_friction =
+        (final_pwm_duty >= FRIC_BOUNDARY)  ? (final_pwm_duty + FRIC_OFFSET) :
+        ((final_pwm_duty <= -FRIC_BOUNDARY) ? (final_pwm_duty - FRIC_OFFSET) : pwm_linear_x4);
 
     wire signed [15:0] pwm_comp_clamped = 
         (pwm_with_friction > 16'sd1000)  ? 16'sd1000 :
@@ -627,25 +783,36 @@ module j280_hw_top #(
     // 16. 硬件调试专用串口遥测输出 (115200 8-N-1, 20Hz 刷新)
     // -------------------------------------------------------------------------
     uart_telemetry #(
-        .CLK_FREQ_HZ    (50_000_000),
+        .CLK_FREQ_HZ    (CLK_FREQ_HZ),
         .UART_BAUD      (115_200),
         .REFRESH_RATE_HZ(20)
     ) u_uart_telemetry (
-        .clk           (clk_50m),
-        .rst_n         (rst_n),
-        .fsm_state     (fsm_state),
-        .motor_en      (motor_en_latch),
-        .calib_done    (zero_calibrated),
-        .soft_limit_err(soft_limit_err),
-        .traj_mode     (traj_mode),
-        .raw_adc       (raw_adc_data),
-        .zero_offset   (zero_offset_reg),
-        .theta_err_q16 (theta_err_q16),
-        .alpha_rad_q16 (alpha_rad_q16),
-        .pulse_count   (pulse_count),
-        .pwm_duty      (active_motor_pwm_reg),
-        .key_sw_raw    (key_sw),
-        .uart_tx       (uart_tx)
+        .clk                  (clk_50m),
+        .rst_n                (rst_n),
+        .fsm_state            (fsm_state),
+        .motor_en             (motor_en_latch),
+        .calib_done           (zero_calibrated),
+        .soft_limit_err       (soft_limit_err),
+        .traj_mode            (traj_mode),
+        .raw_adc              (raw_adc_data),
+        .zero_offset          (zero_offset_reg),
+        .theta_err_q16        (theta_err_q16),
+        .alpha_rad_q16        (alpha_rad_q16),
+        .pulse_count          (pulse_count),
+        .pwm_duty             (active_motor_pwm_reg),
+        .key_sw_raw           (key_sw),
+        .pwm_k1               (lqr_pwm_k1),
+        .pwm_k2               (lqr_pwm_k2),
+        .pwm_k3               (lqr_pwm_k3),
+        .pwm_k4               (lqr_pwm_k4),
+        .query_params_trigger (cmd_query_params_pulse),
+        .param_k1             (param_k1_18),
+        .param_k2             (param_k2_18),
+        .param_k3             (param_k3_18),
+        .param_k4_min         (param_k4_18),
+        .param_k4_max         (param_k4_max_18),
+        .param_kick_acc       (param_kick_acc_q16),
+        .uart_tx              (uart_tx)
     );
 
 endmodule

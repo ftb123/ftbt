@@ -40,13 +40,19 @@ module swing_up_ctrl #(
     // -------------------------------------------------------------------------
     // 流水线 Stage 0: 角度预处理与余弦查找表读出 (F1 & 切断乘法器级联 F11)
     // -------------------------------------------------------------------------
+    // 2026-10-20 时序整改: 原实现 theta -> abs -> *20535 -> 64 路 case -> cos 寄存器
+    // 单拍组合深度 19.96 ns，是 50 MHz 下最差路径。现拆成两级：
+    //   Stage 0a: 角度 -> 索引 (乘法)
+    //   Stage 0b: 索引 -> LUT -> cos_q14_s0
+    // 整条控制流水线增加 1 拍 (20 ns)，控制周期 1 ms，可忽略。
     wire signed [31:0] abs_theta_q16 = (theta_rad_q16 < 0) ? (-theta_rad_q16) : theta_rad_q16;
     wire [47:0] idx_mult = abs_theta_q16 * 32'd20535;
     wire [5:0]  cos_idx  = (abs_theta_q16 >= 32'sd205887) ? 6'd63 : idx_mult[31:26];
 
+    reg  [5:0] cos_idx_a;              // Stage 0a: 索引打拍
     reg signed [15:0] cos_lut_q14;
     always @(*) begin
-        case (cos_idx)
+        case (cos_idx_a)
             6'd0:  cos_lut_q14 =  16'sd16384; 6'd1:  cos_lut_q14 =  16'sd16364;
             6'd2:  cos_lut_q14 =  16'sd16303; 6'd3:  cos_lut_q14 =  16'sd16201;
             6'd4:  cos_lut_q14 =  16'sd16059; 6'd5:  cos_lut_q14 =  16'sd15877;
@@ -105,6 +111,36 @@ module swing_up_ctrl #(
     reg               is_dead_s0;
     reg               pipe_valid0;
 
+    // Stage 0a: 捕获输入与余弦索引 (乘法在此拍完成，为 LUT 提供就近寄存器边界)
+    reg signed [31:0] dtheta_a, alpha_a, dalpha_a;
+    reg signed [17:0] dth_in_q12_a;
+    reg               is_dead_a;
+    reg               pipe_valid_a;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cos_idx_a    <= 6'd0;
+            dtheta_a     <= 32'sd0;
+            alpha_a      <= 32'sd0;
+            dalpha_a     <= 32'sd0;
+            dth_in_q12_a <= 18'sd0;
+            is_dead_a    <= 1'b0;
+            pipe_valid_a <= 1'b0;
+        end else if (calc_en) begin
+            cos_idx_a    <= cos_idx;
+            dtheta_a     <= dtheta_rad_s_q16;
+            alpha_a      <= alpha_rad_q16;
+            dalpha_a     <= dalpha_rad_s_q16;
+            dth_in_q12_a <= dth_in_q12;
+            is_dead_a    <= (dtheta_rad_s_q16 > -DEAD_ZONE_VEL_Q16 && dtheta_rad_s_q16 < DEAD_ZONE_VEL_Q16) &&
+                            (abs_theta_q16 > DEAD_ZONE_ANG_Q16);
+            pipe_valid_a <= 1'b1;
+        end else begin
+            pipe_valid_a <= 1'b0;
+        end
+    end
+
+    // Stage 0b: LUT 读出与其余状态打拍 (与 Stage 0a 对齐)
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             cos_q14_s0   <= 16'sd16384;
@@ -114,14 +150,13 @@ module swing_up_ctrl #(
             dth_sq_s0    <= 36'sd0;
             is_dead_s0   <= 1'b0;
             pipe_valid0  <= 1'b0;
-        end else if (calc_en) begin
+        end else if (pipe_valid_a) begin
             cos_q14_s0   <= cos_lut_q14;
-            dtheta_s0    <= dtheta_rad_s_q16;
-            alpha_s0     <= alpha_rad_q16;
-            dalpha_s0    <= dalpha_rad_s_q16;
-            dth_sq_s0    <= dth_in_q12 * dth_in_q12;
-            is_dead_s0   <= (dtheta_rad_s_q16 > -DEAD_ZONE_VEL_Q16 && dtheta_rad_s_q16 < DEAD_ZONE_VEL_Q16) &&
-                            (abs_theta_q16 > DEAD_ZONE_ANG_Q16);
+            dtheta_s0    <= dtheta_a;
+            alpha_s0     <= alpha_a;
+            dalpha_s0    <= dalpha_a;
+            dth_sq_s0    <= dth_in_q12_a * dth_in_q12_a;
+            is_dead_s0   <= is_dead_a;
             pipe_valid0  <= 1'b1;
         end else begin
             pipe_valid0  <= 1'b0;
@@ -145,7 +180,7 @@ module swing_up_ctrl #(
     wire signed [47:0] e_pot_shift      = e_pot_mult >>> 14;
     wire signed [31:0] e_pot_q16        = e_pot_shift[31:0];
 
-    localparam signed [31:0] E_TARGET_MARGIN_Q16 = 32'sd450; // 克服轴承与电位器摩擦耗能裕量 (+5% 机械能储备，确保摆杆冲至顶点)
+    localparam signed [31:0] E_TARGET_MARGIN_Q16 = 32'sd200; // 克服轴承与电位器摩擦耗能裕量 (+5% 机械能储备，确保摆杆冲至顶点)
     wire signed [31:0] e_total_q16      = e_kin_q16 + e_pot_q16;
     wire               e_deficit_calc   = (e_total_q16 < E_TARGET_MARGIN_Q16);
 
@@ -220,7 +255,10 @@ module swing_up_ctrl #(
     end
 
     // -------------------------------------------------------------------------
-    // 流水线 Stage 3: 4 段折线平滑 tanh 逼近 (F3/N5) 与 基础加速度合成
+    // 流水线 Stage 3a: 4 段折线平滑 tanh 逼近 (F3/N5) 结果打拍
+    // 2026-10-20 时序: abs_x_r2 -> tanh -> *45 -> mux -> 寄存器 在布线后
+    // 曾达 19.94ns (Fmax 50.049MHz, 裕量 0.02ns)。把 tanh 结果单独打一拍，
+    // 切断折线比较链与泵加速度移位加法链的级联。控制节拍 1ms，多 20ns 无影响。
     // -------------------------------------------------------------------------
     reg signed [31:0] tanh_abs_q16;
     always @(*) begin
@@ -238,33 +276,25 @@ module swing_up_ctrl #(
             tanh_abs_q16 = 32'sd65536;
     end
 
-    // 泵入加速度: a_pump = - A_max * tanh(20*dth*cos) = x_neg ? (MAX_ACC * tanh_abs) : (- MAX_ACC * tanh_abs)
-    // 默认 MAX_ACC_PUMP=30 时使用移位减法 (32 - 2 = 30) 避免消耗乘法器 (修复 B5)
-    // 当 MAX_ACC_PUMP=45 时使用移位加法 (32 + 8 + 4 + 1 = 45) 零 DSP 消耗
-    wire signed [31:0] pump_mag         = (MAX_ACC_PUMP == 30) ?
-                                          ((tanh_abs_q16 <<< 5) - (tanh_abs_q16 <<< 1)) :
-                                          ((MAX_ACC_PUMP == 45) ?
-                                          ((tanh_abs_q16 <<< 5) + (tanh_abs_q16 <<< 3) + (tanh_abs_q16 <<< 2) + tanh_abs_q16) :
-                                          (tanh_abs_q16 * MAX_ACC_PUMP));
-    wire signed [31:0] pump_acc_q16     = x_neg_r2 ? pump_mag : (-pump_mag);
-
-    // F2: 机械能门控
-    wire signed [31:0] pump_gated_q16   = energy_deficit_r2 ? pump_acc_q16 : 32'sd0;
-    wire signed [31:0] base_acc_q16     = is_dead_center_r2 ? kick_acc_q16_in : pump_gated_q16;
-
-    reg signed [31:0] base_acc_q16_r3;
+    reg signed [31:0] tanh_abs_r3;
+    reg               x_neg_r3;
+    reg               is_dead_center_r3;
     reg signed [31:0] arm_limit_q16_r3;
     reg               energy_deficit_r3;
     reg               pipe_valid3;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            base_acc_q16_r3   <= 32'sd0;
+            tanh_abs_r3       <= 32'sd0;
+            x_neg_r3          <= 1'b0;
+            is_dead_center_r3 <= 1'b0;
             arm_limit_q16_r3  <= 32'sd0;
             energy_deficit_r3 <= 1'b1;
             pipe_valid3       <= 1'b0;
         end else if (pipe_valid2) begin
-            base_acc_q16_r3   <= base_acc_q16;
+            tanh_abs_r3       <= tanh_abs_q16;
+            x_neg_r3          <= x_neg_r2;
+            is_dead_center_r3 <= is_dead_center_r2;
             arm_limit_q16_r3  <= arm_limit_q16_r2;
             energy_deficit_r3 <= energy_deficit_r2;
             pipe_valid3       <= 1'b1;
@@ -274,9 +304,46 @@ module swing_up_ctrl #(
     end
 
     // -------------------------------------------------------------------------
+    // 流水线 Stage 3b: 泵加速度合成 (F2 机械能门控 + 死区踢摆选择)
+    // 泵入加速度: a_pump = - A_max * tanh(20*dth*cos) = x_neg ? (MAX_ACC * tanh_abs) : (- MAX_ACC * tanh_abs)
+    // 默认 MAX_ACC_PUMP=30 时使用移位减法 (32 - 2 = 30) 避免消耗乘法器 (修复 B5)
+    // 当 MAX_ACC_PUMP=45 时使用移位加法 (32 + 8 + 4 + 1 = 45) 零 DSP 消耗
+    wire signed [31:0] pump_mag         = (MAX_ACC_PUMP == 30) ?
+                                          ((tanh_abs_r3 <<< 5) - (tanh_abs_r3 <<< 1)) :
+                                          ((MAX_ACC_PUMP == 45) ?
+                                          ((tanh_abs_r3 <<< 5) + (tanh_abs_r3 <<< 3) + (tanh_abs_r3 <<< 2) + tanh_abs_r3) :
+                                          (tanh_abs_r3 * MAX_ACC_PUMP));
+    wire signed [31:0] pump_acc_q16     = x_neg_r3 ? pump_mag : (-pump_mag);
+
+    // F2: 机械能门控
+    wire signed [31:0] pump_gated_q16   = energy_deficit_r3 ? pump_acc_q16 : 32'sd0;
+    wire signed [31:0] base_acc_q16     = is_dead_center_r3 ? kick_acc_q16_in : pump_gated_q16;
+
+    reg signed [31:0] base_acc_q16_r4;
+    reg signed [31:0] arm_limit_q16_r4;
+    reg               energy_deficit_r4;
+    reg               pipe_valid4;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            base_acc_q16_r4   <= 32'sd0;
+            arm_limit_q16_r4  <= 32'sd0;
+            energy_deficit_r4 <= 1'b1;
+            pipe_valid4       <= 1'b0;
+        end else if (pipe_valid3) begin
+            base_acc_q16_r4   <= base_acc_q16;
+            arm_limit_q16_r4  <= arm_limit_q16_r3;
+            energy_deficit_r4 <= energy_deficit_r3;
+            pipe_valid4       <= 1'b1;
+        end else begin
+            pipe_valid4       <= 1'b0;
+        end
+    end
+
+    // -------------------------------------------------------------------------
     // 流水线 Stage 4: 转臂居中阻尼连续合成 (F4) 与 PWM 换算输出
     // -------------------------------------------------------------------------
-    wire signed [31:0] raw_acc_q16 = base_acc_q16_r3 - arm_limit_q16_r3;
+    wire signed [31:0] raw_acc_q16 = base_acc_q16_r4 - arm_limit_q16_r4;
 
     // 加速度饱和限幅 [-MAX_ACC_PUMP, +MAX_ACC_PUMP] rad/s^2 (修复 B5)
     wire signed [31:0] clamped_acc_q16 = (raw_acc_q16 > ACC_LIMIT_Q16)  ? ACC_LIMIT_Q16 :
@@ -296,8 +363,8 @@ module swing_up_ctrl #(
             pwm_swing_duty <= 16'sd0;
             energy_deficit <= 1'b1;
             calc_done      <= 1'b0;
-        end else if (pipe_valid3) begin
-            energy_deficit <= energy_deficit_r3;
+        end else if (pipe_valid4) begin
+            energy_deficit <= energy_deficit_r4;
             if (raw_pwm > PWM_MAX_SWING)
                 pwm_swing_duty <= PWM_MAX_SWING[15:0];
             else if (raw_pwm < -PWM_MAX_SWING)

@@ -187,7 +187,7 @@ module j280_hw_top #(
     wire               param_ff_en;
     wire               cmd_traj_target_pulse;
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3190; // 实物真机绝对垂直倒立自然平衡重心 (实测最优平衡点 3190)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3200; // 实物真机绝对垂直倒立自然平衡重心 (实测最优平衡点 3200)
 
     wire [11:0] raw_adc_data;
     wire        sample_done;
@@ -571,7 +571,7 @@ module j280_hw_top #(
     // 纯靠转臂速度阻尼 (K4) 将微动动能耗散衰减，使转臂稳定吸附于减速箱齿隙静摩擦区内；
     // 偏离 > ±4.5° 时线性连续平滑拉回。
     // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度。
-    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd1716; // ±1.5° (0.02618 rad * 65536, 紧致死区锁死 AL < 5° 并促进静摩擦自锁)
+    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd4575; // ±4.0° (0.069813 rad * 65536, 严格小于 5.0°，有效耗散 0.20Hz 慢摆动能并沉入静摩擦自锁软陷阱)
 
     wire signed [31:0] alpha_err_mode0_deadzone =
         (alpha_err_clamped > ARM_DEADZONE_MODE0_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_MODE0_Q16) :

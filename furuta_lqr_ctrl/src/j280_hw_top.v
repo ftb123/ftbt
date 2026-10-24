@@ -187,7 +187,7 @@ module j280_hw_top #(
     wire               param_ff_en;
     wire               cmd_traj_target_pulse;
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3200; // 实物真机绝对垂直倒立平衡点 (实测最优平衡点 3200)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3190; // 实物真机绝对垂直倒立自然平衡重心 (实测最优平衡点 3190)
 
     wire [11:0] raw_adc_data;
     wire        sample_done;
@@ -394,6 +394,7 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     wire signed [31:0] alpha_ref_q16;
     wire signed [31:0] dalpha_ref_q16;
+    wire signed [31:0] theta_ref_ff_q16;
     wire               traj_sync_pulse;
 
     wire signed [15:0] pwm_ff_duty;
@@ -416,8 +417,12 @@ module j280_hw_top #(
         .target_trig     (active_target_trig),
         .alpha_ref_q16   (alpha_ref_q16),
         .dalpha_ref_q16  (dalpha_ref_q16),
+        .theta_ref_ff_q16(theta_ref_ff_q16),
         .pwm_ff_duty     (pwm_ff_duty)
     );
+
+    // 非最小相位摆杆预倾角前馈叠加 (消除转臂加速惯性反冲力矩冲突)
+    wire signed [31:0] theta_err_with_ff = theta_err_q16 - theta_ref_ff_q16;
 
     // 状态误差解算 (引入轨迹位置与速度前馈偏差)
     wire signed [31:0] alpha_err_q16  = alpha_rad_q16 - alpha_ref_q16;
@@ -459,14 +464,15 @@ module j280_hw_top #(
     // 已记录在 doc/agent/实物调参记录_2026-10-20.md §9, 尚未构建验证。
     // 2026-10-22 优化闭环: 按轨迹模式分档 (mode 0: 0.15 rad, mode 1~3: 0.50 rad)
     localparam signed [31:0] INT_LIMIT_MODE0_Q16   = 32'sd0;          // Mode 0 禁用积分，消除慢摆
-    localparam signed [31:0] INT_LIMIT_SERVO_Q16   = 32'sd0;          // Mode 1/2 禁用积分，彻底根除 0.27Hz 积分慢摆自持极限环
+    localparam signed [31:0] INT_LIMIT_SERVO_Q16   = 32'sd32768;      // Mode 1~3 ±0.50 rad 积分限幅 (对应 ~166 PWM 纠偏刚度)
     localparam signed [31:0] INT_ACCUM_MODE0_LIMIT = 32'sd0;          // Mode 0 积分累加限幅为 0
-    localparam signed [31:0] INT_ACCUM_SERVO_LIMIT = 32'sd0;          // Mode 1/2 积分累加限幅为 0
+    localparam signed [31:0] INT_ACCUM_SERVO_LIMIT = 32'sd32786000;   // Mode 1~3 累加器饱和限幅 (与 alpha_int_scaled 严格无防卷绕对称)
     localparam signed [31:0] INT_THETA_THRESH_Q16  = 32'sd11439;      // 摆杆自平衡区积分门限: ±10.0°
-    localparam signed [31:0] INT_ALPHA_THRESH_Q16  = 32'sd4575;       // 转臂位置误差积分分离门限: ±4.0° (仅当转臂进入目标近邻区才开启积分，消除大位移过程积分风积饱和)
+    localparam signed [31:0] INT_ALPHA_THRESH_Q16  = 32'sd17157; // ±15.0 deg       // 转臂位置误差积分分离门限: ±4.0° (仅当转臂进入目标近邻区才开启积分，消除大位移过程积分风积饱和)
 
-    wire signed [31:0] int_limit_q16_curr   = (traj_mode == 2'd0) ? INT_LIMIT_MODE0_Q16 : INT_LIMIT_SERVO_Q16;
-    wire signed [31:0] int_accum_limit_curr = (traj_mode == 2'd0) ? INT_ACCUM_MODE0_LIMIT : INT_ACCUM_SERVO_LIMIT;
+    // 积分仅在定点伺服模式 (Mode 1 & 2 阶跃) 启用以碾平齿隙静差；自平衡 (Mode 0) 与正弦动态跟踪 (Mode 3) 禁用以消除慢摆与滞后
+    wire signed [31:0] int_limit_q16_curr   = (traj_mode == 2'd1 || traj_mode == 2'd2) ? INT_LIMIT_SERVO_Q16 : 32'sd0;
+    wire signed [31:0] int_accum_limit_curr = (traj_mode == 2'd1 || traj_mode == 2'd2) ? INT_ACCUM_SERVO_LIMIT : 32'sd0;
     reg signed [31:0] alpha_int_accum;
 
     // 条件 LQI 积分 (带积分分离的 Freeze Anti-Windup):
@@ -483,8 +489,8 @@ module j280_hw_top #(
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             alpha_int_accum <= 32'sd0;
-        end else if (!fsm_motor_active || !lqr_en || reset_integral_pulse || soft_limit_err || sw4_trigger) begin
-            alpha_int_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间、超限或模式切换时清零积分 (D2)
+        end else if (!fsm_motor_active || !lqr_en || reset_integral_pulse || soft_limit_err || sw4_trigger || cmd_traj_target_pulse || active_target_trig) begin
+            alpha_int_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间、超限、切模式或新目标触发时清零积分 (D2)
         end else if (sample_done) begin
             if (int_accum_en) begin
                 // 积分率 1/8: 直流增益不变 (静差仍收敛到 0)，0.27 Hz 处环路增益降 18 dB。
@@ -494,10 +500,8 @@ module j280_hw_top #(
                     alpha_int_accum <= -int_accum_limit_curr;
                 else
                     alpha_int_accum <= accum_leaked + (alpha_err_q16 >>> 3);
-            end else begin
-                // 当偏角脱离稳定区时，温和退饱和衰减 (每毫秒衰减 ~0.4%，杜绝满量程锁死持续对抗)
-                alpha_int_accum <= alpha_int_accum - (alpha_int_accum >>> 8);
             end
+            // 窗口外 (大位移移动或超出安全区): 严格保持冻结 (Freeze Anti-Windup)
         end
     end
 
@@ -551,11 +555,14 @@ module j280_hw_top #(
     // - 定点伺服: ±20° 限幅下 K3 最大仅 68 PWM，低于实测约 40~80 PWM 静摩擦，
     //   +45° 阶跃时转臂停在 13° (静差 32°)；放宽到 ±30° (102 PWM) 后静差降到 1.3°。
     // 因此取 ±30°，兼顾平衡与定点伺服能力。
-    localparam signed [31:0] ARM_ERR_SAT_Q16 = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) 充沛动力裕量保障静摩擦穿透
-    localparam signed [31:0] ARM_VEL_SAT_Q16 = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
+    localparam signed [31:0] ARM_ERR_SAT_Q16       = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) 充沛动力裕量保障静摩擦穿透
+    localparam signed [31:0] ARM_ERR_SAT_SINE_Q16  = 32'sd51472;  // ±45.0° (0.7854 rad * 65536) Mode 2/3 正弦动态跟踪拓宽至±45°保障线性刚度
+    localparam signed [31:0] ARM_VEL_SAT_Q16       = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
 
-    wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > ARM_ERR_SAT_Q16) ? ARM_ERR_SAT_Q16 :
-                                           ((alpha_err_q16 < -ARM_ERR_SAT_Q16) ? -ARM_ERR_SAT_Q16 : alpha_err_q16);
+    wire signed [31:0] arm_err_sat_curr = (traj_mode == 2'd3) ? ARM_ERR_SAT_SINE_Q16 : ARM_ERR_SAT_Q16;
+
+    wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > arm_err_sat_curr) ? arm_err_sat_curr :
+                                           ((alpha_err_q16 < -arm_err_sat_curr) ? -arm_err_sat_curr : alpha_err_q16);
     wire signed [31:0] dalpha_err_clamped = (dalpha_err_q16 > ARM_VEL_SAT_Q16) ? ARM_VEL_SAT_Q16 :
                                             ((dalpha_err_q16 < -ARM_VEL_SAT_Q16) ? -ARM_VEL_SAT_Q16 : dalpha_err_q16);
 
@@ -564,20 +571,15 @@ module j280_hw_top #(
     // 纯靠转臂速度阻尼 (K4) 将微动动能耗散衰减，使转臂稳定吸附于减速箱齿隙静摩擦区内；
     // 偏离 > ±4.5° 时线性连续平滑拉回。
     // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度。
-    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147; // ±4.5° (0.07854 rad * 65536)
-    localparam signed [31:0] ARM_DEADZONE_SERVO_Q16 = 32'sd5147; // ±4.5° (与 Mode 0 一致，彻底消除慢摆极限环)
+    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd1716; // ±1.5° (0.02618 rad * 65536, 紧致死区锁死 AL < 5° 并促进静摩擦自锁)
 
     wire signed [31:0] alpha_err_mode0_deadzone =
         (alpha_err_clamped > ARM_DEADZONE_MODE0_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_MODE0_Q16) :
         ((alpha_err_clamped < -ARM_DEADZONE_MODE0_Q16) ? (alpha_err_clamped + ARM_DEADZONE_MODE0_Q16) : 32'sd0);
 
-    wire signed [31:0] alpha_err_servo_deadzone =
-        (alpha_err_clamped > ARM_DEADZONE_SERVO_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_SERVO_Q16) :
-        ((alpha_err_clamped < -ARM_DEADZONE_SERVO_Q16) ? (alpha_err_clamped + ARM_DEADZONE_SERVO_Q16) : 32'sd0);
-
+    // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度与消除稳态静差
     wire signed [31:0] alpha_err_selected = 
-        (traj_mode == 2'd0) ? alpha_err_mode0_deadzone :
-        ((traj_mode == 2'd1 || traj_mode == 2'd2) ? alpha_err_servo_deadzone : alpha_err_clamped);
+        (traj_mode == 2'd0) ? alpha_err_mode0_deadzone : alpha_err_clamped;
 
     // 平衡捕获分阶接入与 1 拍流水打拍寄存器 (对齐 AGENTS.md §3.4 规范):
     // 切断转臂编码器与轨迹减法至 LQR 乘法器的长组合路径，确保 50MHz 零违例时序收敛
@@ -709,7 +711,7 @@ module j280_hw_top #(
         .k2_in      (param_k2_18),
         .k3_in      (param_k3_18),
         .k4_in      (dynamic_k4_reg),
-        .theta_err  (theta_err_q16),
+        .theta_err  (theta_err_with_ff),
         .dtheta     (dtheta_q16),
         .alpha_err  (lqr_alpha_err_q16),
         .dalpha     (lqr_dalpha_err_q16),
@@ -779,13 +781,25 @@ module j280_hw_top #(
     // 2026-10-20 实测扫描: F=30/50/60/70 对应 AL 42.3/36.2/29.7/33.5°，
     // F=60 为甜点；70 时 pwm_chatter 升到 95~123 且 AL 反弹，故取 60。
     // 严格 C0 连续分段平滑摩擦补偿 (斜率 2.0x, 消除 5x 放大与 250Hz 抖颤引发的电机高频振鸣)
-    localparam signed [15:0] FRIC_BOUNDARY = 16'sd16;
-    localparam signed [15:0] FRIC_OFFSET   = 16'sd48;
+    // 三段式「静摩擦软自锁陷落曲线」(Stiction Soft-Trap, 消除微动区 4.0x 刚度击穿与换向 Chattering)
+    // 1. |u| <= 8 (静摩擦锁死区): 采用 1.0x 线性直通 (u_out = u)，最大输出 <= 8 PWM (0.096V)，
+    //    力矩平滑沉入减速箱静摩擦阈值以下，齿轮箱自然咬合自锁，转臂彻底定点静止不动；
+    // 2. 8 < |u| <= 24 (破摩擦平滑过渡区): 输出为 4u - 24 (正向) 或 4u + 24 (负向)，
+    //    在 8 处严格等于 8，在 24 处严格等于 24 + 48 = 72，斜率 4.0x，彻底消除反向突跳；
+    // 3. |u| > 24 (工作纠偏区): 全量无缝衔接 u ± 48 摩擦前馈，保证大扰动下强劲拉回。
+    localparam signed [15:0] FRIC_QUIET_BOUND = 16'sd8;   // 软沉底锁死边界 (<= 8 PWM)
+    localparam signed [15:0] FRIC_ACTIVE_BOUND= 16'sd24;  // 全前馈衔接边界 (>= 24 PWM)
+    localparam signed [15:0] FRIC_OFFSET      = 16'sd48;  // 摩擦前馈偏置 (PWM)
+    localparam signed [15:0] FRIC_TRANS_BIAS  = 16'sd24;  // 过渡段平滑偏置: 4 * 8 - 8 = 24
 
-    wire signed [15:0] pwm_linear_x4 = final_pwm_duty <<< 2;
+    wire signed [15:0] pwm_trans_pos = (final_pwm_duty <<< 2) - FRIC_TRANS_BIAS; // 4u - 24
+    wire signed [15:0] pwm_trans_neg = (final_pwm_duty <<< 2) + FRIC_TRANS_BIAS; // 4u + 24
+
     wire signed [15:0] pwm_with_friction =
-        (final_pwm_duty >= FRIC_BOUNDARY)  ? (final_pwm_duty + FRIC_OFFSET) :
-        ((final_pwm_duty <= -FRIC_BOUNDARY) ? (final_pwm_duty - FRIC_OFFSET) : pwm_linear_x4);
+        (final_pwm_duty > FRIC_ACTIVE_BOUND)   ? (final_pwm_duty + FRIC_OFFSET) :
+        ((final_pwm_duty < -FRIC_ACTIVE_BOUND) ? (final_pwm_duty - FRIC_OFFSET) :
+        ((final_pwm_duty > FRIC_QUIET_BOUND)   ? pwm_trans_pos :
+        ((final_pwm_duty < -FRIC_QUIET_BOUND)  ? pwm_trans_neg : final_pwm_duty)));
 
     wire signed [15:0] pwm_comp_clamped = 
         (pwm_with_friction > 16'sd1000)  ? 16'sd1000 :

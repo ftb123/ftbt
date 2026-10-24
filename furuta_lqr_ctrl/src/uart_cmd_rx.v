@@ -24,13 +24,13 @@ module uart_cmd_rx #(
     parameter integer UART_BAUD   = 115_200,
     // 默认基准控制参数 (实物闭环长稳验证达标最优常数: 保持率与无漂移兼顾)
     parameter signed [17:0] DEF_K1 = -18'sd16500,          // -16.113 V/rad (2026-10-20 实测最优内环刚度)
-    parameter signed [17:0] DEF_K2 = -18'sd800,            // -0.586 V/(rad/s) (实测最优平滑阻尼: 消除测速量化底噪引发的电机抖振)
-    parameter signed [17:0] DEF_K3 = -18'sd2600,           // -2.539 V/rad (2026-10-20 实测: AL 49.5->42.3°)
-    parameter signed [17:0] DEF_K4_MIN = -18'sd4800,       // -4.688 V/(rad/s) (低速强阻尼: 好模态 AL 6~10°, TH 1.1~1.5°)
+    parameter signed [17:0] DEF_K2 = -18'sd850,            // -0.830 V/(rad/s) (实测最优平滑阻尼: 摆杆 TH_rms 达 2.25° 极佳姿态)
+    parameter signed [17:0] DEF_K3 = -18'sd2350,           // -2.295 V/rad (实测最优刚度: 兼顾前冲抑制与后段稳定拉回)
+    parameter signed [17:0] DEF_K4_MIN = -18'sd5200,       // -5.078 V/(rad/s) (微动强阻尼: 加速动能耗散，促进静摩擦锁死)
     parameter signed [17:0] DEF_K4_MAX = -18'sd3200,       // -3.125 V/(rad/s) (高速段回到弱阻尼, 避免捕获瞬态过制动)
     parameter signed [17:0] DEF_K4 = DEF_K4_MIN,           // 兼容原有 DEF_K4 参数名
     parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd857222, // 13.08 rad/s^2 * 65536 (实测平滑起摆冲顶推力)
-    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3200     // 默认垂直绝对零位基准 (实测最优平衡点)
+    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3190     // 默认垂直绝对零位基准 (实测真机自然重心平衡点 3190)
 )(
     input  wire                   clk,
     input  wire                   rst_n,

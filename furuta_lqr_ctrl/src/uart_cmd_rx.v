@@ -4,18 +4,19 @@
 // 功能描述: 硬件高速调试串口指令与参数接收器 (115200 bps, 8-N-1)
 //           支持双模式控制:
 //           1. 单字符即时控制 ('S':启停, 'Z':归零, 'C':标定, 'M':模式, 'R':重置参数)
-//           2. 二进制带校验在线调参协议 (免重新编译，毫秒级原子更新 LQR/起摆增益)
+//           2. 二进制带校验在线调参与轨迹控制协议:
+//              - CMD=0x01: 24 字节原子 PID/LQR 调参帧
+//              - CMD=0x02: 12 字节轨迹控制帧 (目标角度、规划时长、模式选择、前馈使能)
+//              - CMD=0x03: 6 字节零位设定帧
 //
-// 协议帧格式 (23 字节):
-//   [0] 0xAA (同步字 1)
-//   [1] 0x55 (同步字 2)
-//   [2] 0x01 (CMD_SET_PARAMS)
-//   [3..6]   K1 (int32 big-endian, Q10 定点)
-//   [7..10]  K2 (int32 big-endian, Q10 定点)
-//   [11..14] K3 (int32 big-endian, Q10 定点)
-//   [15..18] K4 (int32 big-endian, Q10 定点)
-//   [19..22] KICK_ACC_Q16 (int32 big-endian, Q16 起摆踢摆推力)
-//   [23]     CHECKSUM = (CMD + b0 + ... + b19) & 0xFF
+// 轨迹控制帧格式 (CMD=0x02, 12 字节):
+//   [0..1] 0xAA 0x55 (同步字)
+//   [2]    0x02 (CMD_TRAJ_CTRL)
+//   [3..6] target_alpha_q16 (int32 big-endian, Q12.16 目标角度)
+//   [7..8] duration_ms (uint16 big-endian, 规划时长)
+//   [9]    mode_sel (uint8, 0:0°保持, 1:S曲线定点伺服, 2:0.2Hz正弦跟踪)
+//   [10]   param_flags (uint8, bit0: 前馈使能 ff_enable)
+//   [11]   checksum = (0x02 + byte3 + ... + byte10) & 0xFF
 // =============================================================================
 
 module uart_cmd_rx #(
@@ -45,16 +46,22 @@ module uart_cmd_rx #(
     output reg                    cmd_motor_stop_pulse, // 'E'/'e'/'X'/'x'/'Q'/'q'/'0': 显式急停电机脉冲
     output reg                    cmd_query_params_pulse, // 'P'/'p'/'?': 参数查询与回显脉冲
 
-    // 动态在线调参寄存器输出
+    // 动态在线调参寄存器输出 (CMD=0x01)
     output reg  signed [17:0]     param_k1_18,
     output reg  signed [17:0]     param_k2_18,
     output reg  signed [17:0]     param_k3_18,
-    output reg  signed [17:0]     param_k4_18,         // K4_min (默认 -18'sd800)
+    output reg  signed [17:0]     param_k4_18,         // K4_min (默认 -18'sd4800)
     output reg  signed [17:0]     param_k4_max_18,     // K4_max (默认 -18'sd3200)
     output reg  signed [31:0]     param_kick_acc_q16,
     output reg                    param_updated_pulse, // 参数更新单拍脉冲
 
-    // 零位在线微调与设定寄存器接口
+    // 轨迹在线控制接口 (拓展要求 1 & 2 & 3, CMD=0x02 12字节帧)
+    output reg  signed [31:0]     param_target_alpha_q16,
+    output reg  [1:0]             param_traj_mode,
+    output reg                    param_ff_en,
+    output reg                    cmd_traj_target_pulse,
+
+    // 零位在线微调与设定寄存器接口 (CMD=0x03)
     output reg  [11:0]            param_zero_offset_12,
     output reg                    param_zero_updated_pulse,
     input  wire [11:0]            hw_calib_zero_in,    // 外部按键/自动标定锁存的新零位同步输入
@@ -206,6 +213,10 @@ module uart_cmd_rx #(
             param_k4_max_18          <= DEF_K4_MAX;
             param_kick_acc_q16       <= DEF_KICK_ACC_Q16;
             param_updated_pulse      <= 1'b0;
+            param_target_alpha_q16   <= 32'sd0;
+            param_traj_mode          <= 2'b00;
+            param_ff_en              <= 1'b1;
+            cmd_traj_target_pulse    <= 1'b0;
             param_zero_offset_12     <= DEF_ZERO_OFFSET;
             param_zero_updated_pulse <= 1'b0;
             pkt_state                <= PKT_IDLE;
@@ -228,6 +239,7 @@ module uart_cmd_rx #(
             cmd_motor_stop_pulse     <= 1'b0;
             cmd_query_params_pulse   <= 1'b0;
             param_updated_pulse      <= 1'b0;
+            cmd_traj_target_pulse    <= 1'b0;
             param_zero_updated_pulse <= 1'b0;
 
             // 硬件按键/自动标定触发时，同步更新内部零位寄存器
@@ -314,11 +326,14 @@ module uart_cmd_rx #(
                             param_k4_18              <= DEF_K4_MIN;
                             param_k4_max_18          <= DEF_K4_MAX;
                             param_kick_acc_q16       <= DEF_KICK_ACC_Q16;
+                            param_target_alpha_q16   <= 32'sd0;
+                            param_traj_mode          <= 2'b00;
+                            param_ff_en              <= 1'b1;
                             param_zero_offset_12     <= DEF_ZERO_OFFSET;
                             param_zero_updated_pulse <= 1'b1;
                             cmd_reset_pulse          <= 1'b1;
                         end else if (rx_byte == 8'hAA) begin
-                            // 2. 检测到二进制调参帧同步字 1
+                            // 2. 检测到二进制调参/控制帧同步字 1
                             pkt_state <= PKT_SYNC2;
                         end
                     end
@@ -331,15 +346,20 @@ module uart_cmd_rx #(
                     end
 
                     PKT_CMD: begin
-                        if (rx_byte == 8'h01) begin // CMD_SET_PARAMS (0x01)
+                        if (rx_byte == 8'h01) begin // CMD_SET_PARAMS (0x01) - 24 字节调参帧
                             pkt_cmd   <= 8'h01;
                             byte_idx  <= 5'd0;
                             chk_sum   <= 8'h01;
                             pkt_state <= PKT_DATA;
-                        end else if (rx_byte == 8'h02) begin // CMD_SET_ZERO (0x02)
+                        end else if (rx_byte == 8'h02) begin // CMD_SET_ZERO (0x02) - 6 字节零位设定帧 (向后兼容)
                             pkt_cmd   <= 8'h02;
                             byte_idx  <= 5'd0;
                             chk_sum   <= 8'h02;
+                            pkt_state <= PKT_DATA;
+                        end else if (rx_byte == 8'h04) begin // CMD_TRAJ_CTRL (0x04) - 12 字节轨迹控制帧
+                            pkt_cmd   <= 8'h04;
+                            byte_idx  <= 5'd0;
+                            chk_sum   <= 8'h04;
                             pkt_state <= PKT_DATA;
                         end else begin
                             pkt_state <= PKT_IDLE;
@@ -351,7 +371,10 @@ module uart_cmd_rx #(
                         chk_sum           <= chk_sum + rx_byte;
 
                         if (pkt_cmd == 8'h02 && byte_idx == 5'd1) begin
-                            // CMD_SET_ZERO: 2 字节载荷结束，等待校验字
+                            // CMD_SET_ZERO (0x02): 2 字节载荷结束，等待校验字
+                            pkt_state <= PKT_CHK;
+                        end else if (pkt_cmd == 8'h04 && byte_idx == 5'd7) begin
+                            // CMD_TRAJ_CTRL (0x04): 8 字节载荷结束，等待校验字
                             pkt_state <= PKT_CHK;
                         end else if (pkt_cmd == 8'h01) begin
                             if (byte_idx == 5'd19) begin
@@ -394,9 +417,15 @@ module uart_cmd_rx #(
                                 param_kick_acc_q16  <= full_kick;
                                 param_updated_pulse <= 1'b1;
                             end else if (pkt_cmd == 8'h02) begin
-                                // 校验通过，原子装载 12 位零位参数
+                                // 6 字节零位参数帧校验通过，原子装载 12 位零位参数 (向后兼容)
                                 param_zero_offset_12     <= {pkt_buf[0][3:0], pkt_buf[1]};
                                 param_zero_updated_pulse <= 1'b1;
+                            end else if (pkt_cmd == 8'h04) begin
+                                // 12 字节轨迹控制帧校验通过，原子装载目标角与模式
+                                param_target_alpha_q16 <= {pkt_buf[0], pkt_buf[1], pkt_buf[2], pkt_buf[3]};
+                                param_traj_mode        <= pkt_buf[6][1:0];
+                                param_ff_en            <= pkt_buf[7][0];
+                                cmd_traj_target_pulse  <= 1'b1;
                             end
                         end
                         legacy_20_candidate <= 1'b0;

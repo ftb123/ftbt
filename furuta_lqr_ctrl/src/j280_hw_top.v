@@ -181,6 +181,11 @@ module j280_hw_top #(
     wire        param_updated_pulse;
     wire [11:0] param_zero_offset_12;
     wire        param_zero_updated_pulse;
+    // 轨迹在线控制接口连线 (CMD=0x02)
+    wire signed [31:0] param_target_alpha_q16;
+    wire [1:0]         param_traj_mode;
+    wire               param_ff_en;
+    wire               cmd_traj_target_pulse;
 
     localparam [11:0] DEF_ZERO_OFFSET = 12'd3200; // 实物真机绝对垂直倒立平衡点 (实测最优平衡点 3200)
 
@@ -215,6 +220,10 @@ module j280_hw_top #(
         .param_k4_max_18         (param_k4_max_18),
         .param_kick_acc_q16      (param_kick_acc_q16),
         .param_updated_pulse     (param_updated_pulse),
+        .param_target_alpha_q16  (param_target_alpha_q16),
+        .param_traj_mode         (param_traj_mode),
+        .param_ff_en             (param_ff_en),
+        .cmd_traj_target_pulse   (cmd_traj_target_pulse),
         .param_zero_offset_12    (param_zero_offset_12),
         .param_zero_updated_pulse(param_zero_updated_pulse),
         .hw_calib_zero_in        (sw3_calib_val),
@@ -282,12 +291,41 @@ module j280_hw_top #(
         end
     end
 
-    // SW4 轨迹模式轮换 (0 -> 1 -> 2 -> 3 -> 0)
+    // SW4 轨迹模式轮换 (0 -> 1 -> 2 -> 3 -> 0) 与串口轨迹控制接口 (CMD=0x02)
+    reg signed [31:0] active_target_alpha_q16;
+    reg               active_target_trig;
+
+    localparam signed [31:0] TARGET_POS_45DEG_Q16 = 32'sd51472;  // +45° (0.785398 rad * 65536)
+    localparam signed [31:0] TARGET_NEG_45DEG_Q16 = -32'sd51472; // -45°
+
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
-            traj_mode <= 2'b00;
-        end else if (sw4_trigger) begin
-            traj_mode <= traj_mode + 1'b1;
+            traj_mode               <= 2'b00;
+            active_target_alpha_q16 <= 32'sd0;
+            active_target_trig      <= 1'b0;
+        end else begin
+            active_target_trig <= 1'b0;
+            if (cmd_traj_target_pulse) begin
+                // 1. 串口下发轨迹控制帧 (CMD=0x02): 更新目标角与模式
+                active_target_alpha_q16 <= param_target_alpha_q16;
+                active_target_trig      <= 1'b1;
+                case (param_traj_mode)
+                    2'b00:   traj_mode <= 2'd0; // Mode 0 (0° 定点保持)
+                    2'b01:   traj_mode <= 2'd1; // Mode 1 (S 曲线定点伺服)
+                    2'b10:   traj_mode <= 2'd3; // Mode 2 (0.2Hz 正弦跟踪, 映射至顶层 traj_mode=3)
+                    default: traj_mode <= 2'd0;
+                endcase
+            end else if (sw4_trigger) begin
+                // 2. 板载按键 SW4 快捷模式轮换 (Mode 0 -> Mode 1 +45° -> Mode 1 -45° -> Mode 2 正弦 -> Mode 0)
+                traj_mode          <= traj_mode + 1'b1;
+                active_target_trig <= 1'b1;
+                case (traj_mode + 1'b1)
+                    2'd0:    active_target_alpha_q16 <= 32'sd0;
+                    2'd1:    active_target_alpha_q16 <= TARGET_POS_45DEG_Q16; // +45°
+                    2'd2:    active_target_alpha_q16 <= TARGET_NEG_45DEG_Q16; // -45°
+                    default: active_target_alpha_q16 <= 32'sd0;                 // 0.2Hz 正弦跟踪基准
+                endcase
+            end
         end
     end
 
@@ -358,18 +396,27 @@ module j280_hw_top #(
     wire signed [31:0] dalpha_ref_q16;
     wire               traj_sync_pulse;
 
+    wire signed [15:0] pwm_ff_duty;
+
+    // 模式映射: traj_mode=0 -> 2'b00; traj_mode=1/2 -> 2'b01; traj_mode=3 -> 2'b10
+    wire [1:0] traj_gen_mode_sel = (traj_mode == 2'd3) ? 2'b10 :
+                                  ((traj_mode != 2'd0) ? 2'b01 : 2'b00);
+
     traj_gen #(
         .CLK_FREQ_HZ(50_000_000),
         .UPDATE_HZ  (1000)
     ) u_traj_gen (
-        .clk            (clk_50m),
-        .rst_n          (rst_n),
-        .calc_en        (sample_done),
-        .sync_phase     (traj_sync_pulse),    // 平衡切入瞬间复位正弦相位并锁存捕获角
-        .mode_sel       (traj_mode),
-        .alpha_catch_q16(alpha_rad_q16),      // 捕获时刻当前实际转臂角度
-        .alpha_ref_q16  (alpha_ref_q16),
-        .dalpha_ref_q16 (dalpha_ref_q16)
+        .clk             (clk_50m),
+        .rst_n           (rst_n),
+        .calc_en         (sample_done),
+        .sync_phase      (traj_sync_pulse),    // 平衡切入瞬间复位正弦相位并锁存捕获角
+        .mode_sel        (traj_gen_mode_sel),
+        .alpha_catch_q16 (alpha_rad_q16),      // 捕获时刻当前实际转臂角度
+        .target_alpha_q16(active_target_alpha_q16),
+        .target_trig     (active_target_trig),
+        .alpha_ref_q16   (alpha_ref_q16),
+        .dalpha_ref_q16  (dalpha_ref_q16),
+        .pwm_ff_duty     (pwm_ff_duty)
     );
 
     // 状态误差解算 (引入轨迹位置与速度前馈偏差)
@@ -666,6 +713,24 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
+    // 12b. 动力学前馈 1 拍流水打拍寄存器 (切断长组合路径, 确保 50MHz 时序收敛)
+    // -------------------------------------------------------------------------
+    reg signed [15:0] pwm_ff_p1;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            pwm_ff_p1 <= 16'sd0;
+        else
+            pwm_ff_p1 <= pwm_ff_duty;
+    end
+
+    // LQI 输出与动力学前馈叠加 (严格有符号符号位拓展与 ±1000 饱和钳位)
+    wire signed [16:0] lqr_duty_ext   = lqr_pwm_duty;
+    wire signed [16:0] pwm_ff_ext     = param_ff_en ? pwm_ff_p1 : 16'sd0;
+    wire signed [16:0] lqr_pwm_sum_raw = lqr_duty_ext + pwm_ff_ext;
+    wire signed [15:0] lqr_pwm_sum    = (lqr_pwm_sum_raw > 17'sd1000)  ? 16'sd1000 :
+                                        ((lqr_pwm_sum_raw < -17'sd1000) ? -16'sd1000 : lqr_pwm_sum_raw[15:0]);
+
+    // -------------------------------------------------------------------------
     // 13. 例化: 四态主控制状态机 (P1 / F5 / F6 / F8)
     // -------------------------------------------------------------------------
     ctrl_fsm u_ctrl_fsm (
@@ -678,7 +743,7 @@ module j280_hw_top #(
         .theta_err_q16       (theta_err_q16),
         .dtheta_q16          (dtheta_q16),
         .pwm_swing_duty      (swing_pwm_duty),
-        .pwm_lqr_duty        (lqr_pwm_duty),
+        .pwm_lqr_duty        (lqr_pwm_sum),
         .lqr_calc_done       (lqr_calc_done),
         .swing_calc_done     (swing_calc_done),
         .current_state       (fsm_state),

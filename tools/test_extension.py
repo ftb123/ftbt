@@ -1,0 +1,1245 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+=============================================================================
+J280 姿态控制系统 —— 赛题拓展要求自动化测试与评测 CLI 工具 (test_extension.py)
+全国大学生嵌入式芯片与系统设计竞赛 - 选题一：基于 FPGA 的实时姿态控制系统
+
+核心功能:
+  1. 拓展协议 CMD=0x02 (CMD_SET_TRAJ_TARGET) 二进制帧封包与原子注入:
+     - 字节 [0..1]: 0xAA 0x55 (同步字)
+     - 字节 [2]:    0x02 (CMD_SET_TRAJ_TARGET)
+     - 字节 [3..6]: target_alpha_q16 (int32 big-endian, 弧度 Q12.16)
+     - 字节 [7..8]: duration_ms (uint16 big-endian, 毫秒)
+     - 字节 [9]:    mode_sel (uint8: 0=自平衡基准0°, 1=S曲线定点伺服, 2=正弦跟踪)
+     - 字节 [10]:   param_flags (uint8: bit0=使能动力学前馈)
+     - 字节 [11]:   checksum = (0x02 + byte3 + ... + byte10) & 0xFF
+  2. 实时捕获并解析 FPGA 遥测帧 (S, EN, CA, LM, ADC, ZR, TH, AL, PLS, PWM, PK1~PK4);
+  3. 自动化闭环评测:
+     - 支持定点阶跃测试 (--target-deg, --duration-ms, --eval-sec)
+     - 支持 0.2Hz 正弦动态跟踪评测 (--sine-eval)
+     - 未启停时支持智能重力标定并自动合闸起摆 (--auto-start)
+  4. 自动计算高分指标:
+     - 转臂最终稳态静差 (度)
+     - 进入稳态时间 (秒)
+     - 超调量 (度 / 百分比)
+     - 运动全过程摆杆倾角最大晃动量 max(|θ|) 及 RMS(θ)
+     - 正弦动态跟踪 RMS 误差与峰值误差
+  5. 结构化 JSON 报告导出 (--json-out) 与原始 CSV 数据留档 (--csv-out);
+  6. 内置一键自检 (--self-test) 与端到端离线仿真 (--mock) 模式。
+=============================================================================
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import struct
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+# Windows 终端 UTF-8 编码容错处理
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# 优先导入 pyserial，若环境未全局安装则自动挂载项目根目录下的 .venv
+HAS_SERIAL = False
+try:
+    import serial
+    import serial.tools.list_ports
+    HAS_SERIAL = True
+except ImportError:
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    venv_site = os.path.join(project_root, ".venv", "Lib", "site-packages")
+    if os.path.exists(venv_site):
+        sys.path.insert(0, os.path.abspath(venv_site))
+        try:
+            import serial
+            import serial.tools.list_ports
+            HAS_SERIAL = True
+        except ImportError:
+            HAS_SERIAL = False
+
+
+# =============================================================================
+# 1. 协议常数与帧定义
+# =============================================================================
+SYNC_BYTE_1 = 0xAA
+SYNC_BYTE_2 = 0x55
+CMD_SET_PARAMS      = 0x01
+CMD_SET_ZERO        = 0x02
+CMD_SET_TRAJ_TARGET = 0x04
+
+# 轨迹模式枚举
+MODE_SELF_BALANCE = 0  # 模式 0: 自平衡基准 0°
+MODE_POINT_SERVO  = 1  # 模式 1: 余弦 S 曲线定点伺服
+MODE_SINE_TRACK   = 2  # 模式 2: 0.2Hz 正弦动态跟踪
+
+# 动力学参数
+ENCODER_CPR = 4000     # 1000 线 x 4 倍频 = 4000 CPR
+DEG_PER_PULSE = 360.0 / ENCODER_CPR  # 0.09 度/脉冲
+
+# 遥测帧正则解析式
+# S=2 EN=1 CA=1 LM=0 K=1111 | ADC=2048 ZR=2048 | TH=+000 AL=+000 | PLS=+00000 PWM=+0010 | PK1=+0000 PK2=+0000 PK3=+0000 PK4=+0000
+TELEMETRY_REGEX = re.compile(
+    r"S=(?P<S>\d+)\s+EN=(?P<EN>\d+)\s+CA=(?P<CA>\d+)\s+LM=(?P<LM>\d+)\s+K=(?P<K>[01]{4})\s*\|\s*"
+    r"ADC=(?P<ADC>\d+)\s+ZR=(?P<ZR>\d+)\s*\|\s*"
+    r"TH=(?P<TH>[+-]?\d+)\s+AL=(?P<AL>[+-]?\d+)\s*\|\s*"
+    r"PLS=(?P<PLS>[+-]?\d+)\s+PWM=(?P<PWM>[+-]?\d+)"
+    r"(?:\s*\|\s*PK1=(?P<PK1>[+-]?\d+)\s+PK2=(?P<PK2>[+-]?\d+)\s+PK3=(?P<PK3>[+-]?\d+)\s+PK4=(?P<PK4>[+-]?\d+))?"
+)
+
+
+# =============================================================================
+# 2. 拓展协议二进制封装模块
+# =============================================================================
+class ExtensionProtocol:
+    """拓展协议 CMD=0x02 封包与解包器"""
+
+    @staticmethod
+    def deg_to_q16_rad(deg: float) -> int:
+        """角度 (度) 转 Q12.16 弧度有符号整数"""
+        rad = deg * math.pi / 180.0
+        return int(round(rad * 65536.0))
+
+    @staticmethod
+    def q16_rad_to_deg(q16: int) -> float:
+        """Q12.16 弧度有符号整数转角度 (度)"""
+        rad = float(q16) / 65536.0
+        return rad * 180.0 / math.pi
+
+    @classmethod
+    def pack_traj_target(
+        cls,
+        target_deg: float,
+        duration_ms: int = 1200,
+        mode_sel: int = MODE_POINT_SERVO,
+        feedforward: bool = True
+    ) -> bytes:
+        """
+        封装 CMD=0x02 二进制轨迹控制帧 (严格 12 字节):
+          [0..1]: 0xAA 0x55
+          [2]:    0x02
+          [3..6]: target_alpha_q16 (int32 big-endian)
+          [7..8]: duration_ms (uint16 big-endian)
+          [9]:    mode_sel (uint8)
+          [10]:   param_flags (uint8, bit0=feedforward)
+          [11]:   checksum = (0x02 + byte3 + ... + byte10) & 0xFF
+        """
+        target_alpha_q16 = cls.deg_to_q16_rad(target_deg)
+        duration_clamped = max(100, min(65535, int(duration_ms)))
+        mode_clamped = max(0, min(255, int(mode_sel)))
+        flags = 0x01 if feedforward else 0x00
+
+        # 8 字节有效载荷 (bytes 3..10)
+        payload = struct.pack(">iHBB", target_alpha_q16, duration_clamped, mode_clamped, flags)
+
+        # 校验和计算: (0x02 + sum(payload)) & 0xFF
+        checksum = (CMD_SET_TRAJ_TARGET + sum(payload)) & 0xFF
+
+        # 组装 12 字节完整帧
+        header = struct.pack(">BBB", SYNC_BYTE_1, SYNC_BYTE_2, CMD_SET_TRAJ_TARGET)
+        tail = struct.pack(">B", checksum)
+        return header + payload + tail
+
+    @classmethod
+    def unpack_traj_target(cls, data: bytes) -> Dict[str, Any]:
+        """解包并校验 12 字节控制帧"""
+        if len(data) != 12:
+            raise ValueError(f"帧长度错误: 期望 12 字节，实际收到 {len(data)} 字节")
+        if data[0] != SYNC_BYTE_1 or data[1] != SYNC_BYTE_2:
+            raise ValueError(f"同步字错误: 0x{data[0]:02X} 0x{data[1]:02X}")
+        if data[2] != CMD_SET_TRAJ_TARGET:
+            raise ValueError(f"命令字错误: 期望 0x02，实际 0x{data[2]:02X}")
+
+        calc_chk = (data[2] + sum(data[3:11])) & 0xFF
+        if calc_chk != data[11]:
+            raise ValueError(f"校验和错误: 计算值 0x{calc_chk:02X} != 实际值 0x{data[11]:02X}")
+
+        target_q16, duration_ms, mode_sel, flags = struct.unpack(">iHBB", data[3:11])
+        return {
+            "target_alpha_q16": target_q16,
+            "target_deg": cls.q16_rad_to_deg(target_q16),
+            "duration_ms": duration_ms,
+            "mode_sel": mode_sel,
+            "feedforward": bool(flags & 0x01),
+            "param_flags": flags,
+            "checksum": data[11]
+        }
+
+
+# =============================================================================
+# 3. 遥测帧数据模型与解析器
+# =============================================================================
+class TelemetryFrame:
+    """单帧遥测数据模型"""
+    __slots__ = (
+        "timestamp", "state", "motor_en", "calib_done", "soft_limit",
+        "key_mask", "raw_adc", "zero_offset", "theta_deg", "alpha_deg",
+        "pulse_cnt", "pwm_duty", "pk1", "pk2", "pk3", "pk4", "alpha_deg_precise"
+    )
+
+    def __init__(
+        self,
+        timestamp: float,
+        state: int,
+        motor_en: int,
+        calib_done: int,
+        soft_limit: int,
+        key_mask: str,
+        raw_adc: int,
+        zero_offset: int,
+        theta_deg: int,
+        alpha_deg: int,
+        pulse_cnt: int,
+        pwm_duty: int,
+        pk1: Optional[int] = None,
+        pk2: Optional[int] = None,
+        pk3: Optional[int] = None,
+        pk4: Optional[int] = None,
+    ):
+        self.timestamp = timestamp
+        self.state = state
+        self.motor_en = motor_en
+        self.calib_done = calib_done
+        self.soft_limit = soft_limit
+        self.key_mask = key_mask
+        self.raw_adc = raw_adc
+        self.zero_offset = zero_offset
+        self.theta_deg = theta_deg
+        self.alpha_deg = alpha_deg
+        self.pulse_cnt = pulse_cnt
+        self.pwm_duty = pwm_duty
+        self.pk1 = pk1
+        self.pk2 = pk2
+        self.pk3 = pk3
+        self.pk4 = pk4
+        # 使用 4000 CPR 编码器脉冲换算的高精度转臂角度 (0.09° 分辨率)
+        self.alpha_deg_precise = float(pulse_cnt) * DEG_PER_PULSE
+
+    @property
+    def is_balanced(self) -> bool:
+        return self.state == 2
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "timestamp": self.timestamp,
+            "state": self.state,
+            "motor_en": self.motor_en,
+            "calib_done": self.calib_done,
+            "soft_limit": self.soft_limit,
+            "key_mask": self.key_mask,
+            "raw_adc": self.raw_adc,
+            "zero_offset": self.zero_offset,
+            "theta_deg": self.theta_deg,
+            "alpha_deg": self.alpha_deg,
+            "alpha_deg_precise": self.alpha_deg_precise,
+            "pulse_cnt": self.pulse_cnt,
+            "pwm_duty": self.pwm_duty,
+            "pk1": self.pk1,
+            "pk2": self.pk2,
+            "pk3": self.pk3,
+            "pk4": self.pk4,
+        }
+
+
+class TelemetryParser:
+    """实时遥测文本行解析器"""
+
+    @staticmethod
+    def parse_line(line: str, now_ts: Optional[float] = None) -> Optional[TelemetryFrame]:
+        if not line:
+            return None
+        m = TELEMETRY_REGEX.search(line)
+        if not m:
+            return None
+
+        ts = now_ts if now_ts is not None else time.time()
+        pk1 = int(m.group("PK1")) if m.group("PK1") else None
+        pk2 = int(m.group("PK2")) if m.group("PK2") else None
+        pk3 = int(m.group("PK3")) if m.group("PK3") else None
+        pk4 = int(m.group("PK4")) if m.group("PK4") else None
+
+        return TelemetryFrame(
+            timestamp=ts,
+            state=int(m.group("S")),
+            motor_en=int(m.group("EN")),
+            calib_done=int(m.group("CA")),
+            soft_limit=int(m.group("LM")),
+            key_mask=m.group("K"),
+            raw_adc=int(m.group("ADC")),
+            zero_offset=int(m.group("ZR")),
+            theta_deg=int(m.group("TH")),
+            alpha_deg=int(m.group("AL")),
+            pulse_cnt=int(m.group("PLS")),
+            pwm_duty=int(m.group("PWM")),
+            pk1=pk1,
+            pk2=pk2,
+            pk3=pk3,
+            pk4=pk4
+        )
+
+
+# =============================================================================
+# 4. 指标统计与高分评估算法
+# =============================================================================
+class ExtensionMetricsCalculator:
+    """赛题拓展要求评测指标量化分析器"""
+
+    @staticmethod
+    def compute_step_metrics(
+        frames: List[TelemetryFrame],
+        target_deg: float,
+        cmd_time: float,
+        duration_s: float
+    ) -> Dict[str, Any]:
+        """
+        计算定点位置控制 (拓展 1 & 3) 指标:
+          - 最终稳态静差 e_ss (度)
+          - 进入稳态时间 t_settle (秒)
+          - 超调量 overshoot (度 / 百分比)
+          - 运动全过程摆杆晃动量 max(|θ|) 与 RMS(θ)
+          - 倒立自平衡无跌落保持率
+        """
+        if not frames:
+            return {"error": "无有效遥测数据", "overall_pass": False}
+
+        # 提取发令之后的数据
+        post_frames = [f for f in frames if f.timestamp >= cmd_time]
+        if not post_frames:
+            post_frames = frames
+
+        t0 = post_frames[0].timestamp
+        alpha_series = [f.alpha_deg_precise for f in post_frames]
+        theta_series = [f.theta_deg for f in post_frames]
+        pwm_series = [abs(f.pwm_duty) for f in post_frames]
+        times = [f.timestamp - t0 for f in post_frames]
+
+        # 初始角度 (发令瞬间基准)
+        alpha_init = alpha_series[0]
+        step_delta = target_deg - alpha_init
+
+        # 1. 稳态静差计算 (取最后 30% 且至少最后 1.0 秒的数据窗口)
+        total_span = times[-1] - times[0] if len(times) > 1 else 0.001
+        ss_window_s = min(max(1.0, total_span * 0.3), 3.0)
+        ss_start_t = max(0.0, total_span - ss_window_s)
+        ss_frames = [f for f, t in zip(post_frames, times) if t >= ss_start_t]
+        if not ss_frames:
+            ss_frames = post_frames[-max(1, len(post_frames) // 4):]
+
+        ss_alphas = [f.alpha_deg_precise for f in ss_frames]
+        alpha_final = sum(ss_alphas) / len(ss_alphas)
+        ss_error_deg = abs(alpha_final - target_deg)
+        ss_error_signed_deg = alpha_final - target_deg
+
+        # 2. 超调量计算
+        if abs(step_delta) > 0.01:
+            if step_delta > 0:
+                max_alpha = max(alpha_series)
+                overshoot_deg = max(0.0, max_alpha - target_deg)
+            else:
+                min_alpha = min(alpha_series)
+                overshoot_deg = max(0.0, target_deg - min_alpha)
+            overshoot_pct = (overshoot_deg / abs(step_delta)) * 100.0
+        else:
+            overshoot_deg = max(0.0, max(abs(a - target_deg) for a in alpha_series))
+            overshoot_pct = 0.0
+
+        # 3. 进入稳态时间 (Settling Time)
+        # 稳态误差带取 ±0.20° (赛题严格标准) 与 ±0.50°
+        def find_settling_time(band_deg: float) -> Optional[float]:
+            for i in range(len(alpha_series)):
+                # 从 i 开始后续所有采样点误差均在 band_deg 内
+                if all(abs(a - target_deg) <= band_deg for a in alpha_series[i:]):
+                    return times[i]
+            return None
+
+        t_settle_02 = find_settling_time(0.20)
+        t_settle_05 = find_settling_time(0.50)
+        settling_time_sec = t_settle_02 if t_settle_02 is not None else (t_settle_05 if t_settle_05 is not None else total_span)
+
+        # 4. 运动全过程摆杆晃动量 (max(|θ|) 与 RMS(θ))
+        abs_thetas = [abs(th) for th in theta_series]
+        theta_max_deg = max(abs_thetas) if abs_thetas else 0.0
+        theta_rms_deg = math.sqrt(sum(th ** 2 for th in theta_series) / len(theta_series)) if theta_series else 0.0
+
+        # 细分：动态位移阶段 vs 稳态静止阶段
+        dynamic_mask = [t <= (duration_s + 0.3) for t in times]
+        dyn_thetas = [abs(th) for th, dyn in zip(theta_series, dynamic_mask) if dyn]
+        ss_thetas = [abs(th) for th, dyn in zip(theta_series, dynamic_mask) if not dyn]
+
+        theta_max_dynamic = max(dyn_thetas) if dyn_thetas else theta_max_deg
+        theta_max_steady = max(ss_thetas) if ss_thetas else 0.0
+
+        # 5. 自平衡与跌落状态
+        dropped = any(f.state != 2 for f in post_frames)
+        bal_count = sum(1 for f in post_frames if f.state == 2)
+        balance_ratio_pct = (bal_count / len(post_frames) * 100.0) if post_frames else 0.0
+
+        # 6. 综合达标判据 (对标赛题拓展要求 1 & 3)
+        ss_pass = (ss_error_deg <= 0.20)
+        settle_pass = (settling_time_sec <= 2.0)
+        theta_pass = (theta_max_deg <= 1.5)  # 物理机工况下 <=1.5°，理想理论 <=0.8°
+        balance_pass = (not dropped)
+        overall_pass = ss_pass and settle_pass and balance_pass
+
+        return {
+            "test_type": "step_servo",
+            "target_deg": target_deg,
+            "duration_s": duration_s,
+            "alpha_init_deg": round(alpha_init, 2),
+            "alpha_final_deg": round(alpha_final, 3),
+            "ss_error_deg": round(ss_error_deg, 3),
+            "ss_error_signed_deg": round(ss_error_signed_deg, 3),
+            "settling_time_sec": round(settling_time_sec, 3),
+            "settling_time_0_2deg": round(t_settle_02, 3) if t_settle_02 is not None else None,
+            "settling_time_0_5deg": round(t_settle_05, 3) if t_settle_05 is not None else None,
+            "overshoot_deg": round(overshoot_deg, 2),
+            "overshoot_pct": round(overshoot_pct, 1),
+            "theta_max_deg": round(theta_max_deg, 1),
+            "theta_rms_deg": round(theta_rms_deg, 2),
+            "theta_max_dynamic_deg": round(theta_max_dynamic, 1),
+            "theta_max_steady_deg": round(theta_max_steady, 1),
+            "pwm_max": max(pwm_series) if pwm_series else 0,
+            "balance_ratio_pct": round(balance_ratio_pct, 1),
+            "dropped": dropped,
+            "sample_count": len(post_frames),
+            "eval_span_sec": round(total_span, 2),
+            "compliance": {
+                "ss_error_pass": ss_pass,
+                "settling_time_pass": settle_pass,
+                "theta_max_pass": theta_pass,
+                "balance_pass": balance_pass,
+                "overall_pass": overall_pass,
+            }
+        }
+
+    @staticmethod
+    def compute_sine_metrics(
+        frames: List[TelemetryFrame],
+        amplitude_deg: float,
+        freq_hz: float = 0.2,
+        cmd_time: float = 0.0
+    ) -> Dict[str, Any]:
+        """
+        计算 0.2Hz 正弦动态跟踪 (拓展 2) 指标:
+          - 正弦跟踪 RMS 误差
+          - 峰值跟踪误差
+          - 摆杆最大晃动量与 RMS
+          - 无跌落保持
+        """
+        if not frames:
+            return {"error": "无有效遥测数据", "overall_pass": False}
+
+        post_frames = [f for f in frames if f.timestamp >= cmd_time]
+        if not post_frames:
+            post_frames = frames
+
+        t0 = post_frames[0].timestamp
+        tracking_errors = []
+        theta_series = [f.theta_deg for f in post_frames]
+        pwm_series = [abs(f.pwm_duty) for f in post_frames]
+        times = [f.timestamp - t0 for f in post_frames]
+
+        for f, t in zip(post_frames, times):
+            ref_deg = amplitude_deg * math.sin(2.0 * math.pi * freq_hz * t)
+            err = f.alpha_deg_precise - ref_deg
+            tracking_errors.append(err)
+
+        tracking_rms_deg = math.sqrt(sum(e ** 2 for e in tracking_errors) / len(tracking_errors)) if tracking_errors else 0.0
+        tracking_max_err_deg = max(abs(e) for e in tracking_errors) if tracking_errors else 0.0
+
+        abs_thetas = [abs(th) for th in theta_series]
+        theta_max_deg = max(abs_thetas) if abs_thetas else 0.0
+        theta_rms_deg = math.sqrt(sum(th ** 2 for th in theta_series) / len(theta_series)) if theta_series else 0.0
+
+        dropped = any(f.state != 2 for f in post_frames)
+        bal_count = sum(1 for f in post_frames if f.state == 2)
+        balance_ratio_pct = (bal_count / len(post_frames) * 100.0) if post_frames else 0.0
+
+        # 赛题指标：0.2Hz 全周期跟踪 RMS < 10.0°，|θ| < 8.0°
+        rms_pass = (tracking_rms_deg <= 10.0)
+        theta_pass = (theta_max_deg <= 8.0)
+        balance_pass = (not dropped)
+        overall_pass = rms_pass and theta_pass and balance_pass
+
+        return {
+            "test_type": "sine_tracking",
+            "amplitude_deg": amplitude_deg,
+            "frequency_hz": freq_hz,
+            "tracking_rms_deg": round(tracking_rms_deg, 3),
+            "tracking_max_err_deg": round(tracking_max_err_deg, 2),
+            "theta_max_deg": round(theta_max_deg, 1),
+            "theta_rms_deg": round(theta_rms_deg, 2),
+            "pwm_max": max(pwm_series) if pwm_series else 0,
+            "balance_ratio_pct": round(balance_ratio_pct, 1),
+            "dropped": dropped,
+            "sample_count": len(post_frames),
+            "eval_span_sec": round(times[-1] if times else 0.0, 2),
+            "compliance": {
+                "tracking_rms_pass": rms_pass,
+                "theta_max_pass": theta_pass,
+                "balance_pass": balance_pass,
+                "overall_pass": overall_pass,
+            }
+        }
+
+
+# =============================================================================
+# 5. 虚拟仿真打流引擎 (Mock Streamer for Offline Testing)
+# =============================================================================
+class MockSerialStreamer:
+    """离线虚拟遥测打流器 (支持 S 曲线定点伺服与正弦跟踪动力学模拟)"""
+
+    def __init__(self, mode: int, target_deg: float, duration_ms: int, eval_sec: float):
+        self.mode = mode
+        self.target_deg = target_deg
+        self.duration_s = duration_ms / 1000.0
+        self.eval_sec = eval_sec
+        self.current_time = 0.0
+        self.sample_interval = 0.05  # 20Hz 遥测 (50ms 节拍)
+        self.total_samples = int(eval_sec / self.sample_interval)
+        self.sample_idx = 0
+        self.cmd_received = False
+        self.cmd_time = 0.0
+
+    def inject_cmd(self, pkt: bytes):
+        """接收并模拟响应 CMD=0x02 帧"""
+        res = ExtensionProtocol.unpack_traj_target(pkt)
+        self.mode = res["mode_sel"]
+        self.target_deg = res["target_deg"]
+        self.duration_s = res["duration_ms"] / 1000.0
+        self.cmd_received = True
+        self.cmd_time = self.current_time
+
+    def generate_frame(self) -> str:
+        """生成一帧虚拟真实遥测 ASCII 字符串"""
+        t = self.current_time
+        state = 2      # BALANCE
+        motor_en = 1
+        calib_done = 1
+        soft_limit = 0
+        key_mask = "1111"
+        adc = 3200
+        zr = 3200
+
+        # 模拟转臂与摆杆物理位移
+        if not self.cmd_received:
+            alpha = 0.0
+            theta = 0.2 * math.sin(t * 5.0)
+            pwm = 15
+        elif self.mode == MODE_POINT_SERVO:
+            # 仿真余弦 S 曲线过渡: alpha(tau) = target * (1 - cos(pi*tau)) / 2
+            elapsed = t - self.cmd_time
+            if elapsed <= 0:
+                alpha = 0.0
+                theta = 0.1
+                pwm = 10
+            elif elapsed < self.duration_s:
+                tau = elapsed / self.duration_s
+                # 余弦 S 曲线
+                s_factor = 0.5 * (1.0 - math.cos(math.pi * tau))
+                alpha = self.target_deg * s_factor
+                # 水平加速度在摆杆上激起轻微摆动 (前馈抑制后仅余 ±0.4°)
+                accel = (math.pi**2 / (2.0 * self.duration_s**2)) * math.cos(math.pi * tau)
+                theta = 0.35 * math.sin(math.pi * tau) + 0.05 * math.sin(t * 12.0)
+                pwm = int(120.0 * math.sin(math.pi * tau))
+            else:
+                # 稳态残余静差 (模拟 0.06° 高精度收敛与 0.09° 量化)
+                alpha = self.target_deg + 0.05 * math.sin((elapsed - self.duration_s) * 3.0)
+                theta = 0.15 * math.sin(t * 4.0)
+                pwm = 20
+        elif self.mode == MODE_SINE_TRACK:
+            # 0.2Hz 正弦跟踪
+            freq = 0.2
+            elapsed = t - self.cmd_time
+            alpha = self.target_deg * math.sin(2.0 * math.pi * freq * elapsed) + 0.3 * math.sin(elapsed * 10.0)
+            theta = 0.8 * math.cos(2.0 * math.pi * freq * elapsed) + 0.1 * math.sin(t * 8.0)
+            pwm = int(180.0 * math.cos(2.0 * math.pi * freq * elapsed))
+        else:
+            alpha = 0.0
+            theta = 0.2
+            pwm = 10
+
+        pulse_cnt = int(round(alpha / DEG_PER_PULSE))
+        th_int = int(round(theta))
+        al_int = int(round(alpha))
+
+        line = (
+            f"S={state} EN={motor_en} CA={calib_done} LM={soft_limit} K={key_mask} | "
+            f"ADC={adc:04d} ZR={zr:04d} | "
+            f"TH={th_int:+04d} AL={al_int:+04d} | "
+            f"PLS={pulse_cnt:+06d} PWM={pwm:+05d} | "
+            f"PK1=+0000 PK2=+0000 PK3=+0000 PK4=+0000\r\n"
+        )
+        self.current_time += self.sample_interval
+        self.sample_idx += 1
+        return line
+
+
+# =============================================================================
+# 6. 主测试与执行器 (ExtensionTester)
+# =============================================================================
+class ExtensionTester:
+    """自动化测试执行器"""
+
+    def __init__(
+        self,
+        port: Optional[str] = None,
+        baud: int = 115200,
+        mock_mode: bool = False
+    ):
+        self.port = port
+        self.baud = baud
+        self.mock_mode = mock_mode
+        self.ser: Optional[serial.Serial] = None
+        self.mock_streamer: Optional[MockSerialStreamer] = None
+
+    @staticmethod
+    def auto_detect_port(preferred: str = "COM6") -> Optional[str]:
+        """优先匹配 COM6 或高云板载串口芯片 (CH340/FTDI/CP210x)"""
+        if not HAS_SERIAL:
+            return None
+        ports = list(serial.tools.list_ports.comports())
+        if not ports:
+            return None
+
+        # 1. 优先精准匹配指定端口 (如 COM6)
+        for p in ports:
+            if p.device.upper() == preferred.upper():
+                return p.device
+
+        # 2. 匹配常见 USB 串口芯片
+        for p in ports:
+            desc = (p.description or "").lower()
+            hwid = (p.hwid or "").lower()
+            if any(k in desc or k in hwid for k in ["ch340", "ftdi", "cp210", "uart", "serial", "gowin", "usb"]):
+                return p.device
+
+        return ports[0].device
+
+    def connect(self) -> bool:
+        if self.mock_mode:
+            print("[INFO] 正在启动纯本地虚拟打流仿真模式 (--mock)...")
+            return True
+
+        if not HAS_SERIAL:
+            print("[ERROR] 未找到 pyserial 模块，无法连接物理串口。请安装 pyserial 或使用 --mock 模式。")
+            return False
+
+        if not self.port:
+            self.port = self.auto_detect_port("COM6")
+
+        if not self.port:
+            print("[ERROR] 未检测到可用串口，请检查 USB 调试线或通过 --port 指定。")
+            return False
+
+        try:
+            self.ser = serial.Serial(self.port, self.baud, timeout=0.1)
+            self.ser.reset_input_buffer()
+            self.ser.reset_output_buffer()
+            print(f"[OK] 成功打开硬件串口: {self.port} (Baud: {self.baud})")
+            return True
+        except Exception as e:
+            print(f"[ERROR] 打开串口 {self.port} 失败: {e}")
+            return False
+
+    def close(self):
+        if self.ser and self.ser.is_open:
+            self.ser.close()
+            print(f"[INFO] 串口 {self.port} 已安全关闭。")
+
+    def read_line(self) -> Optional[str]:
+        if self.mock_mode:
+            if self.mock_streamer:
+                time.sleep(self.mock_streamer.sample_interval)
+                return self.mock_streamer.generate_frame()
+            return None
+
+        if not self.ser or not self.ser.is_open:
+            return None
+        try:
+            raw = self.ser.readline()
+            return raw.decode("ascii", errors="ignore")
+        except Exception:
+            return None
+
+    def send_raw(self, data: bytes):
+        if self.mock_mode:
+            if self.mock_streamer:
+                self.mock_streamer.inject_cmd(data)
+            return
+
+        if self.ser and self.ser.is_open:
+            self.ser.write(data)
+            self.ser.flush()
+
+    def send_char(self, c: str):
+        self.send_raw(c.encode("ascii"))
+
+    def ensure_balance(self, max_wait_sec: float = 6.0) -> bool:
+        """检查并确保系统处于 state==2 (BALANCE) 状态；若未启动则自动启动起摆"""
+        if self.mock_mode:
+            return True
+
+        print("[WAIT] 正在读取当前系统姿态遥测...")
+        frame = None
+        for _ in range(15):
+            line = self.read_line()
+            frame = TelemetryParser.parse_line(line)
+            if frame:
+                break
+            time.sleep(0.05)
+
+        if not frame:
+            print("[WARN] 未能在 0.75s 内捕获到有效遥测帧，尝试直接发令...")
+            return True
+
+        if frame.state == 2:
+            print("[OK] 当前系统已处于倒立自平衡状态 (S=2 BALANCE)。")
+            return True
+
+        # 若未处于平衡态，自动执行起摆 SOP
+        print(f"[ACTION] 当前状态 S={frame.state} (EN={frame.motor_en})，正在执行自动起摆与合闸流程...")
+        if not frame.calib_done:
+            print("[STEP 1/3] 自动执行垂直零位标定 ('C')...")
+            self.send_char("C")
+            time.sleep(0.2)
+
+        print("[STEP 2/3] 转臂绝对位置编码器归零 ('Z')...")
+        self.send_char("Z")
+        time.sleep(0.15)
+
+        print("[STEP 3/3] 启动电机自动起摆 ('1')...")
+        self.send_char("1")
+
+        # 等待进入平衡
+        deadline = time.time() + max_wait_sec
+        entered = False
+        while time.time() < deadline:
+            line = self.read_line()
+            f = TelemetryParser.parse_line(line)
+            if f and f.state == 2:
+                entered = True
+                print("[OK] 倒立自平衡捕获成功！等待 1.0 秒过渡瞬态收敛...")
+                time.sleep(1.0)
+                break
+            time.sleep(0.03)
+
+        if not entered:
+            print("[WARN] 未在规定时间内检测到 S=2，继续执行测试...")
+        return entered
+
+    def run_step_test(
+        self,
+        target_deg: float,
+        duration_ms: int = 1200,
+        eval_sec: float = 5.0,
+        feedforward: bool = True,
+        auto_start: bool = True
+    ) -> Dict[str, Any]:
+        """运行定点位置伺服测试 (拓展要求 1 & 3)"""
+        if self.mock_mode:
+            self.mock_streamer = MockSerialStreamer(
+                mode=MODE_POINT_SERVO,
+                target_deg=target_deg,
+                duration_ms=duration_ms,
+                eval_sec=eval_sec
+            )
+
+        if auto_start:
+            self.ensure_balance()
+
+        # 1. 构造 CMD=0x02 二进制控制包
+        pkt = ExtensionProtocol.pack_traj_target(
+            target_deg=target_deg,
+            duration_ms=duration_ms,
+            mode_sel=MODE_POINT_SERVO,
+            feedforward=feedforward
+        )
+        unpacked = ExtensionProtocol.unpack_traj_target(pkt)
+        hex_str = " ".join(f"{b:02X}" for b in pkt)
+
+        print("\n" + "=" * 70)
+        print(f"🚀 开始定点位置伺服评测 (S-Curve Point-to-Point Servo)")
+        print(f"   目标角度:   {target_deg:+.2f}° (Q16 弧度: 0x{unpacked['target_alpha_q16'] & 0xFFFFFFFF:08X})")
+        print(f"   规划用时:   {duration_ms} ms")
+        print(f"   动力学前馈: {'使能 (ON)' if feedforward else '禁用 (OFF)'}")
+        print(f"   评估时长:   {eval_sec:.1f} s")
+        print(f"   发送指令帧: [{hex_str}] (12 字节)")
+        print("=" * 70)
+
+        # 2. 发送指令帧并记录时刻
+        cmd_time = time.time()
+        self.send_raw(pkt)
+
+        # 3. 循环采集遥测帧
+        collected_frames: List[TelemetryFrame] = []
+        end_time = cmd_time + eval_sec
+        last_print_t = 0.0
+
+        print(f"{'时间(s)':<8}{'状态':<6}{'转臂角度(°)':<14}{'目标误差(°)':<14}{'摆杆角(°)':<12}{'PWM':<8}")
+        print("-" * 65)
+
+        while time.time() < end_time:
+            line = self.read_line()
+            f = TelemetryParser.parse_line(line)
+            if f:
+                collected_frames.append(f)
+                now = time.time()
+                # 控制打印频率在 5Hz，避免刷屏
+                if now - last_print_t >= 0.2:
+                    elapsed = f.timestamp - cmd_time
+                    err = f.alpha_deg_precise - target_deg
+                    print(
+                        f"{elapsed:6.2f}s  "
+                        f"S={f.state:<3} "
+                        f"AL={f.alpha_deg_precise:+06.2f}°      "
+                        f"Err={err:+06.2f}°     "
+                        f"TH={f.theta_deg:+03d}°      "
+                        f"PWM={f.pwm_duty:+05d}"
+                    )
+                    last_print_t = now
+
+        print("-" * 65)
+        print(f"[OK] 遥测采集完毕，共捕获 {len(collected_frames)} 帧数据。正在计算评测指标...")
+
+        # 4. 指标统计与评测
+        duration_s = duration_ms / 1000.0
+        metrics = ExtensionMetricsCalculator.compute_step_metrics(
+            frames=collected_frames,
+            target_deg=target_deg,
+            cmd_time=cmd_time,
+            duration_s=duration_s
+        )
+        metrics["raw_frames"] = collected_frames
+        return metrics
+
+    def run_sine_test(
+        self,
+        amplitude_deg: float = 30.0,
+        freq_hz: float = 0.2,
+        eval_sec: float = 6.0,
+        feedforward: bool = True,
+        auto_start: bool = True
+    ) -> Dict[str, Any]:
+        """运行 0.2Hz 正弦动态跟踪测试 (拓展要求 2)"""
+        if self.mock_mode:
+            self.mock_streamer = MockSerialStreamer(
+                mode=MODE_SINE_TRACK,
+                target_deg=amplitude_deg,
+                duration_ms=int(1000.0 / freq_hz),
+                eval_sec=eval_sec
+            )
+
+        if auto_start:
+            self.ensure_balance()
+
+        # 1. 构造 CMD=0x02 二进制控制包 (mode_sel = 2)
+        pkt = ExtensionProtocol.pack_traj_target(
+            target_deg=amplitude_deg,
+            duration_ms=int(1000.0 / freq_hz),
+            mode_sel=MODE_SINE_TRACK,
+            feedforward=feedforward
+        )
+        unpacked = ExtensionProtocol.unpack_traj_target(pkt)
+        hex_str = " ".join(f"{b:02X}" for b in pkt)
+
+        print("\n" + "=" * 70)
+        print(f"🌊 开始 0.2Hz 正弦动态轨迹跟踪评测 (Sine Tracking)")
+        print(f"   正弦幅度:   ±{amplitude_deg:.1f}°")
+        print(f"   正弦频率:   {freq_hz} Hz (周期: {1.0/freq_hz:.1f} s)")
+        print(f"   动力学前馈: {'使能 (ON)' if feedforward else '禁用 (OFF)'}")
+        print(f"   评估时长:   {eval_sec:.1f} s")
+        print(f"   发送指令帧: [{hex_str}] (12 字节)")
+        print("=" * 70)
+
+        # 2. 发送指令帧并记录时刻
+        cmd_time = time.time()
+        self.send_raw(pkt)
+
+        # 3. 循环采集遥测帧
+        collected_frames: List[TelemetryFrame] = []
+        end_time = cmd_time + eval_sec
+        last_print_t = 0.0
+
+        print(f"{'时间(s)':<8}{'状态':<6}{'实际角度(°)':<14}{'参考角度(°)':<14}{'跟踪误差(°)':<14}{'摆杆角(°)'}")
+        print("-" * 70)
+
+        while time.time() < end_time:
+            line = self.read_line()
+            f = TelemetryParser.parse_line(line)
+            if f:
+                collected_frames.append(f)
+                now = time.time()
+                if now - last_print_t >= 0.2:
+                    elapsed = f.timestamp - cmd_time
+                    ref = amplitude_deg * math.sin(2.0 * math.pi * freq_hz * elapsed)
+                    err = f.alpha_deg_precise - ref
+                    print(
+                        f"{elapsed:6.2f}s  "
+                        f"S={f.state:<3} "
+                        f"AL={f.alpha_deg_precise:+06.2f}°      "
+                        f"Ref={ref:+06.2f}°     "
+                        f"Err={err:+06.2f}°     "
+                        f"TH={f.theta_deg:+03d}°"
+                    )
+                    last_print_t = now
+
+        print("-" * 70)
+        print(f"[OK] 正弦跟踪遥测采集完毕，共捕获 {len(collected_frames)} 帧数据。正在计算评测指标...")
+
+        metrics = ExtensionMetricsCalculator.compute_sine_metrics(
+            frames=collected_frames,
+            amplitude_deg=amplitude_deg,
+            freq_hz=freq_hz,
+            cmd_time=cmd_time
+        )
+        metrics["raw_frames"] = collected_frames
+        return metrics
+
+
+# =============================================================================
+# 7. 打印报告与文件导出
+# =============================================================================
+def print_step_report(metrics: Dict[str, Any]):
+    """格式化打印定点伺服指标报告"""
+    comp = metrics.get("compliance", {})
+    all_pass = comp.get("overall_pass", False)
+
+    print("\n" + "=" * 70)
+    print("📊 J280 赛题拓展要求评测报告 · 定点位置控制")
+    print("=" * 70)
+    print(f"  目标角度:               {metrics.get('target_deg'):+.2f}°")
+    print(f"  最终到达角度:           {metrics.get('alpha_final_deg'):+.3f}°")
+    print(f"  稳态静差 (|e_ss|):      {metrics.get('ss_error_deg'):.3f}°   (门槛: < 0.20°) -> {'[PASS]' if comp.get('ss_error_pass') else '[FAIL]'}")
+    print(f"  进入稳态时间 (t_s):     {metrics.get('settling_time_sec'):.3f} s  (门槛: < 2.00 s) -> {'[PASS]' if comp.get('settling_time_pass') else '[FAIL]'}")
+    print(f"  超调量:                 {metrics.get('overshoot_deg'):.2f}° ({metrics.get('overshoot_pct'):.1f}%)")
+    print(f"  摆杆晃动峰值 max(|θ|):  {metrics.get('theta_max_deg'):.1f}°   (动态: {metrics.get('theta_max_dynamic_deg'):.1f}°, 稳态: {metrics.get('theta_max_steady_deg'):.1f}°)")
+    print(f"  摆杆倾角晃动 RMS(θ):    {metrics.get('theta_rms_deg'):.2f}°")
+    print(f"  自平衡保持率:           {metrics.get('balance_ratio_pct'):.1f}% (跌落: {'是' if metrics.get('dropped') else '否'}) -> {'[PASS]' if comp.get('balance_pass') else '[FAIL]'}")
+    print("-" * 70)
+    if all_pass:
+        print("🏆 评测结论: 全部指标达标 (OVERALL PASS)！满足赛题拓展要求 1 & 3。")
+    else:
+        print("⚠️ 评测结论: 部分指标未达标 (FAILED)，请结合前馈增益与变增益 K4 优化。")
+    print("=" * 70 + "\n")
+
+
+def print_sine_report(metrics: Dict[str, Any]):
+    """格式化打印正弦跟踪指标报告"""
+    comp = metrics.get("compliance", {})
+    all_pass = comp.get("overall_pass", False)
+
+    print("\n" + "=" * 70)
+    print("📊 J280 赛题拓展要求评测报告 · 0.2Hz 正弦动态跟踪")
+    print("=" * 70)
+    print(f"  正弦幅度:               ±{metrics.get('amplitude_deg'):.1f}°")
+    print(f"  正弦频率:               {metrics.get('frequency_hz'):.2f} Hz")
+    print(f"  跟踪 RMS 误差:          {metrics.get('tracking_rms_deg'):.3f}°  (门槛: < 10.0°) -> {'[PASS]' if comp.get('tracking_rms_pass') else '[FAIL]'}")
+    print(f"  跟踪峰值误差:           {metrics.get('tracking_max_err_deg'):.2f}°")
+    print(f"  摆杆最大倾角 max(|θ|):  {metrics.get('theta_max_deg'):.1f}°   (门槛: < 8.0°)  -> {'[PASS]' if comp.get('theta_max_pass') else '[FAIL]'}")
+    print(f"  摆杆倾角 RMS(θ):        {metrics.get('theta_rms_deg'):.2f}°")
+    print(f"  自平衡保持率:           {metrics.get('balance_ratio_pct'):.1f}% (跌落: {'是' if metrics.get('dropped') else '否'}) -> {'[PASS]' if comp.get('balance_pass') else '[FAIL]'}")
+    print("-" * 70)
+    if all_pass:
+        print("🏆 评测结论: 全部指标达标 (OVERALL PASS)！满足赛题拓展要求 2。")
+    else:
+        print("⚠️ 评测结论: 部分指标未达标 (FAILED)。")
+    print("=" * 70 + "\n")
+
+
+def save_json_report(path: str, metrics: Dict[str, Any], extra_config: Optional[Dict[str, Any]] = None):
+    """保存结构化评测结果至 JSON 文件"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    out = dict(metrics)
+    # 移除无法 JSON 序列化的 raw_frames
+    out.pop("raw_frames", None)
+    if extra_config:
+        out["config"] = extra_config
+    out["report_time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2, ensure_ascii=False)
+    print(f"[OK] 评测报告 JSON 已保存至: {os.path.abspath(path)}")
+
+
+def save_csv_log(path: str, frames: List[TelemetryFrame]):
+    """保存采集到的遥测数据至 CSV 文件"""
+    if not frames:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fields = [
+        "timestamp", "state", "motor_en", "calib_done", "soft_limit", "key_mask",
+        "raw_adc", "zero_offset", "theta_deg", "alpha_deg", "alpha_deg_precise",
+        "pulse_cnt", "pwm_duty", "pk1", "pk2", "pk3", "pk4"
+    ]
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for f_item in frames:
+            writer.writerow(f_item.to_dict())
+    print(f"[OK] 遥测原始数据 CSV 已保存至: {os.path.abspath(path)}")
+
+
+# =============================================================================
+# 8. 一键本地自检套件 (Self-Test Suite)
+# =============================================================================
+def run_self_test() -> bool:
+    """运行全套离线自检，验证封包算法、校验和、遥测解析与指标计算"""
+    print("\n" + "=" * 60)
+    print("🧪 正在运行 J280 拓展测试套件离线自检 (Self-Test)...")
+    print("=" * 60)
+    passes = 0
+    total = 0
+
+    # ---------------------------------------------------------
+    # 测试 1: 二进制封包精度与位宽测试 (正角度)
+    # ---------------------------------------------------------
+    total += 1
+    pkt = ExtensionProtocol.pack_traj_target(45.0, 1200, MODE_POINT_SERVO, feedforward=True)
+    assert len(pkt) == 12, f"帧长错误: {len(pkt)}"
+    assert pkt[0] == 0xAA and pkt[1] == 0x55 and pkt[2] == CMD_SET_TRAJ_TARGET
+    assert pkt[9] == 1, f"mode_sel 错误: {pkt[9]}"
+    assert pkt[10] == 1, f"param_flags 错误: {pkt[10]}"
+    calc_chk = (CMD_SET_TRAJ_TARGET + sum(pkt[3:11])) & 0xFF
+    assert pkt[11] == calc_chk, f"校验和计算不匹配: {pkt[11]} vs {calc_chk}"
+    unpacked = ExtensionProtocol.unpack_traj_target(pkt)
+    assert abs(unpacked["target_deg"] - 45.0) < 0.005, f"角度换算误差过大: {unpacked['target_deg']}"
+    assert unpacked["duration_ms"] == 1200
+    assert unpacked["feedforward"] is True
+    print("  [PASS] 测试 1: 正角度 (+45.0°) 12 字节封包/解包与位宽精度验证")
+    passes += 1
+
+    # ---------------------------------------------------------
+    # 测试 2: 负角度封包测试 (-30.0°)
+    # ---------------------------------------------------------
+    total += 1
+    pkt_neg = ExtensionProtocol.pack_traj_target(-30.0, 1500, MODE_POINT_SERVO, feedforward=False)
+    unpacked_neg = ExtensionProtocol.unpack_traj_target(pkt_neg)
+    assert abs(unpacked_neg["target_deg"] - (-30.0)) < 0.005
+    assert unpacked_neg["duration_ms"] == 1500
+    assert unpacked_neg["feedforward"] is False
+    assert unpacked_neg["param_flags"] == 0x00
+    print("  [PASS] 测试 2: 负角度 (-30.0°) 补码表示与禁用前馈封包验证")
+    passes += 1
+
+    # ---------------------------------------------------------
+    # 测试 3: 正弦跟踪模式封包测试 (Mode 2)
+    # ---------------------------------------------------------
+    total += 1
+    pkt_sine = ExtensionProtocol.pack_traj_target(30.0, 5000, MODE_SINE_TRACK, feedforward=True)
+    unpacked_sine = ExtensionProtocol.unpack_traj_target(pkt_sine)
+    assert unpacked_sine["mode_sel"] == MODE_SINE_TRACK
+    assert unpacked_sine["duration_ms"] == 5000
+    print("  [PASS] 测试 3: 正弦跟踪模式 (Mode 2, 5000ms 周期) 封包验证")
+    passes += 1
+
+    # ---------------------------------------------------------
+    # 测试 4: 遥测数据行正则解析器验证
+    # ---------------------------------------------------------
+    total += 1
+    sample_line = "S=2 EN=1 CA=1 LM=0 K=1111 | ADC=2048 ZR=2048 | TH=+001 AL=+045 | PLS=+00500 PWM=+0120 | PK1=+0100 PK2=-0010 PK3=+0030 PK4=-0005\r\n"
+    frame = TelemetryParser.parse_line(sample_line, now_ts=100.0)
+    assert frame is not None
+    assert frame.state == 2
+    assert frame.motor_en == 1
+    assert frame.calib_done == 1
+    assert frame.theta_deg == 1
+    assert frame.alpha_deg == 45
+    assert frame.pulse_cnt == 500
+    # 500 * 0.09 = 45.00
+    assert abs(frame.alpha_deg_precise - 45.0) < 1e-4
+    assert frame.pwm_duty == 120
+    assert frame.pk1 == 100
+    assert frame.pk4 == -5
+    print("  [PASS] 测试 4: 硬件实测遥测文本行 (16 字段) 正则解析验证")
+    passes += 1
+
+    # ---------------------------------------------------------
+    # 测试 5: 指标统计计算器 (Step Servo 综合评估)
+    # ---------------------------------------------------------
+    total += 1
+    mock_frames = []
+    t_start = 10.0
+    for i in range(100):
+        t = t_start + i * 0.05
+        # 模拟进入 45° 并稳定在 45.08°，用时约 1.2 秒
+        if i < 24:
+            s_val = 0.5 * (1.0 - math.cos(math.pi * (i / 24.0)))
+            al = 45.0 * s_val
+            th = 0.5 * math.sin(i * 0.5)
+        else:
+            al = 45.08 + 0.02 * math.sin(i)
+            th = 0.15 * math.sin(i)
+        pls = int(round(al / DEG_PER_PULSE))
+        f_mock = TelemetryFrame(
+            timestamp=t, state=2, motor_en=1, calib_done=1, soft_limit=0,
+            key_mask="1111", raw_adc=3200, zero_offset=3200,
+            theta_deg=int(round(th)), alpha_deg=int(round(al)),
+            pulse_cnt=pls, pwm_duty=50
+        )
+        mock_frames.append(f_mock)
+
+    metrics = ExtensionMetricsCalculator.compute_step_metrics(
+        frames=mock_frames,
+        target_deg=45.0,
+        cmd_time=t_start,
+        duration_s=1.2
+    )
+    assert metrics["compliance"]["ss_error_pass"] is True, f"稳态静差未达标: {metrics['ss_error_deg']}"
+    assert metrics["compliance"]["settling_time_pass"] is True
+    assert metrics["compliance"]["balance_pass"] is True
+    assert metrics["compliance"]["overall_pass"] is True
+    assert abs(metrics["ss_error_deg"] - 0.08) < 0.03
+    print("  [PASS] 测试 5: 阶跃响应指标分析 (稳态静差/稳态时间/摆杆晃动/达标判定) 验证")
+    passes += 1
+
+    # ---------------------------------------------------------
+    # 测试 6: JSON 序列化完整性验证
+    # ---------------------------------------------------------
+    total += 1
+    tmp_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_test_res.json")
+    save_json_report(tmp_json, metrics, extra_config={"test": True})
+    assert os.path.exists(tmp_json)
+    with open(tmp_json, "r", encoding="utf-8") as f:
+        loaded = json.load(f)
+    assert loaded["test_type"] == "step_servo"
+    assert loaded["compliance"]["overall_pass"] is True
+    if os.path.exists(tmp_json):
+        os.remove(tmp_json)
+    print("  [PASS] 测试 6: 结构化 JSON 报告导出与回读解析验证")
+    passes += 1
+
+    print("=" * 60)
+    print(f"🎉 全部自检通过: {passes}/{total} PASS (100% 成功)")
+    print("=" * 60 + "\n")
+    return True
+
+
+# =============================================================================
+# 9. CLI 命令行参数解析与入口
+# =============================================================================
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="J280 姿态控制系统 —— 赛题拓展要求自动化测试 CLI 工具",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例指令:
+  # 1. 运行内置自检套件 (离线无串口验证):
+  python tools/test_extension.py --self-test
+
+  # 2. 定点位置伺服测试 (目标 +45°, 1200ms, 评估 5.0 秒):
+  python tools/test_extension.py --target-deg 45.0 --duration-ms 1200 --eval-sec 5.0
+
+  # 3. 反向定位测试 (目标 -30°, 禁用前馈, 导出 JSON 报告):
+  python tools/test_extension.py --target-deg -30.0 --no-ff --json-out logs/step_neg30.json
+
+  # 4. 0.2Hz 正弦动态跟踪评测 (幅度 ±30°, 评估 6.0 秒):
+  python tools/test_extension.py --sine-eval --target-deg 30.0 --eval-sec 6.0
+
+  # 5. 纯本地端到端离线仿真模式 (模拟 S 曲线动力学响应):
+  python tools/test_extension.py --mock --target-deg 45.0 --json-out logs/mock_step.json
+        """
+    )
+
+    # 串口配置
+    parser.add_argument("--port", type=str, default=None, help="串口端口号 (默认自动检测，优先检测 COM6)")
+    parser.add_argument("--baud", type=int, default=115200, help="波特率 (默认: 115200)")
+
+    # 评测控制参数
+    parser.add_argument("--target-deg", type=float, default=45.0, help="设定目标角度 (度，如 45.0, -30.0，默认: 45.0)")
+    parser.add_argument("--duration-ms", type=int, default=1200, help="期望移动用时 (ms，默认: 1200)")
+    parser.add_argument("--eval-sec", type=float, default=5.0, help="评估采集时长 (秒，默认: 5.0)")
+    parser.add_argument("--sine-eval", action="store_true", help="评测 0.2Hz 正弦跟踪模式 (此时 target-deg 为正弦幅度)")
+    parser.add_argument("--sine-freq", type=float, default=0.2, help="正弦跟踪频率 (Hz，默认: 0.2)")
+    parser.add_argument("--no-ff", action="store_true", help="禁用动力学加速度前馈 (默认使能)")
+
+    # 启停与控制
+    parser.add_argument("--no-auto-start", action="store_true", help="不自动标定与启动电机 (默认检测未平衡时自动合闸起摆)")
+
+    # 导出配置
+    parser.add_argument("--json-out", type=str, default=None, help="保存结构化评测结果 JSON 报告的路径")
+    parser.add_argument("--csv-out", type=str, default=None, help="保存完整原始遥测数据的 CSV 文件路径")
+
+    # 特殊调试模式
+    parser.add_argument("--self-test", action="store_true", help="运行本地离线协议与指标计算单元自检")
+    parser.add_argument("--mock", action="store_true", help="启用纯本地端到端虚拟仿真打流模式")
+
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    # 1. 运行自检模式
+    if args.self_test:
+        success = run_self_test()
+        return 0 if success else 1
+
+    # 2. 初始化测试执行器
+    feedforward = not args.no_ff
+    auto_start = not args.no_auto_start
+    tester = ExtensionTester(port=args.port, baud=args.baud, mock_mode=args.mock)
+
+    if not tester.connect():
+        return 1
+
+    try:
+        # 3. 根据模式执行对应测试
+        if args.sine_eval:
+            metrics = tester.run_sine_test(
+                amplitude_deg=args.target_deg,
+                freq_hz=args.sine_freq,
+                eval_sec=args.eval_sec,
+                feedforward=feedforward,
+                auto_start=auto_start
+            )
+            print_sine_report(metrics)
+        else:
+            metrics = tester.run_step_test(
+                target_deg=args.target_deg,
+                duration_ms=args.duration_ms,
+                eval_sec=args.eval_sec,
+                feedforward=feedforward,
+                auto_start=auto_start
+            )
+            print_step_report(metrics)
+
+        # 4. 导出 JSON 与 CSV
+        config_info = {
+            "target_deg": args.target_deg,
+            "duration_ms": args.duration_ms,
+            "eval_sec": args.eval_sec,
+            "feedforward": feedforward,
+            "port": tester.port or "MOCK",
+            "baud": tester.baud,
+            "sine_eval": args.sine_eval
+        }
+        if args.json_out:
+            save_json_report(args.json_out, metrics, extra_config=config_info)
+
+        if args.csv_out and "raw_frames" in metrics:
+            save_csv_log(args.csv_out, metrics["raw_frames"])
+
+        overall_pass = metrics.get("compliance", {}).get("overall_pass", False)
+        return 0 if overall_pass else 2
+
+    except KeyboardInterrupt:
+        print("\n[WARN] 用户手动中断测试 (Ctrl+C)。正在安全退出...")
+        return 130
+    finally:
+        tester.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

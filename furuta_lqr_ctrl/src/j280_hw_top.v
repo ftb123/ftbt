@@ -403,6 +403,45 @@ module j280_hw_top #(
     wire [1:0] traj_gen_mode_sel = (traj_mode == 2'd3) ? 2'b10 :
                                   ((traj_mode != 2'd0) ? 2'b01 : 2'b00);
 
+    // -------------------------------------------------------------------------
+    // 8b. Mode 0 转臂停稳重锚定 (Stall Re-anchor)
+    // -------------------------------------------------------------------------
+    // 每 200 ms 比较一次转臂位置: 窗口内位移 <= 2 个脉冲 (0.18 deg, 206 Q16) 且摆杆在平衡区
+    // (|theta| <= 2.5 deg = 2860 Q16)，即判定转臂已被静摩擦停稳，把位置参考 alpha_ref 重锚定到当前
+    // 实际位置 -> K3 位置误差归零，不再把已停稳的转臂拉回旧原点 (消除 "拉回-冲过-再拉回" 往复)。
+    // 仅 BALANCE + Mode 0 生效；伺服/正弦模式不重锚定。
+    localparam [7:0]          REBASE_WIN_MS     = 8'd200;
+    localparam signed [31:0]  REBASE_MOVE_Q16   = 32'sd206;
+    localparam signed [31:0]  REBASE_THETA_Q16  = 32'sd2860;
+    reg [7:0]          rebase_win_cnt;
+    reg signed [31:0]  rebase_alpha_snap;
+    reg                rebase_en;
+    wire signed [31:0] rebase_move   = alpha_rad_q16 - rebase_alpha_snap;
+    wire [31:0]        rebase_move_a = rebase_move[31] ? (-rebase_move) : rebase_move;
+    wire [31:0]        rebase_theta_a = theta_err_q16[31] ? (-theta_err_q16) : theta_err_q16;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            rebase_win_cnt    <= 8'd0;
+            rebase_alpha_snap <= 32'sd0;
+            rebase_en         <= 1'b0;
+        end else begin
+            rebase_en <= 1'b0;
+            if (fsm_state != 2'd2 || traj_mode != 2'd0) begin
+                rebase_win_cnt    <= 8'd0;
+                rebase_alpha_snap <= alpha_rad_q16;
+            end else if (sample_done) begin
+                if (rebase_win_cnt >= REBASE_WIN_MS - 8'd1) begin
+                    rebase_win_cnt    <= 8'd0;
+                    rebase_alpha_snap <= alpha_rad_q16;
+                    if (rebase_move_a <= REBASE_MOVE_Q16 && rebase_theta_a <= REBASE_THETA_Q16)
+                        rebase_en <= 1'b1;
+                end else begin
+                    rebase_win_cnt <= rebase_win_cnt + 8'd1;
+                end
+            end
+        end
+    end
+
     traj_gen #(
         .CLK_FREQ_HZ(50_000_000),
         .UPDATE_HZ  (1000)
@@ -415,6 +454,7 @@ module j280_hw_top #(
         .alpha_catch_q16 (alpha_rad_q16),      // 捕获时刻当前实际转臂角度
         .target_alpha_q16(active_target_alpha_q16),
         .target_trig     (active_target_trig),
+        .rebase_en       (rebase_en),
         .alpha_ref_q16   (alpha_ref_q16),
         .dalpha_ref_q16  (dalpha_ref_q16),
         .theta_ref_ff_q16(theta_ref_ff_q16),

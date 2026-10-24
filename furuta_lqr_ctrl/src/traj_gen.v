@@ -29,6 +29,7 @@ module traj_gen #(
     input  wire signed [31:0]     alpha_catch_q16,  // 捕获时刻当前实际转臂角度 (Q12.16)
     input  wire signed [31:0]     target_alpha_q16, // S曲线定点伺服目标角度输入 (Q12.16)
     input  wire                   target_trig,      // 新目标角度触发脉冲 (1拍时钟高有效)
+    input  wire                   rebase_en,        // Mode 0 转臂停稳重锚定: 1ms 节拍内高有效时 alpha_ref <- 当前实际位置
 
     output reg  signed [31:0]     alpha_ref_q16,    // 目标位置参考 (rad, Q12.16)
     output reg  signed [31:0]     dalpha_ref_q16,   // 目标速度前馈 (rad/s, Q12.16)
@@ -362,6 +363,10 @@ module traj_gen #(
                     if (mode_is_zero && settle_cnt < 12'd800)
                         captured_alpha_q16 <= alpha_catch_q16;
                 end
+
+                // Mode 0 转臂停稳重锚定 (位于 settle 捕获赋值之后, 以本条为准)
+                if (mode_is_zero && rebase_en)
+                    captured_alpha_q16 <= alpha_catch_q16;
 
                 // S 曲线步进计数
                 if (s_active) begin

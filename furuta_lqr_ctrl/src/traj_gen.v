@@ -353,6 +353,11 @@ module traj_gen #(
                 end
             end
 
+            // Mode 0 转臂停稳一阶平滑重锚定: rebase_en 比 calc_en 晚一拍到达, 放在 calc_en 门控之外
+            // 采用 >>> 3 一阶平滑逼近 (tau = 8ms), 彻底消除 pk3 突变阶跃冲击
+            if (mode_is_zero && rebase_en)
+                captured_alpha_q16 <= captured_alpha_q16 + ((alpha_catch_q16 - captured_alpha_q16) >>> 3);
+
             // 1ms 控制脉冲
             if (calc_en) begin
                 calc_fsm <= 3'd1;
@@ -363,10 +368,6 @@ module traj_gen #(
                     if (mode_is_zero && settle_cnt < 12'd800)
                         captured_alpha_q16 <= alpha_catch_q16;
                 end
-
-                // Mode 0 转臂停稳重锚定 (位于 settle 捕获赋值之后, 以本条为准)
-                if (mode_is_zero && rebase_en)
-                    captured_alpha_q16 <= alpha_catch_q16;
 
                 // S 曲线步进计数
                 if (s_active) begin

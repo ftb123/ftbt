@@ -30,7 +30,7 @@ module uart_cmd_rx #(
     parameter signed [17:0] DEF_K4_MAX = -18'sd3200,       // -3.125 V/(rad/s) (高速段回到弱阻尼, 避免捕获瞬态过制动)
     parameter signed [17:0] DEF_K4 = DEF_K4_MIN,           // 兼容原有 DEF_K4 参数名
     parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd857222, // 13.08 rad/s^2 * 65536 (实测平滑起摆冲顶推力)
-    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3199     // 默认垂直绝对零位基准 (实测真机自然重心平衡点 3199)
+    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3197     // 默认垂直绝对零位基准 (实测真机自然重心平衡点 3197)
 )(
     input  wire                   clk,
     input  wire                   rst_n,

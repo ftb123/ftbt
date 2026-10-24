@@ -187,7 +187,7 @@ module j280_hw_top #(
     wire               param_ff_en;
     wire               cmd_traj_target_pulse;
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3199; // 实物真机绝对垂直倒立自然平衡重心 (实测消除单边负向倾倒最优平衡点 3199)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3197; // 实物真机绝对垂直倒立自然平衡重心 (3196偏负/3199偏正, 折中黄金点 3197)
 
     wire [11:0] raw_adc_data;
     wire        sample_done;
@@ -770,7 +770,7 @@ module j280_hw_top #(
     // 本逻辑施加 strictly C0 连续软死区:
     // 1. |theta| <= 0.3516° (402 Q16): theta_eff = 0, PK1 彻底归零, 切断假性能量注入通道;
     // 2. |theta| > 0.3516°: 平滑连续线性输出 (theta - 0.3516°), 兼顾大偏差下拉回刚度。
-    localparam signed [31:0] THETA_DEADZONE_1LSB_Q16 = 32'sd402; // ±0.3516° (10 位 ADC 固有 1 LSB 码值)
+    localparam signed [31:0] THETA_DEADZONE_1LSB_Q16 = 32'sd515; // ±0.450° (~5.1 码值, 覆盖零点微偏与 1 LSB 跳字, 重力矩仍小于轴承静摩擦)
 
     wire signed [31:0] theta_err_mode0_deadzone =
         (theta_smooth_curr > THETA_DEADZONE_1LSB_Q16)   ? (theta_smooth_curr - THETA_DEADZONE_1LSB_Q16) :
@@ -879,13 +879,14 @@ module j280_hw_top #(
     // 2. 8 < |u| <= 24 (破摩擦平滑过渡区): 输出为 4u - 24 (正向) 或 4u + 24 (负向)，
     //    在 8 处严格等于 8，在 24 处严格等于 24 + 48 = 72，斜率 4.0x，彻底消除反向突跳；
     // 3. |u| > 24 (工作纠偏区): 全量无缝衔接 u ± 48 摩擦前馈，保证大扰动下强劲拉回。
-    localparam signed [15:0] FRIC_QUIET_BOUND = 16'sd8;   // 软沉底锁死边界 (<= 8 PWM, 消除双重死区迟钝, 2 LSB 立刻唤醒托举)
-    localparam signed [15:0] FRIC_ACTIVE_BOUND= 16'sd28;  // 全前馈衔接边界 (>= 28 PWM, 衔接 28 + 40 = 68 PWM)
-    localparam signed [15:0] FRIC_OFFSET      = 16'sd40;  // 摩擦前馈偏置 (PWM, 适度下调消除过冲)
-    localparam signed [15:0] FRIC_TRANS_BIAS  = 16'sd16;  // 过渡段平滑偏置: 3 * 8 - 8 = 16 (在 8 处为 8, 在 28 处为 68)
+    localparam signed [15:0] FRIC_QUIET_BOUND = 16'sd14;  // 软沉底锁死边界 (<= 14 PWM, 容忍 2 LSB 微小摆角与微分毛刺实现长时锁死)
+    localparam signed [15:0] FRIC_ACTIVE_BOUND= 16'sd30;  // 全前馈衔接边界 (>= 30 PWM, 衔接 30 + 46 = 76 PWM)
+    localparam signed [15:0] FRIC_OFFSET      = 16'sd46;  // 摩擦前馈偏置 (46 PWM, 确保 |u|>16 推得动齿轮箱 55~60 PWM 静摩擦)
 
-    wire signed [15:0] pwm_trans_pos = (final_pwm_duty <<< 1) + final_pwm_duty - FRIC_TRANS_BIAS; // 3u - 16
-    wire signed [15:0] pwm_trans_neg = (final_pwm_duty <<< 1) + final_pwm_duty + FRIC_TRANS_BIAS; // 3u + 16
+    wire signed [15:0] du_pos = final_pwm_duty - FRIC_QUIET_BOUND;  // (u - 14), 范围 [1, 16]
+    wire signed [15:0] du_neg = -FRIC_QUIET_BOUND - final_pwm_duty; // (-14 - u), 范围 [1, 16]
+    wire signed [15:0] pwm_trans_pos = FRIC_QUIET_BOUND + ((du_pos <<< 2) - (du_pos >>> 3));  // 14 + 3.875*(u-14), u=30 时精确等于 76
+    wire signed [15:0] pwm_trans_neg = -FRIC_QUIET_BOUND - ((du_neg <<< 2) - (du_neg >>> 3)); // -14 - 3.875*(-14-u), u=-30 时精确等于 -76
 
     wire signed [15:0] pwm_with_friction =
         (final_pwm_duty > FRIC_ACTIVE_BOUND)   ? (final_pwm_duty + FRIC_OFFSET) :

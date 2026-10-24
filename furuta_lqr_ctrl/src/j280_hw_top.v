@@ -571,7 +571,7 @@ module j280_hw_top #(
     // 纯靠转臂速度阻尼 (K4) 将微动动能耗散衰减，使转臂稳定吸附于减速箱齿隙静摩擦区内；
     // 偏离 > ±4.5° 时线性连续平滑拉回。
     // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度。
-    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd4575; // ±4.0° (0.069813 rad * 65536, 严格小于 5.0°，有效耗散 0.20Hz 慢摆动能并沉入静摩擦自锁软陷阱)
+    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147; // ±4.5° (0.07854 rad * 65536, 容纳摆杆半周期减速滑行, 引导转臂沉入静摩擦自锁)
 
     wire signed [31:0] alpha_err_mode0_deadzone =
         (alpha_err_clamped > ARM_DEADZONE_MODE0_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_MODE0_Q16) :
@@ -698,6 +698,58 @@ module j280_hw_top #(
         end
     end
 
+    // -------------------------------------------------------------------------
+    // 11b. 平衡区 4 点连续滑动均值滤波 (群延迟仅 1.5ms, 消除 1 LSB 陡峭台阶离散跳跃)
+    // -------------------------------------------------------------------------
+    reg signed [31:0] theta_pipe_mode0 [0:3];
+    wire signed [33:0] theta_sum_4tap = theta_pipe_mode0[0] + theta_pipe_mode0[1] + theta_pipe_mode0[2] + theta_pipe_mode0[3];
+    wire signed [31:0] theta_filtered_mode0 = theta_sum_4tap >>> 2;
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            theta_pipe_mode0[0] <= 32'sd0;
+            theta_pipe_mode0[1] <= 32'sd0;
+            theta_pipe_mode0[2] <= 32'sd0;
+            theta_pipe_mode0[3] <= 32'sd0;
+        end else if (sample_done) begin
+            theta_pipe_mode0[0] <= theta_err_with_ff;
+            theta_pipe_mode0[1] <= theta_pipe_mode0[0];
+            theta_pipe_mode0[2] <= theta_pipe_mode0[1];
+            theta_pipe_mode0[3] <= theta_pipe_mode0[2];
+        end
+    end
+
+    wire signed [31:0] theta_smooth_curr = (fsm_state == 2'd2 && traj_mode == 2'd0) ? theta_filtered_mode0 : theta_err_with_ff;
+
+    // -------------------------------------------------------------------------
+    // 11c. 摆杆平衡核 1 LSB 角度 C0 连续软死区 (消除 10 位 ADC 固有底噪注入)
+    // -------------------------------------------------------------------------
+    // 物理机理:
+    // 10 位 ADC 在静态下存在 1 LSB (4 码值 = 0.3516°) 固有量化跳变。
+    // 在平衡核 |theta| <= 0.3516° 内，摆杆重力倾覆力矩严格小于电位器轴承静摩擦力矩 (具备自平衡自锁能力)。
+    // 本逻辑施加 strictly C0 连续软死区:
+    // 1. |theta| <= 0.3516° (402 Q16): theta_eff = 0, PK1 彻底归零, 切断假性能量注入通道;
+    // 2. |theta| > 0.3516°: 平滑连续线性输出 (theta - 0.3516°), 兼顾大偏差下拉回刚度。
+    localparam signed [31:0] THETA_DEADZONE_1LSB_Q16 = 32'sd402; // ±0.3516° (10 位 ADC 固有 1 LSB 码值)
+
+    wire signed [31:0] theta_err_mode0_deadzone =
+        (theta_smooth_curr > THETA_DEADZONE_1LSB_Q16)   ? (theta_smooth_curr - THETA_DEADZONE_1LSB_Q16) :
+        ((theta_smooth_curr < -THETA_DEADZONE_1LSB_Q16) ? (theta_smooth_curr + THETA_DEADZONE_1LSB_Q16) : 32'sd0);
+
+    // -------------------------------------------------------------------------
+    // 11d. 摆杆微动角速度 C0 连续软衰减 (消除离散测速量化毛刺)
+    // -------------------------------------------------------------------------
+    // 8ms 测速窗下 1 LSB 跳跃引起 ~0.76 rad/s 尖峰, 滤波后约 0.4 rad/s。
+    // 当 |dtheta| <= 0.45 rad/s (29491 Q16) 时衰减 50%, 高速大晃动保持 100% 满额刚性制动
+    wire [31:0] abs_dtheta = dtheta_q16[31] ? (-dtheta_q16) : dtheta_q16;
+    wire signed [31:0] dtheta_mode0_soft =
+        (abs_dtheta <= 32'sd29491) ? (dtheta_q16 >>> 1) :
+        (dtheta_q16[31] ? (dtheta_q16 + 32'sd14745) : (dtheta_q16 - 32'sd14745));
+
+    wire signed [31:0] lqr_theta_in  = (traj_mode == 2'd0) ? theta_err_mode0_deadzone : theta_smooth_curr;
+    wire signed [31:0] lqr_dtheta_in = (traj_mode == 2'd0) ? dtheta_mode0_soft         : dtheta_q16;
+    wire signed [31:0] lqr_dalpha_in = lqr_dalpha_err_q16;
+
     wire signed [15:0] lqr_pwm_k1;
     wire signed [15:0] lqr_pwm_k2;
     wire signed [15:0] lqr_pwm_k3;
@@ -711,10 +763,10 @@ module j280_hw_top #(
         .k2_in      (param_k2_18),
         .k3_in      (param_k3_18),
         .k4_in      (dynamic_k4_reg),
-        .theta_err  (theta_err_with_ff),
-        .dtheta     (dtheta_q16),
+        .theta_err  (lqr_theta_in),
+        .dtheta     (lqr_dtheta_in),
         .alpha_err  (lqr_alpha_err_q16),
-        .dalpha     (lqr_dalpha_err_q16),
+        .dalpha     (lqr_dalpha_in),
         .alpha_int  (alpha_int_q16),
         .pwm_duty   (lqr_pwm_duty),
         .calc_done  (lqr_calc_done),
@@ -787,13 +839,13 @@ module j280_hw_top #(
     // 2. 8 < |u| <= 24 (破摩擦平滑过渡区): 输出为 4u - 24 (正向) 或 4u + 24 (负向)，
     //    在 8 处严格等于 8，在 24 处严格等于 24 + 48 = 72，斜率 4.0x，彻底消除反向突跳；
     // 3. |u| > 24 (工作纠偏区): 全量无缝衔接 u ± 48 摩擦前馈，保证大扰动下强劲拉回。
-    localparam signed [15:0] FRIC_QUIET_BOUND = 16'sd8;   // 软沉底锁死边界 (<= 8 PWM)
-    localparam signed [15:0] FRIC_ACTIVE_BOUND= 16'sd24;  // 全前馈衔接边界 (>= 24 PWM)
-    localparam signed [15:0] FRIC_OFFSET      = 16'sd48;  // 摩擦前馈偏置 (PWM)
-    localparam signed [15:0] FRIC_TRANS_BIAS  = 16'sd24;  // 过渡段平滑偏置: 4 * 8 - 8 = 24
+    localparam signed [15:0] FRIC_QUIET_BOUND = 16'sd14;  // 软沉底锁死边界 (<= 14 PWM, 约 0.17V)
+    localparam signed [15:0] FRIC_ACTIVE_BOUND= 16'sd34;  // 全前馈衔接边界 (>= 34 PWM)
+    localparam signed [15:0] FRIC_OFFSET      = 16'sd40;  // 摩擦前馈偏置 (PWM, 适度下调消除过冲)
+    localparam signed [15:0] FRIC_TRANS_BIAS  = 16'sd28;  // 过渡段平滑偏置: 3 * 14 - 14 = 28
 
-    wire signed [15:0] pwm_trans_pos = (final_pwm_duty <<< 2) - FRIC_TRANS_BIAS; // 4u - 24
-    wire signed [15:0] pwm_trans_neg = (final_pwm_duty <<< 2) + FRIC_TRANS_BIAS; // 4u + 24
+    wire signed [15:0] pwm_trans_pos = (final_pwm_duty <<< 1) + final_pwm_duty - FRIC_TRANS_BIAS; // 3u - 28
+    wire signed [15:0] pwm_trans_neg = (final_pwm_duty <<< 1) + final_pwm_duty + FRIC_TRANS_BIAS; // 3u + 28
 
     wire signed [15:0] pwm_with_friction =
         (final_pwm_duty > FRIC_ACTIVE_BOUND)   ? (final_pwm_duty + FRIC_OFFSET) :

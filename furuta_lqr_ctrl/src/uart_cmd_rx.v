@@ -25,8 +25,8 @@ module uart_cmd_rx #(
     // 默认基准控制参数 (实物闭环长稳验证达标最优常数: 保持率与无漂移兼顾)
     parameter signed [17:0] DEF_K1 = -18'sd16500,          // -16.113 V/rad (2026-10-20 实测最优内环刚度)
     parameter signed [17:0] DEF_K2 = -18'sd850,            // -0.830 V/(rad/s) (实测最优平滑阻尼: 摆杆 TH_rms 达 2.25° 极佳姿态)
-    parameter signed [17:0] DEF_K3 = -18'sd2350,           // -2.295 V/rad (实测最优刚度: 兼顾前冲抑制与后段稳定拉回)
-    parameter signed [17:0] DEF_K4_MIN = -18'sd5200,       // -5.078 V/(rad/s) (微动强阻尼: 加速动能耗散，促进静摩擦锁死)
+    parameter signed [17:0] DEF_K3 = -18'sd1900,           // -1.465 V/rad (消除往复拉扯弹跳势能)
+    parameter signed [17:0] DEF_K4_MIN = -18'sd3800,       // -3.711 V/(rad/s) (消除过零点反推击穿)
     parameter signed [17:0] DEF_K4_MAX = -18'sd3200,       // -3.125 V/(rad/s) (高速段回到弱阻尼, 避免捕获瞬态过制动)
     parameter signed [17:0] DEF_K4 = DEF_K4_MIN,           // 兼容原有 DEF_K4 参数名
     parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd857222, // 13.08 rad/s^2 * 65536 (实测平滑起摆冲顶推力)

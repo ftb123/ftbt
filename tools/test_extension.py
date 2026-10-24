@@ -450,8 +450,12 @@ class ExtensionMetricsCalculator:
         pwm_series = [abs(f.pwm_duty) for f in post_frames]
         times = [f.timestamp - t0 for f in post_frames]
 
+        lead_in_s = 1.024
         for f, t in zip(post_frames, times):
-            ref_deg = amplitude_deg * math.sin(2.0 * math.pi * freq_hz * t)
+            if t < lead_in_s:
+                ref_deg = 0.0
+            else:
+                ref_deg = amplitude_deg * math.sin(2.0 * math.pi * freq_hz * (t - lead_in_s))
             err = f.alpha_deg_precise - ref_deg
             tracking_errors.append(err)
 
@@ -653,7 +657,25 @@ class ExtensionTester:
             print(f"[ERROR] 打开串口 {self.port} 失败: {e}")
             return False
 
+    def stop_motor(self):
+        """立即强制紧急关断电机使能并能耗刹车 ('0')，防止电机持续运转"""
+        if self.mock_mode:
+            return
+        if self.ser and self.ser.is_open:
+            try:
+                print("\n[SAFETY] 达到设定的运行停止时间，触发强制停机指令，立即切断电机使能 ('0')...")
+                for _ in range(3):
+                    self.send_char("0")
+                    time.sleep(0.03)
+                self.ser.flush()
+            except Exception as e:
+                print(f"[WARN] 停机指令下发异常: {e}")
+
     def close(self):
+        try:
+            self.stop_motor()
+        except Exception:
+            pass
         if self.ser and self.ser.is_open:
             self.ser.close()
             print(f"[INFO] 串口 {self.port} 已安全关闭。")
@@ -706,6 +728,11 @@ class ExtensionTester:
 
         if frame.state == 2:
             print("[OK] 当前系统已处于倒立自平衡状态 (S=2 BALANCE)。")
+            print("[OK] 平衡稳定，对准起始基准清零转臂编码器 ('Z')...")
+            self.send_char("Z")
+            time.sleep(0.3)
+            if self.ser and self.ser.is_open:
+                self.ser.reset_input_buffer()
             return True
 
         # 若未处于平衡态，自动执行起摆 SOP
@@ -732,6 +759,9 @@ class ExtensionTester:
                 entered = True
                 print("[OK] 倒立自平衡捕获成功！等待 1.0 秒过渡瞬态收敛...")
                 time.sleep(1.0)
+                print("[OK] 平衡稳定，对准起始位置清零转臂编码器 ('Z')...")
+                self.send_char("Z")
+                time.sleep(0.2)
                 break
             time.sleep(0.03)
 
@@ -745,7 +775,8 @@ class ExtensionTester:
         duration_ms: int = 1200,
         eval_sec: float = 5.0,
         feedforward: bool = True,
-        auto_start: bool = True
+        auto_start: bool = True,
+        auto_stop: bool = True
     ) -> Dict[str, Any]:
         """运行定点位置伺服测试 (拓展要求 1 & 3)"""
         if self.mock_mode:
@@ -790,25 +821,29 @@ class ExtensionTester:
         print(f"{'时间(s)':<8}{'状态':<6}{'转臂角度(°)':<14}{'目标误差(°)':<14}{'摆杆角(°)':<12}{'PWM':<8}")
         print("-" * 65)
 
-        while time.time() < end_time:
-            line = self.read_line()
-            f = TelemetryParser.parse_line(line)
-            if f:
-                collected_frames.append(f)
-                now = time.time()
-                # 控制打印频率在 5Hz，避免刷屏
-                if now - last_print_t >= 0.2:
-                    elapsed = f.timestamp - cmd_time
-                    err = f.alpha_deg_precise - target_deg
-                    print(
-                        f"{elapsed:6.2f}s  "
-                        f"S={f.state:<3} "
-                        f"AL={f.alpha_deg_precise:+06.2f}°      "
-                        f"Err={err:+06.2f}°     "
-                        f"TH={f.theta_deg:+03d}°      "
-                        f"PWM={f.pwm_duty:+05d}"
-                    )
-                    last_print_t = now
+        try:
+            while time.time() < end_time:
+                line = self.read_line()
+                f = TelemetryParser.parse_line(line)
+                if f:
+                    collected_frames.append(f)
+                    now = time.time()
+                    # 控制打印频率在 5Hz，避免刷屏
+                    if now - last_print_t >= 0.2:
+                        elapsed = f.timestamp - cmd_time
+                        err = f.alpha_deg_precise - target_deg
+                        print(
+                            f"{elapsed:6.2f}s  "
+                            f"S={f.state:<3} "
+                            f"AL={f.alpha_deg_precise:+06.2f}°      "
+                            f"Err={err:+06.2f}°     "
+                            f"TH={f.theta_deg:+03d}°      "
+                            f"PWM={f.pwm_duty:+05d}"
+                        )
+                        last_print_t = now
+        finally:
+            if auto_stop:
+                self.stop_motor()
 
         print("-" * 65)
         print(f"[OK] 遥测采集完毕，共捕获 {len(collected_frames)} 帧数据。正在计算评测指标...")
@@ -830,7 +865,8 @@ class ExtensionTester:
         freq_hz: float = 0.2,
         eval_sec: float = 6.0,
         feedforward: bool = True,
-        auto_start: bool = True
+        auto_start: bool = True,
+        auto_stop: bool = True
     ) -> Dict[str, Any]:
         """运行 0.2Hz 正弦动态跟踪测试 (拓展要求 2)"""
         if self.mock_mode:
@@ -844,9 +880,9 @@ class ExtensionTester:
         if auto_start:
             self.ensure_balance()
 
-        # 1. 构造 CMD=0x02 二进制控制包 (mode_sel = 2)
+        # 1. 构造 CMD=0x02 二进制控制包 (mode_sel = 2, 正弦振荡中心基准为 0.0°)
         pkt = ExtensionProtocol.pack_traj_target(
-            target_deg=amplitude_deg,
+            target_deg=0.0,
             duration_ms=int(1000.0 / freq_hz),
             mode_sel=MODE_SINE_TRACK,
             feedforward=feedforward
@@ -875,25 +911,33 @@ class ExtensionTester:
         print(f"{'时间(s)':<8}{'状态':<6}{'实际角度(°)':<14}{'参考角度(°)':<14}{'跟踪误差(°)':<14}{'摆杆角(°)'}")
         print("-" * 70)
 
-        while time.time() < end_time:
-            line = self.read_line()
-            f = TelemetryParser.parse_line(line)
-            if f:
-                collected_frames.append(f)
-                now = time.time()
-                if now - last_print_t >= 0.2:
-                    elapsed = f.timestamp - cmd_time
-                    ref = amplitude_deg * math.sin(2.0 * math.pi * freq_hz * elapsed)
-                    err = f.alpha_deg_precise - ref
-                    print(
-                        f"{elapsed:6.2f}s  "
-                        f"S={f.state:<3} "
-                        f"AL={f.alpha_deg_precise:+06.2f}°      "
-                        f"Ref={ref:+06.2f}°     "
-                        f"Err={err:+06.2f}°     "
-                        f"TH={f.theta_deg:+03d}°"
-                    )
-                    last_print_t = now
+        try:
+            while time.time() < end_time:
+                line = self.read_line()
+                f = TelemetryParser.parse_line(line)
+                if f:
+                    collected_frames.append(f)
+                    now = time.time()
+                    if now - last_print_t >= 0.2:
+                        elapsed = f.timestamp - cmd_time
+                        lead_in_s = 1.024
+                        if elapsed < lead_in_s:
+                            ref = 0.0
+                        else:
+                            ref = amplitude_deg * math.sin(2.0 * math.pi * freq_hz * (elapsed - lead_in_s))
+                        err = f.alpha_deg_precise - ref
+                        print(
+                            f"{elapsed:6.2f}s  "
+                            f"S={f.state:<3} "
+                            f"AL={f.alpha_deg_precise:+06.2f}°      "
+                            f"Ref={ref:+06.2f}°     "
+                            f"Err={err:+06.2f}°     "
+                            f"TH={f.theta_deg:+03d}°"
+                        )
+                        last_print_t = now
+        finally:
+            if auto_stop:
+                self.stop_motor()
 
         print("-" * 70)
         print(f"[OK] 正弦跟踪遥测采集完毕，共捕获 {len(collected_frames)} 帧数据。正在计算评测指标...")
@@ -1165,7 +1209,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-ff", action="store_true", help="禁用动力学加速度前馈 (默认使能)")
 
     # 启停与控制
+    parser.add_argument("--stop", action="store_true", help="立即紧急关断电机使能 ('0' E-STOP) 并退出")
     parser.add_argument("--no-auto-start", action="store_true", help="不自动标定与启动电机 (默认检测未平衡时自动合闸起摆)")
+    parser.add_argument("--no-auto-stop", action="store_true", help="评估时间结束后不自动停机 (默认达到设定时间强制停机刹车)")
+    parser.add_argument("--max-run-sec", type=float, default=None, help="强制停止时间上限 (秒，超过此时间立即强制停下电机，默认等于 eval-sec)")
 
     # 导出配置
     parser.add_argument("--json-out", type=str, default=None, help="保存结构化评测结果 JSON 报告的路径")
@@ -1194,24 +1241,34 @@ def main() -> int:
     if not tester.connect():
         return 1
 
+    if args.stop:
+        tester.stop_motor()
+        tester.close()
+        return 0
+
+    auto_stop = not args.no_auto_stop
+    effective_eval_sec = args.max_run_sec if args.max_run_sec is not None else args.eval_sec
+
     try:
         # 3. 根据模式执行对应测试
         if args.sine_eval:
             metrics = tester.run_sine_test(
                 amplitude_deg=args.target_deg,
                 freq_hz=args.sine_freq,
-                eval_sec=args.eval_sec,
+                eval_sec=effective_eval_sec,
                 feedforward=feedforward,
-                auto_start=auto_start
+                auto_start=auto_start,
+                auto_stop=auto_stop
             )
             print_sine_report(metrics)
         else:
             metrics = tester.run_step_test(
                 target_deg=args.target_deg,
                 duration_ms=args.duration_ms,
-                eval_sec=args.eval_sec,
+                eval_sec=effective_eval_sec,
                 feedforward=feedforward,
-                auto_start=auto_start
+                auto_start=auto_start,
+                auto_stop=auto_stop
             )
             print_step_report(metrics)
 

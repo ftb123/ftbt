@@ -307,7 +307,7 @@ module j280_hw_top #(
             active_target_trig <= 1'b0;
             if (cmd_traj_target_pulse) begin
                 // 1. 串口下发轨迹控制帧 (CMD=0x02): 更新目标角与模式
-                active_target_alpha_q16 <= param_target_alpha_q16;
+                active_target_alpha_q16 <= (param_traj_mode == 2'b10) ? 32'sd0 : param_target_alpha_q16;
                 active_target_trig      <= 1'b1;
                 case (param_traj_mode)
                     2'b00:   traj_mode <= 2'd0; // Mode 0 (0° 定点保持)
@@ -459,22 +459,25 @@ module j280_hw_top #(
     // 已记录在 doc/agent/实物调参记录_2026-10-20.md §9, 尚未构建验证。
     // 2026-10-22 优化闭环: 按轨迹模式分档 (mode 0: 0.15 rad, mode 1~3: 0.50 rad)
     localparam signed [31:0] INT_LIMIT_MODE0_Q16   = 32'sd0;          // Mode 0 禁用积分，消除慢摆
-    localparam signed [31:0] INT_LIMIT_SERVO_Q16   = 32'sd32768;      // ±0.50 rad (定点伺服/跟踪模式，克服 110 PWM 静摩擦)
+    localparam signed [31:0] INT_LIMIT_SERVO_Q16   = 32'sd0;          // Mode 1/2 禁用积分，彻底根除 0.27Hz 积分慢摆自持极限环
     localparam signed [31:0] INT_ACCUM_MODE0_LIMIT = 32'sd0;          // Mode 0 积分累加限幅为 0
-    localparam signed [31:0] INT_ACCUM_SERVO_LIMIT = 32'sd262144000;  // ÷8 积分率下对应 ±0.50 rad 饱和量
-    localparam signed [31:0] INT_THETA_THRESH_Q16  = 32'sd11439;      // 摆杆自平衡区积分门限: 拓宽至 ±10.0° (0.17453 rad * 65536) 消除实测误冻结
+    localparam signed [31:0] INT_ACCUM_SERVO_LIMIT = 32'sd0;          // Mode 1/2 积分累加限幅为 0
+    localparam signed [31:0] INT_THETA_THRESH_Q16  = 32'sd11439;      // 摆杆自平衡区积分门限: ±10.0°
+    localparam signed [31:0] INT_ALPHA_THRESH_Q16  = 32'sd4575;       // 转臂位置误差积分分离门限: ±4.0° (仅当转臂进入目标近邻区才开启积分，消除大位移过程积分风积饱和)
 
     wire signed [31:0] int_limit_q16_curr   = (traj_mode == 2'd0) ? INT_LIMIT_MODE0_Q16 : INT_LIMIT_SERVO_Q16;
     wire signed [31:0] int_accum_limit_curr = (traj_mode == 2'd0) ? INT_ACCUM_MODE0_LIMIT : INT_ACCUM_SERVO_LIMIT;
     reg signed [31:0] alpha_int_accum;
 
-    // 条件 LQI 积分 (Freeze Anti-Windup):
-    // 1. 仅当摆杆处于自平衡稳定区 (|theta_err_q16| < 10.0°) 且 lqr_en 时累加；
-    // 2. 叠加速率 1/8 (每 8 ms 等效一次)，抑制 0.27 Hz 积分驱动慢模态；
-    // 3. 摆杆脱离 10.0° 稳定区时指数退饱和 (~0.4%/ms)，杜绝大幅抖动期积分硬顶锁死。
-    // 诊断开关: 置 0 可完全关闭转臂积分（2026-10-20 已用于验证慢摆来源）。
+    // 条件 LQI 积分 (带积分分离的 Freeze Anti-Windup):
+    // 1. 仅当摆杆处于自平衡稳定区 (|theta_err| < 10.0°) 且转臂进入目标近邻区 (|alpha_err| < 4.0°) 时才积分；
+    // 2. 叠加速率 1/8 (每 8 ms 等效一次)，彻底消除 0.27 Hz 自激大极限环；
+    // 3. 摆杆或转臂脱离门限时温和退饱和衰减。
     localparam INTEGRAL_ENABLE = 1'b1;
-    wire int_accum_en = INTEGRAL_ENABLE && lqr_en && (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16) && (traj_mode != 2'd0);
+    wire alpha_in_int_window = (alpha_err_q16 > -INT_ALPHA_THRESH_Q16) && (alpha_err_q16 < INT_ALPHA_THRESH_Q16);
+    wire int_accum_en = INTEGRAL_ENABLE && lqr_en && 
+                        (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16) && 
+                        alpha_in_int_window && (traj_mode != 2'd0);
     wire signed [31:0] accum_leaked = alpha_int_accum;
 
     always @(posedge clk_50m or negedge rst_n) begin
@@ -562,12 +565,19 @@ module j280_hw_top #(
     // 偏离 > ±4.5° 时线性连续平滑拉回。
     // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度。
     localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147; // ±4.5° (0.07854 rad * 65536)
+    localparam signed [31:0] ARM_DEADZONE_SERVO_Q16 = 32'sd5147; // ±4.5° (与 Mode 0 一致，彻底消除慢摆极限环)
 
     wire signed [31:0] alpha_err_mode0_deadzone =
         (alpha_err_clamped > ARM_DEADZONE_MODE0_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_MODE0_Q16) :
         ((alpha_err_clamped < -ARM_DEADZONE_MODE0_Q16) ? (alpha_err_clamped + ARM_DEADZONE_MODE0_Q16) : 32'sd0);
 
-    wire signed [31:0] alpha_err_selected = (traj_mode == 2'd0) ? alpha_err_mode0_deadzone : alpha_err_clamped;
+    wire signed [31:0] alpha_err_servo_deadzone =
+        (alpha_err_clamped > ARM_DEADZONE_SERVO_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_SERVO_Q16) :
+        ((alpha_err_clamped < -ARM_DEADZONE_SERVO_Q16) ? (alpha_err_clamped + ARM_DEADZONE_SERVO_Q16) : 32'sd0);
+
+    wire signed [31:0] alpha_err_selected = 
+        (traj_mode == 2'd0) ? alpha_err_mode0_deadzone :
+        ((traj_mode == 2'd1 || traj_mode == 2'd2) ? alpha_err_servo_deadzone : alpha_err_clamped);
 
     // 平衡捕获分阶接入与 1 拍流水打拍寄存器 (对齐 AGENTS.md §3.4 规范):
     // 切断转臂编码器与轨迹减法至 LQR 乘法器的长组合路径，确保 50MHz 零违例时序收敛

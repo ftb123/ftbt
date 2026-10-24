@@ -151,6 +151,10 @@ class HilSerialTuner:
             return False
 
     def close(self):
+        try:
+            self.stop_motor()
+        except Exception:
+            pass
         if self.ser and self.ser.is_open:
             self.ser.close()
             print(f"[INFO] 串口 {self.port} 已断开。")

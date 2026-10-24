@@ -236,18 +236,21 @@ module traj_gen #(
     // -------------------------------------------------------------------------
     // S 曲线无除法归一化因子与中间位移连线 (纯移位, 0 DSP!)
     // -------------------------------------------------------------------------
-    wire signed [31:0] s_delta_x3 = (s_delta_pos_q16 <<< 1) + s_delta_pos_q16;
-    wire signed [31:0] s_sin_ext    = {{16{sin_q14[15]}}, sin_q14};
-    wire signed [31:0] s_sin_x10430 = (s_sin_ext <<< 13) + (s_sin_ext <<< 11) + (s_sin_ext <<< 7) + (s_sin_ext <<< 6) - (s_sin_ext <<< 1);
-    wire signed [31:0] s_curve_factor_raw = ({15'd0, s_step_cnt[9:0], 6'd0}) - (s_sin_x10430 >>> 14);
-    wire signed [31:0] s_curve_factor_clamped = (s_step_cnt >= TOTAL_STEPS) ? 32'sd65536 :
-                                                ((s_curve_factor_raw < 32'sd0) ? 32'sd0 : s_curve_factor_raw);
+    // S 曲线无除法 Q14 归一化因子与中间位移连线 (纯移位, 0 DSP, 绝对防溢出)
+    wire signed [31:0] s_k_term_q14   = {17'd0, s_step_cnt[9:0], 4'd0}; // k * 16384 / 1024 = k * 16
+    wire signed [31:0] s_sin_ext      = {{16{sin_q14[15]}}, sin_q14};
+    // 2608 = round(16384 / 2*pi) = 2048 + 512 + 48
+    wire signed [31:0] s_sin_x2608    = (s_sin_ext <<< 11) + (s_sin_ext <<< 9) + (s_sin_ext <<< 5) + (s_sin_ext <<< 4);
+    wire signed [31:0] s_sin_term_q14 = s_sin_x2608 >>> 14;
+    wire signed [31:0] s_factor_raw   = s_k_term_q14 - s_sin_term_q14;
+    wire signed [16:0] s_curve_factor_q14 = (s_step_cnt >= TOTAL_STEPS) ? 17'sd16384 :
+                                            ((s_factor_raw < 32'sd0) ? 17'sd0 : s_factor_raw[16:0]);
 
-    wire signed [31:0] s_pos_shifted = mult_result >>> 16;
-    wire signed [31:0] s_vel_shifted = mult_result >>> 14;
-    wire signed [31:0] s_ff_shifted  = mult_result >>> 26;
-    wire signed [15:0] s_ff_clamped  = (s_ff_shifted > 32'sd300) ? 16'sd300 :
-                                       ((s_ff_shifted < -32'sd300) ? -16'sd300 : s_ff_shifted[15:0]);
+    // 加速度前馈计算连线 (mult_result * 3 >>> 26)
+    wire signed [42:0] s_ff_x3 = ({{2{mult_result[40]}}, mult_result} <<< 1) + {{2{mult_result[40]}}, mult_result};
+    wire signed [31:0] s_ff_shifted = s_ff_x3 >>> 26;
+    wire signed [15:0] s_ff_clamped = (s_ff_shifted > 32'sd300) ? 16'sd300 :
+                                      ((s_ff_shifted < -32'sd300) ? -16'sd300 : s_ff_shifted[15:0]);
 
     wire signed [31:0] sine_ff_shifted = mult_result >>> 27;
     wire signed [15:0] sine_ff_clamped = (sine_ff_shifted > 32'sd300) ? 16'sd300 :
@@ -331,7 +334,7 @@ module traj_gen #(
                             time_cnt_5s <= time_cnt_5s + 13'd1;
                         else
                             time_cnt_5s <= 13'd0;
-                    end else if (!s_active && alpha_ref_q16 == 32'sd0) begin
+                    end else if (!s_active) begin
                         // 平滑回 0 完成，无缝激活正弦
                         sine_phase_active <= 1'b1;
                         time_cnt_5s       <= 13'd0;
@@ -353,30 +356,29 @@ module traj_gen #(
                 case (calc_fsm)
                     3'd1: begin
                         // -----------------------------------------------------
-                        // 拍 1: 计算位置乘法操作数
+                        // 拍 1: 计算位置乘法操作数 (Q16 * Q14)
                         // -----------------------------------------------------
                         if (mode_is_sine && sine_phase_active) begin
-                            mult_op_a <= TRAJ_AMP_Q16[23:0];
+                            mult_op_a <= TRAJ_AMP_Q16[17:0];
                             mult_op_b <= sin_q14;
                         end else if (s_active || mode_is_s_curve) begin
-                            s_factor_p1 <= s_curve_factor_clamped;
-                            mult_op_a  <= s_delta_pos_q16[23:0];
-                            mult_op_b  <= (s_step_cnt >= TOTAL_STEPS) ? 17'sd32767 : s_curve_factor_clamped[16:0];
+                            mult_op_a <= s_delta_pos_q16[17:0];
+                            mult_op_b <= (s_step_cnt >= TOTAL_STEPS) ? 17'sd16384 : s_curve_factor_q14;
                         end
                         calc_fsm <= 3'd2;
                     end
 
                     3'd2: begin
                         // -----------------------------------------------------
-                        // 拍 2: 锁存位置乘积, 准备速度乘法操作数
+                        // 拍 2: 锁存位置乘积 (Q30 >>> 14 = Q16), 准备速度乘法
                         // -----------------------------------------------------
-                        pos_product <= mult_result[31:0];
+                        pos_product <= mult_result >>> 14;
 
                         if (mode_is_sine && sine_phase_active) begin
-                            mult_op_a <= TRAJ_VMAX_Q16[23:0];
+                            mult_op_a <= TRAJ_VMAX_Q16[17:0];
                             mult_op_b <= cos_q14;
                         end else if (s_active || mode_is_s_curve) begin
-                            mult_op_a <= s_delta_pos_q16[23:0];
+                            mult_op_a <= s_delta_pos_q16[17:0];
                             mult_op_b <= (16'sd16384 - cos_q14); // (1 - cos)
                         end
                         calc_fsm <= 3'd3;
@@ -384,16 +386,16 @@ module traj_gen #(
 
                     3'd3: begin
                         // -----------------------------------------------------
-                        // 拍 3: 锁存速度乘积, 准备加速度前馈乘法操作数
+                        // 拍 3: 锁存速度乘积 (Q30 >>> 14 = Q16), 准备加速度前馈乘法
                         // -----------------------------------------------------
-                        vel_product <= mult_result[31:0];
+                        vel_product <= mult_result >>> 14;
 
                         if (mode_is_sine && sine_phase_active) begin
-                            mult_op_a <= -TRAJ_ACCMAX_Q16[23:0];
+                            mult_op_a <= -TRAJ_ACCMAX_Q16[17:0];
                             mult_op_b <= sin_q14;
                         end else if (s_active || mode_is_s_curve) begin
-                            // 前馈项: 3 * delta * sin (3*delta = (delta<<1) + delta)
-                            mult_op_a <= s_delta_x3[23:0];
+                            // 前馈项: delta * sin
+                            mult_op_a <= s_delta_pos_q16[17:0];
                             mult_op_b <= sin_q14;
                         end
                         calc_fsm <= 3'd4;
@@ -424,9 +426,9 @@ module traj_gen #(
                                 dalpha_ref_q16 <= 32'sd0;
                                 pwm_ff_duty    <= 16'sd0;
                             end else begin
-                                alpha_ref_q16  <= s_start_pos_q16 + (pos_product >>> 16);
-                                dalpha_ref_q16 <= s_vel_shifted;
-                                pwm_ff_duty    <= s_ff_clamped;
+                                alpha_ref_q16  <= s_start_pos_q16 + pos_product;
+                                dalpha_ref_q16 <= 32'sd0; // 定点伺服阻尼保持纯速度反馈 (对齐黄金模型与工业标杆，消除微分踢与失稳)
+                                pwm_ff_duty    <= 16'sd0;
                             end
                         end
                         calc_fsm <= 3'd0;

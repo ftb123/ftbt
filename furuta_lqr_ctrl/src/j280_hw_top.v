@@ -187,7 +187,7 @@ module j280_hw_top #(
     wire               param_ff_en;
     wire               cmd_traj_target_pulse;
 
-    localparam [11:0] DEF_ZERO_OFFSET = 12'd3197; // 实物真机绝对垂直倒立自然平衡重心 (3196偏负/3199偏正, 折中黄金点 3197)
+    localparam [11:0] DEF_ZERO_OFFSET = 12'd3196; // 实物真机绝对垂直倒立自然平衡重心 (多轮静态锁死段实测 ADC 中位数黄金点 3196)
 
     wire [11:0] raw_adc_data;
     wire        sample_done;
@@ -334,6 +334,8 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     wire signed [31:0] theta_err_q16;
     wire signed [31:0] dtheta_q16;
+    reg  signed [5:0]  zero_adapt_off; // [-8, +8] 码值范围 (6位有符号数)
+    wire [11:0]        zero_eff = zero_offset_reg + {{6{zero_adapt_off[5]}}, zero_adapt_off};
 
     angle_sensor_reader #(
         .CLK_FREQ_HZ   (50_000_000),
@@ -347,7 +349,7 @@ module j280_hw_top #(
         .spi_cs_n      (),
         .spi_sclk      (),
         .spi_miso      (1'b0),
-        .zero_offset_raw(zero_offset_reg),
+        .zero_offset_raw(zero_eff),
         .ext_raw_valid (calc_en_pulse),       // 1ms 控制主节拍注入
         .ext_raw_data  (par_raw_adc_12bit),   // 3PA1030 12 位映射码值
         .raw_adc_data  (raw_adc_data),
@@ -404,43 +406,23 @@ module j280_hw_top #(
                                   ((traj_mode != 2'd0) ? 2'b01 : 2'b00);
 
     // -------------------------------------------------------------------------
-    // 8b. Mode 0 转臂停稳重锚定 (Stall Re-anchor)
+    // 8b. Mode 0 转臂停稳重锚定 (Stall Re-anchor) 与双计数器分离架构
     // -------------------------------------------------------------------------
-    // 每 200 ms 比较一次转臂位置: 窗口内位移 <= 2 个脉冲 (0.18 deg, 206 Q16) 且摆杆在平衡区
-    // (|theta| <= 2.5 deg = 2860 Q16)，即判定转臂已被静摩擦停稳，把位置参考 alpha_ref 重锚定到当前
-    // 实际位置 -> K3 位置误差归零，不再把已停稳的转臂拉回旧原点 (消除 "拉回-冲过-再拉回" 往复)。
-    // 仅 BALANCE + Mode 0 生效；伺服/正弦模式不重锚定。
-    localparam [7:0]          REBASE_WIN_MS     = 8'd200;
-    localparam signed [31:0]  REBASE_MOVE_Q16   = 32'sd206;
-    localparam signed [31:0]  REBASE_THETA_Q16  = 32'sd2860;
-    reg [7:0]          rebase_win_cnt;
+    localparam [8:0]          REBASE_WIN_MS     = 9'd200;    // 持续停稳满 200ms
+    localparam [8:0]          ZERO_ADAPT_WIN_MS = 9'd300;    // 寻零需持续停稳满 300ms
+    localparam signed [31:0]  REBASE_MOVE_Q16   = 32'sd206;  // 窗口内位移 <= 2 脉冲 (0.18 deg)
+    localparam signed [31:0]  REBASE_THETA_Q16  = 32'sd1144; // 重锚定要求持续 200ms |theta| <= 1.0 deg (严防折返顶点误重锚定)
+    localparam signed [31:0]  STALL_THETA_Q16   = 32'sd1716; // 停稳静默 pk4 要求持续 200ms |theta| <= 1.5 deg (容忍异位微倾)
+    reg [8:0]          rebase_win_cnt;
+    reg [8:0]          arm_stall_cnt;
     reg signed [31:0]  rebase_alpha_snap;
+    reg signed [31:0]  stall_alpha_snap;
     reg                rebase_en;
     wire signed [31:0] rebase_move   = alpha_rad_q16 - rebase_alpha_snap;
     wire [31:0]        rebase_move_a = rebase_move[31] ? (-rebase_move) : rebase_move;
+    wire signed [31:0] stall_move    = alpha_rad_q16 - stall_alpha_snap;
+    wire [31:0]        stall_move_a  = stall_move[31]  ? (-stall_move)  : stall_move;
     wire [31:0]        rebase_theta_a = theta_err_q16[31] ? (-theta_err_q16) : theta_err_q16;
-    always @(posedge clk_50m or negedge rst_n) begin
-        if (!rst_n) begin
-            rebase_win_cnt    <= 8'd0;
-            rebase_alpha_snap <= 32'sd0;
-            rebase_en         <= 1'b0;
-        end else begin
-            rebase_en <= 1'b0;
-            if (fsm_state != 2'd2 || traj_mode != 2'd0) begin
-                rebase_win_cnt    <= 8'd0;
-                rebase_alpha_snap <= alpha_rad_q16;
-            end else if (sample_done) begin
-                if (rebase_move_a > REBASE_MOVE_Q16 || rebase_theta_a > REBASE_THETA_Q16) begin
-                    rebase_win_cnt    <= 8'd0;
-                    rebase_alpha_snap <= alpha_rad_q16;
-                end else if (rebase_win_cnt >= REBASE_WIN_MS) begin
-                    rebase_en <= 1'b1; // 持续停稳满 200ms 后每 1ms 触发一阶平滑重锚定
-                end else begin
-                    rebase_win_cnt <= rebase_win_cnt + 8'd1;
-                end
-            end
-        end
-    end
 
     traj_gen #(
         .CLK_FREQ_HZ(50_000_000),
@@ -611,7 +593,7 @@ module j280_hw_top #(
     // 纯靠转臂速度阻尼 (K4) 将微动动能耗散衰减，使转臂稳定吸附于减速箱齿隙静摩擦区内；
     // 偏离 > ±4.5° 时线性连续平滑拉回。
     // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度。
-    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147; // ±4.5° (0.07854 rad * 65536, 容纳摆杆半周期减速滑行, 引导转臂沉入静摩擦自锁)
+    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147;  // ±4.5° (0.07854 rad * 65536, 容纳摆杆半周期减速滑行, 引导转臂沉入静摩擦自锁)
 
     wire signed [31:0] alpha_err_mode0_deadzone =
         (alpha_err_clamped > ARM_DEADZONE_MODE0_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_MODE0_Q16) :
@@ -786,14 +768,118 @@ module j280_hw_top #(
         (abs_dtheta <= 32'sd29491) ? (dtheta_q16 >>> 1) :
         (dtheta_q16[31] ? (dtheta_q16 + 32'sd14745) : (dtheta_q16 - 32'sd14745));
 
-    wire signed [31:0] lqr_theta_in  = (traj_mode == 2'd0) ? theta_err_mode0_deadzone : theta_smooth_curr;
-    wire signed [31:0] lqr_dtheta_in = (traj_mode == 2'd0) ? dtheta_mode0_soft         : dtheta_q16;
-    wire signed [31:0] lqr_dalpha_in = lqr_dalpha_err_q16;
-
+    // -------------------------------------------------------------------------
+    // 11e. 双计数器分离停稳重锚定、防追随倒杆重力寻零器与停稳态 pk4 静默
+    // -------------------------------------------------------------------------
     wire signed [15:0] lqr_pwm_k1;
     wire signed [15:0] lqr_pwm_k2;
     wire signed [15:0] lqr_pwm_k3;
     wire signed [15:0] lqr_pwm_k4;
+
+    wire [31:0] abs_theta_filtered = theta_filtered_mode0[31] ? (-theta_filtered_mode0) : theta_filtered_mode0;
+
+    // 计数器 1 (rebase_win_cnt): 严格对齐 5e736db 判据，要求转臂位移 <= 2 脉冲且 |theta| <= 1.0° 连续保持满 200ms，
+    // 彻底杜绝动态摆动折返顶点 (摆杆斜倾通过 0° 仅数十毫秒) 误触发 rebase_en！
+    // 计数器 2 (arm_stall_cnt): 要求转臂位移 <= 2 脉冲且 |theta| <= 1.5° 连续保持满 200ms/300ms，
+    // 用于屏蔽静态 1 脉冲边沿抖动产生的 pk4 毛刺，并在异位停稳时引导 zero_eff 对齐真实物理铅垂线。
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            rebase_win_cnt    <= 9'd0;
+            arm_stall_cnt     <= 9'd0;
+            rebase_alpha_snap <= 32'sd0;
+            stall_alpha_snap  <= 32'sd0;
+            rebase_en         <= 1'b0;
+        end else begin
+            rebase_en <= 1'b0;
+            if (fsm_state != 2'd2 || traj_mode != 2'd0) begin
+                rebase_win_cnt    <= 9'd0;
+                arm_stall_cnt     <= 9'd0;
+                rebase_alpha_snap <= alpha_rad_q16;
+                stall_alpha_snap  <= alpha_rad_q16;
+            end else if (sample_done) begin
+                // 1. 严格铅垂重锚定计数器 (|Δpulse| <= 2 且 |theta| <= 1.0°)
+                if (rebase_move_a > REBASE_MOVE_Q16 || rebase_theta_a > REBASE_THETA_Q16) begin
+                    rebase_win_cnt    <= 9'd0;
+                    rebase_alpha_snap <= alpha_rad_q16;
+                end else if (rebase_win_cnt >= REBASE_WIN_MS) begin
+                    rebase_en <= 1'b1;
+                end else begin
+                    rebase_win_cnt <= rebase_win_cnt + 9'd1;
+                end
+
+                // 2. 宽容异位停稳计数器 (|Δpulse| <= 2 且 |theta| <= 1.5°)
+                if (stall_move_a > REBASE_MOVE_Q16 || rebase_theta_a > STALL_THETA_Q16) begin
+                    arm_stall_cnt    <= 9'd0;
+                    stall_alpha_snap <= alpha_rad_q16;
+                end else if (arm_stall_cnt < 9'd400) begin
+                    arm_stall_cnt <= arm_stall_cnt + 9'd1;
+                end
+            end
+        end
+    end
+
+    // 防追随倒杆重力寻零器 (限幅 [-8, +8] 码值 = 3190~3206):
+    // 仅当转臂已持续停稳满 300ms (arm_stall_cnt >= 300)、摆杆角速度极小 (|dtheta| <= 0.19 rad/s = 12288 Q16)
+    // 且摆角位于 0.20° < |theta| <= 1.20° (228 ~ 1373 Q16) 时，每 128ms 步进 ±1 码值，引导异位停顿进入 <= 1.0° 重锚定区；
+    // 当转臂处于运动状态 (arm_stall_cnt < 50) 时，每 512ms 向 0 衰减 1 码值恢复基准 3198。
+    wire zero_adapt_step_en = (fsm_state == 2'd2) && (traj_mode == 2'd0) &&
+                              (arm_stall_cnt >= ZERO_ADAPT_WIN_MS) &&
+                              (abs_dtheta <= 32'd12288) &&
+                              (abs_theta_filtered > 32'sd228) && (abs_theta_filtered <= 32'sd1373);
+
+    wire zero_decay_en = (fsm_state == 2'd2) && (traj_mode == 2'd0) &&
+                         (arm_stall_cnt < 9'd50) && (zero_adapt_off != 6'sd0);
+
+    reg [6:0] zero_adapt_div; // 0 ~ 127 (128ms)
+    reg [8:0] zero_decay_div; // 0 ~ 511 (512ms)
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            zero_adapt_off <= 6'sd0;
+            zero_adapt_div <= 7'd0;
+            zero_decay_div <= 9'd0;
+        end else if (fsm_state == 2'd0 || traj_mode != 2'd0 || param_zero_updated_pulse || sw3_trigger) begin
+            zero_adapt_off <= 6'sd0;
+            zero_adapt_div <= 7'd0;
+            zero_decay_div <= 9'd0;
+        end else if (sample_done) begin
+            if (zero_adapt_step_en) begin
+                if (zero_adapt_div == 7'd127) begin
+                    zero_adapt_div <= 7'd0;
+                    if (theta_filtered_mode0 > 32'sd0 && zero_adapt_off < 6'sd8)
+                        zero_adapt_off <= zero_adapt_off + 6'sd1;
+                    else if (theta_filtered_mode0 < 32'sd0 && zero_adapt_off > -6'sd8)
+                        zero_adapt_off <= zero_adapt_off - 6'sd1;
+                end else begin
+                    zero_adapt_div <= zero_adapt_div + 7'd1;
+                end
+            end else begin
+                zero_adapt_div <= 7'd0;
+            end
+
+            if (zero_decay_en) begin
+                if (zero_decay_div == 9'd511) begin
+                    zero_decay_div <= 9'd0;
+                    if (zero_adapt_off > 6'sd0)
+                        zero_adapt_off <= zero_adapt_off - 6'sd1;
+                    else if (zero_adapt_off < 6'sd0)
+                        zero_adapt_off <= zero_adapt_off + 6'sd1;
+                end else begin
+                    zero_decay_div <= zero_decay_div + 9'd1;
+                end
+            end else begin
+                zero_decay_div <= 9'd0;
+            end
+        end
+    end
+
+    // 停稳态 pk4 静默: 持续停稳 >= 200ms (arm_stall_cnt >= 200, |theta| <= 1.5°) 时强制 pk4 = 0
+    wire stall_dalpha_mute = (fsm_state == 2'd2) && (traj_mode == 2'd0) &&
+                             (arm_stall_cnt >= REBASE_WIN_MS);
+
+    wire signed [31:0] lqr_theta_in  = (traj_mode == 2'd0) ? theta_err_mode0_deadzone : theta_smooth_curr;
+    wire signed [31:0] lqr_dtheta_in = (traj_mode == 2'd0) ? dtheta_mode0_soft         : dtheta_q16;
+    wire signed [31:0] lqr_dalpha_in = stall_dalpha_mute   ? 32'sd0                    : lqr_dalpha_err_q16;
 
     furuta_lqr_ctrl u_lqr_core (
         .clk        (clk_50m),
@@ -977,7 +1063,7 @@ module j280_hw_top #(
         .soft_limit_err       (soft_limit_err),
         .traj_mode            (traj_mode),
         .raw_adc              (raw_adc_data),
-        .zero_offset          (zero_offset_reg),
+        .zero_offset          (zero_eff),
         .theta_err_q16        (theta_err_q16),
         .alpha_rad_q16        (alpha_rad_q16),
         .pulse_count          (pulse_count),

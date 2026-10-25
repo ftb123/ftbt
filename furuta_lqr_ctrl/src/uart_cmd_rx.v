@@ -24,13 +24,13 @@ module uart_cmd_rx #(
     parameter integer UART_BAUD   = 115_200,
     // 默认基准控制参数 (实物闭环长稳验证达标最优常数: 保持率与无漂移兼顾)
     parameter signed [17:0] DEF_K1 = -18'sd16500,          // -16.113 V/rad (2026-10-20 实测最优内环刚度)
-    parameter signed [17:0] DEF_K2 = -18'sd850,            // -0.830 V/(rad/s) (实测最优平滑阻尼: 摆杆 TH_rms 达 2.25° 极佳姿态)
-    parameter signed [17:0] DEF_K3 = -18'sd1600,           // -1.563 V/rad (消除往复拉扯弹跳势能)
-    parameter signed [17:0] DEF_K4_MIN = -18'sd4800,       // -4.688 V/(rad/s) (微动强阻尼促成静摩擦自锁)
-    parameter signed [17:0] DEF_K4_MAX = -18'sd3200,       // -3.125 V/(rad/s) (高速段回到弱阻尼, 避免捕获瞬态过制动)
+    parameter signed [17:0] DEF_K2 = -18'sd1020,           // -0.996 V/(rad/s) (强微分阻尼, 抵消 pk4 使摆杆刹停在自锁核内)
+    parameter signed [17:0] DEF_K3 = -18'sd600,            // -0.586 V/rad (抑制大偏角非最小相位冲浪, 确保异位停顿满足 <=1.1° 重锚定判据)
+    parameter signed [17:0] DEF_K4_MIN = -18'sd4800,       // -4.688 V/(rad/s) (低速强阻尼抑制外围滑行, 停稳 200ms 后自动切除齿隙微振)
+    parameter signed [17:0] DEF_K4_MAX = -18'sd3200,       // -3.125 V/(rad/s) (高速段适度阻尼, 兼顾捕获瞬态收敛)
     parameter signed [17:0] DEF_K4 = DEF_K4_MIN,           // 兼容原有 DEF_K4 参数名
     parameter signed [31:0] DEF_KICK_ACC_Q16 = 32'sd857222, // 13.08 rad/s^2 * 65536 (实测平滑起摆冲顶推力)
-    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3197     // 默认垂直绝对零位基准 (实测真机自然重心平衡点 3197)
+    parameter [11:0]        DEF_ZERO_OFFSET   = 12'd3196     // 默认垂直绝对零位基准 (多轮静态锁死段实测 ADC 中位数黄金点 3196)
 )(
     input  wire                   clk,
     input  wire                   rst_n,

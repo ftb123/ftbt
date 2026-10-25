@@ -354,9 +354,14 @@ module traj_gen #(
             end
 
             // Mode 0 转臂停稳一阶平滑重锚定: rebase_en 比 calc_en 晚一拍到达, 放在 calc_en 门控之外
-            // 采用 >>> 3 一阶平滑逼近 (tau = 8ms), 彻底消除 pk3 突变阶跃冲击
-            if (mode_is_zero && rebase_en)
-                captured_alpha_q16 <= captured_alpha_q16 + ((alpha_catch_q16 - captured_alpha_q16) >>> 3);
+            // 采用 >>> 6 慢速一阶平滑逼近 (tau = 64ms), 当余差 <= 512 Q16 (0.45°) 时直接对齐消除截断余数
+            if (mode_is_zero && rebase_en) begin
+                if ((alpha_catch_q16 - captured_alpha_q16) <= 32'sd512 &&
+                    (alpha_catch_q16 - captured_alpha_q16) >= -32'sd512)
+                    captured_alpha_q16 <= alpha_catch_q16;
+                else
+                    captured_alpha_q16 <= captured_alpha_q16 + ((alpha_catch_q16 - captured_alpha_q16) >>> 6);
+            end
 
             // 1ms 控制脉冲
             if (calc_en) begin

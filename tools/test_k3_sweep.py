@@ -58,21 +58,55 @@ def send_zero_offset(ser, zero_val):
     ser.flush()
     time.sleep(0.1)
 
-def run_test(k3_val, zero_val=3196, k4_min_val=-4800, duration=15.0):
+def run_test(k3_val=-1600, zero_val=3198, k4_min_val=-4100, k4_max_val=-2800, k2_val=-980, duration=25.0):
     print("="*65)
-    print(f"  Testing Online K3 = {k3_val}, K4_min = {k4_min_val}, ZERO = {zero_val} for {duration} seconds")
+    print(f"  Testing Online K2={k2_val}, K3={k3_val}, K4_min={k4_min_val}, K4_max={k4_max_val}, ZERO={zero_val} for {duration}s")
     print("="*65)
 
-    ser = serial.Serial("COM4", 115200, timeout=0.05)
+    import serial.tools.list_ports
+    ports = [p.device for p in serial.tools.list_ports.comports() if "CH340" in p.description or p.device in ("COM4", "COM8")]
+    port_name = ports[0] if ports else "COM8"
+    ser = serial.Serial(port_name, 115200, timeout=0.05)
     ser.reset_input_buffer()
     ser.reset_output_buffer()
 
     frames = []
     t_start_balance = None
     try:
+        # Ensure motor is stopped and pendulum has fallen to hanging position (raw_adc < 1800)
+        ser.write(b"E")
+        ser.write(b"X")
+        ser.flush()
+        time.sleep(0.1)
+        t_wait_hang = time.time()
+        nudged = False
+        calm_cnt = 0
+        while time.time() - t_wait_hang < 18.0:
+            f_chk = read_frame(ser)
+            if f_chk:
+                if 880 <= f_chk["raw_adc"] <= 965 and abs(f_chk["theta_deg"]) > 158.0:
+                    calm_cnt += 1
+                    if calm_cnt >= 15: # ~0.75s continuously calm near bottom 916
+                        time.sleep(1.5)
+                        break
+                else:
+                    calm_cnt = 0
+                if not nudged and (time.time() - t_wait_hang > 1.5) and f_chk["raw_adc"] > 3000:
+                    # Gently nudge out of upright stiction lock so it falls to hanging
+                    send_zero_offset(ser, 2950)
+                    ser.write(b"S")
+                    ser.flush()
+                    time.sleep(0.15)
+                    ser.write(b"E")
+                    ser.write(b"X")
+                    ser.flush()
+                    send_zero_offset(ser, zero_val)
+                    nudged = True
+            time.sleep(0.05)
+
         # Send params
-        send_params(ser, k1=-16500, k2=-850, k3=k3_val, k4_min=k4_min_val, k4_max=-3200, kick=857222)
-        print(f"[1] Injected K3 = {k3_val}, K4_min = {k4_min_val}")
+        send_params(ser, k1=-16500, k2=k2_val, k3=k3_val, k4_min=k4_min_val, k4_max=k4_max_val, kick=857222)
+        print(f"[1] Injected K2 = {k2_val}, K3 = {k3_val}, K4_min = {k4_min_val}, K4_max = {k4_max_val}")
         time.sleep(0.05)
         send_zero_offset(ser, zero_val)
         print(f"[1b] Injected ZERO = {zero_val}")
@@ -84,15 +118,20 @@ def run_test(k3_val, zero_val=3196, k4_min_val=-4800, duration=15.0):
         time.sleep(0.2)
 
         print("[3] Starting motor with 'S' into automatic swing-up...")
+        ser.reset_input_buffer()
         ser.write(b"S")
         ser.flush()
 
         t_launch = time.time()
         captured = False
+        last_print = 0.0
 
         while time.time() - t_launch < 8.0:
             f = read_frame(ser)
             if f:
+                if time.time() - last_print >= 1.0:
+                    print(f"    [swing] t={time.time()-t_launch:.2f}s S={f['state']} EN={f['motor_en']} ADC={f['raw_adc']} TH={f['theta_deg']} PWM={f['pwm_duty']}")
+                    last_print = time.time()
                 if f["state"] == 2 and not captured:
                     captured = True
                     t_start_balance = time.time()
@@ -201,7 +240,9 @@ def run_test(k3_val, zero_val=3196, k4_min_val=-4800, duration=15.0):
 
 if __name__ == "__main__":
     k3 = int(sys.argv[1]) if len(sys.argv) > 1 else -1600
-    k4min = int(sys.argv[2]) if len(sys.argv) > 2 else -4800
-    zero = int(sys.argv[3]) if len(sys.argv) > 3 else 3196
-    dur = float(sys.argv[4]) if len(sys.argv) > 4 else 15.0
-    run_test(k3, zero_val=zero, k4_min_val=k4min, duration=dur)
+    k4min = int(sys.argv[2]) if len(sys.argv) > 2 else -3500
+    zero = int(sys.argv[3]) if len(sys.argv) > 3 else 3198
+    dur = float(sys.argv[4]) if len(sys.argv) > 4 else 25.0
+    k4max = int(sys.argv[5]) if len(sys.argv) > 5 else -2400
+    k2 = int(sys.argv[6]) if len(sys.argv) > 6 else -980
+    run_test(k3, zero_val=zero, k4_min_val=k4min, k4_max_val=k4max, k2_val=k2, duration=dur)

@@ -34,16 +34,19 @@ module traj_gen #(
     output reg  signed [31:0]     alpha_ref_q16,    // 目标位置参考 (rad, Q12.16)
     output reg  signed [31:0]     dalpha_ref_q16,   // 目标速度前馈 (rad/s, Q12.16)
     output reg  signed [31:0]     theta_ref_ff_q16, // 摆杆预倾角前馈 (rad, Q12.16)
-    output reg  signed [15:0]     pwm_ff_duty       // 动力学前馈 PWM 输出 (有符号 16 位)
+    output reg  signed [15:0]     pwm_ff_duty,      // 动力学前馈 PWM 输出 (有符号 16 位)
+    output wire                   s_active_out      // S 曲线运行中标志 (1: 轨迹执行中; 0: 轨迹已结束定点保持)
 );
+
+    assign s_active_out = s_active;
 
     // -------------------------------------------------------------------------
     // 常数定义 (Q12.16)
     // -------------------------------------------------------------------------
-    localparam integer       TOTAL_STEPS       = 1024;        // 规划总步数 (1024ms)
-    localparam signed [31:0] TRAJ_AMP_Q16      = 32'sd16105;  // 14.08 deg (0.24574 rad * 65536) -> 1.775x 机械谐振放大后实际输出严格对齐 25.00 deg
-    localparam signed [31:0] TRAJ_VMAX_Q16     = 32'sd20238;  // A*2*pi*f = 0.3088 rad/s * 65536
-    localparam signed [31:0] TRAJ_ACCMAX_Q16   = 32'sd25430;  // A*(2*pi*f)^2 = 0.3880 rad/s^2 * 65536
+    localparam integer       TOTAL_STEPS       = 2048;        // 规划总步数 (2048ms = 2.048s 黄金无除法架构)
+    localparam signed [31:0] TRAJ_AMP_Q16      = 32'sd15375;  // 13.44 deg (实物机械共振放大后精确对齐 ±25.00 deg)
+    localparam signed [31:0] TRAJ_VMAX_Q16     = 32'sd19320;  // A*2*pi*f = 0.2948 rad/s * 65536
+    localparam signed [31:0] TRAJ_ACCMAX_Q16   = 32'sd24278;  // A*(2*pi*f)^2 = 0.3705 rad/s^2 * 65536
 
     // -------------------------------------------------------------------------
     // 模式译码与状态管理
@@ -205,7 +208,7 @@ module traj_gen #(
     reg signed [31:0] s_start_pos_q16;
     reg signed [31:0] s_target_pos_q16;
     reg signed [31:0] s_delta_pos_q16;
-    reg [10:0]        s_step_cnt;
+    reg [11:0]        s_step_cnt;
     reg               s_active;
 
     // -------------------------------------------------------------------------
@@ -215,19 +218,16 @@ module traj_gen #(
     reg        sine_phase_active;
     reg        sine_ramp_done;
 
-    // 0.2Hz 正弦 84.4° (30步, 1.17s) 机械动力学滞后超前补偿:
-    // 固定 30 步超前，保证瞬时角频率严格恒定 0.20Hz，彻底消除扫频引起的瞬态晃动
-    localparam [6:0] SINE_PHASE_LEAD_STEPS = 7'd30;
+    // 0.2Hz 正弦相位对齐: 4 步超前 (约 156ms) 补偿机械传动滞后
+    localparam [6:0] SINE_PHASE_LEAD_STEPS = 7'd4;
 
-    // 1024ms 平滑幅值包络展开 (纯无乘法移位, 0 DSP 占用):
-    // 切入瞬间由严格 0.000 rad 平滑渐进展开至 100% 全幅值，彻底消除切入阶跃，摆杆零冲击
-    wire signed [31:0] amp_ramped_q16    = (time_cnt_5s <<< 4) - (time_cnt_5s >>> 2);
-    wire signed [31:0] vmax_ramped_q16   = (time_cnt_5s <<< 4) + (time_cnt_5s <<< 2) - (time_cnt_5s >>> 2);
-    wire signed [31:0] accmax_ramped_q16 = (time_cnt_5s <<< 4) + (time_cnt_5s <<< 3) + time_cnt_5s;
-
-    wire signed [31:0] active_amp_q16    = sine_ramp_done ? TRAJ_AMP_Q16 : amp_ramped_q16;
-    wire signed [31:0] active_vmax_q16   = sine_ramp_done ? TRAJ_VMAX_Q16 : vmax_ramped_q16;
-    wire signed [31:0] active_accmax_q16 = sine_ramp_done ? TRAJ_ACCMAX_Q16 : accmax_ramped_q16;
+    // 512ms 快速平滑包络起步 (纯无乘法移位, 0 DSP 占用):
+    // 振幅与速度在 512ms 内平滑展开，彻底消除初始相位超前台阶冲击 (|theta| <= 2.0°)
+    wire signed [31:0] amp_ramped_q16    = (time_cnt_5s <<< 5) - (time_cnt_5s <<< 1); // 30 * t (t=512 -> 15360 ≈ 15375)
+    wire signed [31:0] vmax_ramped_q16   = (time_cnt_5s <<< 5) + (time_cnt_5s <<< 2) + (time_cnt_5s <<< 1); // 38 * t (t=512 -> 19456 ≈ 19320)
+    wire signed [31:0] active_amp_q16    = (time_cnt_5s >= 13'd512) ? TRAJ_AMP_Q16 : amp_ramped_q16;
+    wire signed [31:0] active_vmax_q16   = (time_cnt_5s >= 13'd512) ? TRAJ_VMAX_Q16 : vmax_ramped_q16;
+    wire signed [31:0] active_accmax_q16 = TRAJ_ACCMAX_Q16;
 
     // -------------------------------------------------------------------------
     // 核心时分复用 MULT18X18 硬件乘法器接口 (全模块唯一实例化乘法器)
@@ -254,7 +254,7 @@ module traj_gen #(
     // S 曲线无除法归一化因子与中间位移连线 (纯移位, 0 DSP!)
     // -------------------------------------------------------------------------
     // S 曲线无除法 Q14 归一化因子与中间位移连线 (纯移位, 0 DSP, 绝对防溢出)
-    wire signed [31:0] s_k_term_q14   = {17'd0, s_step_cnt[9:0], 4'd0}; // k * 16384 / 1024 = k * 16
+    wire signed [31:0] s_k_term_q14   = {17'd0, s_step_cnt, 3'd0};  // k * 16384 / 2048 = k * 8
     wire signed [31:0] s_sin_ext      = {{16{sin_q14[15]}}, sin_q14};
     // 2608 = round(16384 / 2*pi) = 2048 + 512 + 48
     wire signed [31:0] s_sin_x2608    = (s_sin_ext <<< 11) + (s_sin_ext <<< 9) + (s_sin_ext <<< 5) + (s_sin_ext <<< 4);
@@ -291,7 +291,7 @@ module traj_gen #(
     //    ddot_alpha = (2*pi / T^2) * delta_pos * sin. T = 1.024s -> 2*pi / T^2 ≈ 5.992 ≈ 6.0
     //    ddot_alpha_scurve_q16 = (delta_sin_q16 <<< 2) + (delta_sin_q16 <<< 1)
     wire signed [31:0] delta_sin_q16         = mult_result >>> 14;
-    wire signed [31:0] ddot_alpha_scurve_q16 = (delta_sin_q16 <<< 2) + (delta_sin_q16 <<< 1);
+    wire signed [31:0] ddot_alpha_scurve_q16 = (delta_sin_q16 <<< 2) + (delta_sin_q16 <<< 1); // T=1.024s -> 2*pi/T^2 ≈ 6.0
     wire signed [47:0] theta_ff_scurve_wide  = (ddot_alpha_scurve_q16 <<< 10) - (ddot_alpha_scurve_q16 <<< 3);
     wire signed [31:0] theta_ff_scurve_raw   = theta_ff_scurve_wide >>> 16;
     wire signed [31:0] theta_ff_scurve_clamped = (theta_ff_scurve_raw > 32'sd9151) ? 32'sd9151 :
@@ -306,7 +306,7 @@ module traj_gen #(
             s_start_pos_q16    <= 32'sd0;
             s_target_pos_q16   <= 32'sd0;
             s_delta_pos_q16    <= 32'sd0;
-            s_step_cnt         <= 11'd1024;
+            s_step_cnt         <= 12'd2048;
             s_active           <= 1'b0;
             time_cnt_5s        <= 13'd0;
             sine_phase_active  <= 1'b0;
@@ -329,7 +329,7 @@ module traj_gen #(
             s_start_pos_q16    <= alpha_catch_q16;
             s_target_pos_q16   <= alpha_catch_q16;
             s_delta_pos_q16    <= 32'sd0;
-            s_step_cnt         <= 11'd1024;
+            s_step_cnt         <= 12'd2048;
             s_active           <= 1'b0;
             time_cnt_5s        <= 13'd0;
             sine_phase_active  <= 1'b0;
@@ -342,10 +342,10 @@ module traj_gen #(
         end else begin
             // 新目标触发 (串口或按键)
             if (target_trig) begin
-                s_start_pos_q16  <= alpha_ref_q16;
+                s_start_pos_q16  <= alpha_catch_q16;
                 s_target_pos_q16 <= target_alpha_q16;
-                s_delta_pos_q16  <= target_alpha_q16 - alpha_ref_q16;
-                s_step_cnt       <= 11'd0;
+                s_delta_pos_q16  <= target_alpha_q16 - alpha_catch_q16;
+                s_step_cnt       <= 12'd0;
                 s_active         <= 1'b1;
                 if (mode_is_sine) begin
                     sine_phase_active <= 1'b0;
@@ -377,7 +377,7 @@ module traj_gen #(
                 // S 曲线步进计数
                 if (s_active) begin
                     if (s_step_cnt < TOTAL_STEPS)
-                        s_step_cnt <= s_step_cnt + 11'd1;
+                        s_step_cnt <= s_step_cnt + 12'd1;
                     else
                         s_active <= 1'b0;
                 end
@@ -408,8 +408,8 @@ module traj_gen #(
                     // (time_cnt_5s * 26844) >> 20 + 30 步 (84.4度恒定超前消除动力学相滞)
                     lut_addr_r <= (((time_cnt_5s * 32'd26844) >> 20) + SINE_PHASE_LEAD_STEPS) & 7'h7F;
                 end else begin
-                    // S 曲线查找表索引: s_step_cnt[9:3]
-                    lut_addr_r <= s_step_cnt[9:3];
+                    // S 曲线查找表索引: s_step_cnt[10:4]
+                    lut_addr_r <= s_step_cnt[10:4];  // 2048 / 16 = 128 点 LUT
                 end
             end else if (calc_fsm != 3'd0) begin
                 case (calc_fsm)
@@ -429,25 +429,23 @@ module traj_gen #(
 
                     3'd2: begin
                         // -----------------------------------------------------
-                        // 拍 2: 锁存位置乘积 (Q30 >>> 14 = Q16), 准备速度乘法
+                        // 拍 2: 准备速度乘法操作数 (此拍末 mult_result 锁存拍 1 位置乘积)
                         // -----------------------------------------------------
-                        pos_product <= mult_result >>> 14;
-
                         if (mode_is_sine && sine_phase_active) begin
                             mult_op_a <= $signed(active_vmax_q16[23:0]);
                             mult_op_b <= cos_q14;
                         end else if (s_active || mode_is_s_curve) begin
                             mult_op_a <= $signed(s_delta_pos_q16[23:0]);
-                            mult_op_b <= (16'sd16384 - cos_q14); // (1 - cos)
+                            mult_op_b <= 17'sd16384 - $signed(cos_q14); // (1 - cos)
                         end
                         calc_fsm <= 3'd3;
                     end
 
                     3'd3: begin
                         // -----------------------------------------------------
-                        // 拍 3: 锁存速度乘积 (Q30 >>> 14 = Q16), 准备加速度前馈乘法
+                        // 拍 3: 锁存位置乘积 (Q30 >>> 14 = Q16), 准备加速度前馈乘法
                         // -----------------------------------------------------
-                        vel_product <= mult_result >>> 14;
+                        pos_product <= mult_result >>> 14;
 
                         if (mode_is_sine && sine_phase_active) begin
                             mult_op_a <= $signed(active_accmax_q16[23:0]);
@@ -462,7 +460,15 @@ module traj_gen #(
 
                     3'd4: begin
                         // -----------------------------------------------------
-                        // 拍 4: 结果输出更新与饱和限幅
+                        // 拍 4: 锁存速度乘积 (Q30 >>> 14 = Q16), 此拍末 mult_result 锁存加速度乘积
+                        // -----------------------------------------------------
+                        vel_product <= mult_result >>> 14;
+                        calc_fsm    <= 3'd5;
+                    end
+
+                    3'd5: begin
+                        // -----------------------------------------------------
+                        // 拍 5: 结果输出更新与饱和限幅
                         // -----------------------------------------------------
                         if (mode_is_zero) begin
                             if (settle_cnt < 12'd800) begin
@@ -479,7 +485,7 @@ module traj_gen #(
                         end else if (mode_is_sine && sine_phase_active) begin
                             alpha_ref_q16    <= pos_product;
                             dalpha_ref_q16   <= vel_product;
-                            theta_ref_ff_q16 <= theta_ff_sine_clamped;
+                            theta_ref_ff_q16 <= 32'sd0;
                             pwm_ff_duty      <= 16'sd0; // 正弦模式关闭前馈力矩，纯闭环跟踪消除负刚度扰动
                         end else begin
                             // S 曲线模式 (定点伺服或正弦模式平滑回 0)
@@ -490,8 +496,10 @@ module traj_gen #(
                                 pwm_ff_duty      <= 16'sd0;
                             end else begin
                                 alpha_ref_q16    <= s_start_pos_q16 + pos_product;
-                                dalpha_ref_q16   <= 32'sd0; // 定点伺服阻尼保持纯速度反馈 (对齐黄金模型与工业标杆，消除微分踢与失稳)
-                                theta_ref_ff_q16 <= theta_ff_scurve_clamped;
+                                dalpha_ref_q16   <= vel_product >>> 1; // 2048ms 规划下的速度前馈
+                                theta_ref_ff_q16 <= 32'sd0;
+                                // 2026-10-27 实测回退: 力矩前馈峰值仅 ±38 PWM, 不足以压过摩擦
+                                // 与 LQR 背离推力, 反而在起步段把摆杆甩到 ±90°。保持关闭。
                                 pwm_ff_duty      <= 16'sd0;
                             end
                         end

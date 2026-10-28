@@ -185,6 +185,8 @@ module j280_hw_top #(
     wire signed [31:0] param_target_alpha_q16;
     wire [1:0]         param_traj_mode;
     wire               param_ff_en;
+    wire               param_cal_en;
+    wire signed [7:0]  param_cal_bias_8;
     wire               cmd_traj_target_pulse;
 
     localparam [11:0] DEF_ZERO_OFFSET = 12'd3196; // 实物真机绝对垂直倒立自然平衡重心 (多轮静态锁死段实测 ADC 中位数黄金点 3196)
@@ -227,7 +229,9 @@ module j280_hw_top #(
         .param_zero_offset_12    (param_zero_offset_12),
         .param_zero_updated_pulse(param_zero_updated_pulse),
         .hw_calib_zero_in        (sw3_calib_val),
-        .hw_calib_pulse_in       (sw3_trigger && adc_has_sampled)
+        .hw_calib_pulse_in       (sw3_trigger && adc_has_sampled),
+        .param_cal_en            (param_cal_en),
+        .param_cal_bias_8        (param_cal_bias_8)
     );
 
     // 双通道控制融合与安全启停仲裁:
@@ -311,8 +315,8 @@ module j280_hw_top #(
                 active_target_trig      <= 1'b1;
                 case (param_traj_mode)
                     2'b00:   traj_mode <= 2'd0; // Mode 0 (0° 定点保持)
-                    2'b01:   traj_mode <= 2'd1; // Mode 1 (S 曲线定点伺服)
-                    2'b10:   traj_mode <= 2'd3; // Mode 2 (0.2Hz 正弦跟踪, 映射至顶层 traj_mode=3)
+                    2'b01:   traj_mode <= (param_target_alpha_q16 < 32'sd0) ? 2'd2 : 2'd1; // Mode 1/2 (S 曲线定点伺服: +45° 或 -45°)
+                    2'b10:   traj_mode <= 2'd3; // Mode 3 (0.2Hz 正弦跟踪, 映射至顶层 traj_mode=3)
                     default: traj_mode <= 2'd0;
                 endcase
             end else if (sw4_trigger) begin
@@ -335,7 +339,30 @@ module j280_hw_top #(
     wire signed [31:0] theta_err_q16;
     wire signed [31:0] dtheta_q16;
     reg  signed [5:0]  zero_adapt_off; // [-8, +8] 码值范围 (6位有符号数)
-    wire [11:0]        zero_eff = zero_offset_reg + {{6{zero_adapt_off[5]}}, zero_adapt_off};
+    // Mode 1/2 专用摆杆零点微偏置 (0.352°/码): 通过"让摆杆内环去追一个倾斜的零点"来产生
+    // 转臂加速度, 而不是用电机力矩硬推转臂 (硬推会被 pk4 的速度正反馈放大成飞车)。
+    // Mode 0 / Mode 3 恒为 0, zero_eff 与固化逻辑 100% 一致。
+    reg  signed [12:0] servo_zero_bias;
+    reg               srv_locked;
+    wire is_servo_zero = (traj_mode == 2'd1) || (traj_mode == 2'd2);
+    wire signed [13:0] zero_eff_sum =
+        $signed({2'b00, zero_offset_reg}) +
+        $signed({{8{zero_adapt_off[5]}}, zero_adapt_off}) +
+        (is_servo_zero ? $signed({{1{servo_zero_bias[12]}}, servo_zero_bias}) : 14'sd0);
+    // 时序收敛 (2026-10-28): zero_eff 是三寄存器相加的纯组合网, 却是
+    // "θ 误差 -> 缩放 -> 微分平滑滤波" 这条 24.3ns 长链的起点
+    // (Fmax 49.65MHz, 4 条 setup 违例, 违例端点 u_angle_sensor/diff_theta_raw_*)。
+    // 在此插 1 拍流水切断该链。
+    // 注意: 这是纯时序寄存器 —— 数值与 Mode 0 完全一致, 只把 zero_eff 延后 20ns
+    // (控制周期 1ms 的 0.002%), 不改变任何逻辑、参数或判据。
+    reg signed [13:0] zero_eff_sum_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            zero_eff_sum_r <= 14'sd0;
+        else
+            zero_eff_sum_r <= zero_eff_sum;
+    end
+    wire [11:0]        zero_eff = zero_eff_sum_r[11:0];
 
     angle_sensor_reader #(
         .CLK_FREQ_HZ   (50_000_000),
@@ -423,6 +450,7 @@ module j280_hw_top #(
     wire signed [31:0] stall_move    = alpha_rad_q16 - stall_alpha_snap;
     wire [31:0]        stall_move_a  = stall_move[31]  ? (-stall_move)  : stall_move;
     wire [31:0]        rebase_theta_a = theta_err_q16[31] ? (-theta_err_q16) : theta_err_q16;
+    wire               traj_s_active;
 
     traj_gen #(
         .CLK_FREQ_HZ(50_000_000),
@@ -431,24 +459,92 @@ module j280_hw_top #(
         .clk             (clk_50m),
         .rst_n           (rst_n),
         .calc_en         (sample_done),
-        .sync_phase      (traj_sync_pulse),    // 平衡切入瞬间复位正弦相位并锁存捕获角
+        .sync_phase      (traj_sync_pulse | clear_pos_pulse),    // 平衡切入瞬间复位正弦相位并锁存捕获角
         .mode_sel        (traj_gen_mode_sel),
-        .alpha_catch_q16 (alpha_rad_q16),      // 捕获时刻当前实际转臂角度
+        .alpha_catch_q16 (clear_pos_pulse ? 32'sd0 : alpha_rad_q16), // 归零时强制锁存绝对 0 弧度，杜绝非零底数累积
         .target_alpha_q16(active_target_alpha_q16),
         .target_trig     (active_target_trig),
         .rebase_en       (rebase_en),
         .alpha_ref_q16   (alpha_ref_q16),
         .dalpha_ref_q16  (dalpha_ref_q16),
         .theta_ref_ff_q16(theta_ref_ff_q16),
-        .pwm_ff_duty     (pwm_ff_duty)
+        .pwm_ff_duty     (pwm_ff_duty),
+        .s_active_out    (traj_s_active)
     );
 
     // 非最小相位摆杆预倾角前馈叠加 (消除转臂加速惯性反冲力矩冲突)
     wire signed [31:0] theta_err_with_ff = theta_err_q16 - theta_ref_ff_q16;
 
-    // 状态误差解算 (引入轨迹位置与速度前馈偏差)
-    wire signed [31:0] alpha_err_q16  = alpha_rad_q16 - alpha_ref_q16;
-    wire signed [31:0] dalpha_err_q16 = dalpha_rad_s_q16 - dalpha_ref_q16;
+    // -------------------------------------------------------------------------
+    // 8f. Mode 1/2 轨迹参考引导器 (Reference Governor)
+    // -------------------------------------------------------------------------
+    // 2026-10-27 实测病因: 非最小相位 LQR 的位置误差项是"背离参考"的推力
+    // (转臂落后参考时 pk3 反向推, 越过目标后 pk3 前向推)。一旦 |alpha_err| 涨到
+    // ±35° 饱和, pk3 就变成恒定推力, 转臂被推入连续正转 (实测冲到 512°)。
+    // 本引导器把参考硬约束在"当前转臂角 ±8°"窗口内:
+    //   |alpha_ref - alpha| <= 8°  =>  位置误差永不进入 ±35° 饱和区,
+    //   S 曲线被自动限速到转臂实际跟得上的节奏, 杜绝恒定背离推力。
+    // 严格只在 Mode 1/2 生效; Mode 0 (rebase) 与 Mode 3 (正弦相位) 的参考路径 100% 不变。
+    localparam signed [31:0] REF_GOV_WIN_Q16 = 32'sd9151; // ±8.0° (0.13963 rad * 65536)
+    wire is_servo_sel = (traj_mode == 2'd1) || (traj_mode == 2'd2);
+    wire signed [31:0] alpha_ref_hi = alpha_rad_q16 + REF_GOV_WIN_Q16;
+    wire signed [31:0] alpha_ref_lo = alpha_rad_q16 - REF_GOV_WIN_Q16;
+    wire signed [31:0] alpha_ref_gov = (alpha_ref_q16 > alpha_ref_hi) ? alpha_ref_hi :
+                                        ((alpha_ref_q16 < alpha_ref_lo) ? alpha_ref_lo : alpha_ref_q16);
+    // 2026-10-27 修正: 引导器只允许在 S 曲线推进期间 (traj_s_active) 生效。
+    // 到位后若转臂已偏离目标 > 8°, 引导器会把参考钉在 alpha±8° 上, 使误差符号被
+    // 反向解算 —— 实测转臂因此朝远离 45° 的方向一路飞车到 380°。
+    wire signed [31:0] alpha_ref_eff = (is_servo_sel && traj_s_active) ? alpha_ref_gov : alpha_ref_q16;
+
+    // 1 拍流水隔离引导器组合路径 (切断 alpha_rad -> 比较/选择 -> 饱和 长链, 保 50MHz 时序)
+    reg signed [31:0] alpha_ref_eff_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            alpha_ref_eff_r <= 32'sd0;
+        else if (sample_done)
+            alpha_ref_eff_r <= alpha_ref_eff;
+    end
+
+    // 状态误差解算 (Mode 1/2 使用引导后的参考; 其余模式原样直通)
+    // 2026-10-27 起: 伺服模式的转臂位置误差曾被恒置 0 —— 转臂运动完全交给 13d 的摆杆零点
+    // 偏置驱动。当时的原因是 K3 的"背离参考"正反馈推力会与零点偏置对拉, 把转臂推离目标。
+    //
+    // 2026-10-28 g9/g10 实测 (Δz 接入遥测后): 转臂位置模态完全没有任何反馈 ——
+    //   ① Δz 在稳态窗内 98.3% 的时间钉在限幅上 (g9 ±14 / g10 ±30 都一样), 从未退饱和,
+    //      即"速度环"实际一直饱和, 等价于一个恒值偏置, 不是闭环;
+    //   ② Δz=+14 只产生 +1.1 °/s², Δz=-14 产生 -4.7 °/s² (g10 ±30 时 +4.5 / -9.7),
+    //      推力比刹车弱 2~4 倍, 且绝对值都远小于开环标定值;
+    //   ③ 于是转臂以 0.3 Hz、±6° 近乎无阻尼地慢摆, 这正是"没有位置反馈"的特征。
+    // 方案 B: 恢复伺服位置误差, 并把 K3 取**正号** ——
+    //   v3_raw = -K3 * alpha_err, alpha_err = alpha - alpha_ref,
+    //   故 K3 > 0 才是"误差为正 -> 输出为负 -> 拉回"的恢复方向;
+    //   历史上用的 K3 = -600 在同一个公式下是正反馈, 正是 512° 飞车的原因。
+    // Mode 0 / Mode 3 的 alpha_err 路径和 K3 取值一个字不动。
+    // 2026-10-28 g11/g12/g13 三次实测 (伺服 K3 重启, 分支隔离):
+    //   K3 = +3000 -> 直接跑飞到 233°, 证明 v3 = -K3*(α-α_ref) 下正号是"推离";
+    //   K3 = -3000 -> 不跑飞, 系统变成真正的闭环 (Δz 开始正常 ±30 换向), 但
+    //                band 40.2~49.1、TH 9°, 比关掉 K3 更差 (g12);
+    //   关掉 Δz 只留 K3 = -3000 -> ess 9.81°, 纯比例增益远不足以压住静摩擦 + 恒定扰动 (g13)。
+    // => 纯比例位置环的稳态误差 ∝ 恒定扰动力矩, 没有积分就无法做到 ess <= 0.5°。
+    // g14: 恢复 g8 等价配置 (K3 关闭 / Δz ±30 / 末端 taper), 保留 Δz 遥测。
+    localparam signed [17:0] SRV_K3_POS = 18'sd0;        // 0 = 伺服 K3 关闭 (仅作实验开关)
+    wire signed [31:0] alpha_err_q16  = alpha_rad_q16 - alpha_ref_eff_r;
+    // 2026-10-28 实测 (mode1_pos45_f_run3_dbg.csv): 定点伺服的 S 曲线速度参考
+    // dalpha_ref (2.048s 摆线规划, 峰值 44°/s) 经 K4 放大后把转臂推到 73°/s,
+    // 摆杆被甩到 17°, 到位超调 18°。伺服模式的转臂执行器只剩 13d 零点偏置,
+    // 必须把速度参考归零, 让 K4 只做纯速度反馈, 转臂速度由 Δz 唯一决定。
+    wire signed [31:0] dalpha_err_q16 = dalpha_rad_s_q16 - (is_servo_sel ? 32'sd0 : dalpha_ref_q16);
+
+    // 1 拍流水: 切断 "编码器角度减法 -> ±35° 饱和 -> Mode0 死区 -> 捕获斜坡 -> 寄存器"
+    // 这条 20.4ns 长组合路径 (Fmax 48.8MHz, 9 条 setup 违例)。
+    // 仅增加 20ns (0.00002 个控制周期) 延迟, 不改变任何控制律数值与 Mode 0 参数。
+    reg signed [31:0] alpha_err_raw_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            alpha_err_raw_r <= 32'sd0;
+        else
+            alpha_err_raw_r <= alpha_err_q16;
+    end
 
     // -------------------------------------------------------------------------
     // 9. 声明内部连线并例化子模块
@@ -485,45 +581,44 @@ module j280_hw_top #(
     // 下一版应按轨迹模式分档 (mode 0: 0.15 rad, mode 1~3: 0.50 rad),
     // 已记录在 doc/agent/实物调参记录_2026-10-20.md §9, 尚未构建验证。
     // 2026-10-22 优化闭环: 按轨迹模式分档 (mode 0: 0.15 rad, mode 1~3: 0.50 rad)
-    localparam signed [31:0] INT_LIMIT_MODE0_Q16   = 32'sd0;          // Mode 0 禁用积分，消除慢摆
-    localparam signed [31:0] INT_LIMIT_SERVO_Q16   = 32'sd32768;      // Mode 1~3 ±0.50 rad 积分限幅 (对应 ~166 PWM 纠偏刚度)
+    // -------------------------------------------------------------------------
+    // 10. 外环位置积分累加器 (LQI): 消除定点伺服稳态静差
+    // -------------------------------------------------------------------------
+    // 模式分档条件积分: 仅在定点伺服模式 (Mode 1 & Mode 2) 启用以碾平底座倾角与齿隙静差；
+    // 自平衡 (Mode 0) 与动态正弦跟踪 (Mode 3) 严格禁用 (0 积分) 消除慢摆与滞后。
+    localparam signed [31:0] INT_LIMIT_MODE0_Q16   = 32'sd0;          // Mode 0 禁用积分 (绝对不可修改!)
+    localparam signed [31:0] INT_LIMIT_SERVO_Q16   = 32'sd0;          // Mode 1~2 禁用外环积分以消除 3.4s 极限环
     localparam signed [31:0] INT_ACCUM_MODE0_LIMIT = 32'sd0;          // Mode 0 积分累加限幅为 0
-    localparam signed [31:0] INT_ACCUM_SERVO_LIMIT = 32'sd32786000;   // Mode 1~3 累加器饱和限幅 (与 alpha_int_scaled 严格无防卷绕对称)
+    localparam signed [31:0] INT_ACCUM_SERVO_LIMIT = 32'sd0;          // Mode 1~2 累加器限幅为 0
     localparam signed [31:0] INT_THETA_THRESH_Q16  = 32'sd11439;      // 摆杆自平衡区积分门限: ±10.0°
-    localparam signed [31:0] INT_ALPHA_THRESH_Q16  = 32'sd17157; // ±15.0 deg       // 转臂位置误差积分分离门限: ±4.0° (仅当转臂进入目标近邻区才开启积分，消除大位移过程积分风积饱和)
+    localparam signed [31:0] INT_ALPHA_THRESH_Q16  = 32'sd17157;      // 转臂位置误差积分分离门限: ±15.0°
 
-    // 积分仅在定点伺服模式 (Mode 1 & 2 阶跃) 启用以碾平齿隙静差；自平衡 (Mode 0) 与正弦动态跟踪 (Mode 3) 禁用以消除慢摆与滞后
-    wire signed [31:0] int_limit_q16_curr   = (traj_mode == 2'd1 || traj_mode == 2'd2) ? INT_LIMIT_SERVO_Q16 : 32'sd0;
-    wire signed [31:0] int_accum_limit_curr = (traj_mode == 2'd1 || traj_mode == 2'd2) ? INT_ACCUM_SERVO_LIMIT : 32'sd0;
+    wire is_servo_mode = (traj_mode == 2'd1 || traj_mode == 2'd2);
+    wire signed [31:0] int_limit_q16_curr   = 32'sd0;
+    wire signed [31:0] int_accum_limit_curr = 32'sd0;
     reg signed [31:0] alpha_int_accum;
 
-    // 条件 LQI 积分 (带积分分离的 Freeze Anti-Windup):
-    // 1. 仅当摆杆处于自平衡稳定区 (|theta_err| < 10.0°) 且转臂进入目标近邻区 (|alpha_err| < 4.0°) 时才积分；
-    // 2. 叠加速率 1/8 (每 8 ms 等效一次)，彻底消除 0.27 Hz 自激大极限环；
-    // 3. 摆杆或转臂脱离门限时温和退饱和衰减。
-    localparam INTEGRAL_ENABLE = 1'b1;
     wire alpha_in_int_window = (alpha_err_q16 > -INT_ALPHA_THRESH_Q16) && (alpha_err_q16 < INT_ALPHA_THRESH_Q16);
-    wire int_accum_en = INTEGRAL_ENABLE && lqr_en && 
-                        (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16) && 
-                        alpha_in_int_window && (traj_mode != 2'd0);
+    wire theta_in_int_window = (theta_err_q16 > -INT_THETA_THRESH_Q16) && (theta_err_q16 < INT_THETA_THRESH_Q16);
+    wire int_accum_en        = 1'b0; // 彻底关闭外环积分器，消除积分饱和振荡
     wire signed [31:0] accum_leaked = alpha_int_accum;
+    wire signed [31:0] int_accum_step = (alpha_err_q16 <<< 3);
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             alpha_int_accum <= 32'sd0;
-        end else if (!fsm_motor_active || !lqr_en || reset_integral_pulse || soft_limit_err || sw4_trigger || cmd_traj_target_pulse || active_target_trig) begin
-            alpha_int_accum <= 32'sd0; // 停机、非平衡态、捕获切入瞬间、超限、切模式或新目标触发时清零积分 (D2)
+        end else if (!fsm_motor_active || !lqr_en || reset_integral_pulse || soft_limit_err || sw4_trigger || cmd_traj_target_pulse || active_target_trig || !is_servo_mode) begin
+            alpha_int_accum <= 32'sd0; // 停机、非平衡态、切模式、新目标或非伺服模式时立即清零积分
         end else if (sample_done) begin
             if (int_accum_en) begin
-                // 积分率 1/8: 直流增益不变 (静差仍收敛到 0)，0.27 Hz 处环路增益降 18 dB。
-                if (accum_leaked + (alpha_err_q16 >>> 3) > int_accum_limit_curr)
+                if (accum_leaked + int_accum_step > int_accum_limit_curr)
                     alpha_int_accum <= int_accum_limit_curr;
-                else if (accum_leaked + (alpha_err_q16 >>> 3) < -int_accum_limit_curr)
+                else if (accum_leaked + int_accum_step < -int_accum_limit_curr)
                     alpha_int_accum <= -int_accum_limit_curr;
                 else
-                    alpha_int_accum <= accum_leaked + (alpha_err_q16 >>> 3);
+                    alpha_int_accum <= accum_leaked + int_accum_step;
             end
-            // 窗口外 (大位移移动或超出安全区): 严格保持冻结 (Freeze Anti-Windup)
+            // 窗口外: 严格保持冻结 (Freeze Anti-Windup)
         end
     end
 
@@ -577,14 +672,16 @@ module j280_hw_top #(
     // - 定点伺服: ±20° 限幅下 K3 最大仅 68 PWM，低于实测约 40~80 PWM 静摩擦，
     //   +45° 阶跃时转臂停在 13° (静差 32°)；放宽到 ±30° (102 PWM) 后静差降到 1.3°。
     // 因此取 ±30°，兼顾平衡与定点伺服能力。
-    localparam signed [31:0] ARM_ERR_SAT_Q16       = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) 充沛动力裕量保障静摩擦穿透
-    localparam signed [31:0] ARM_ERR_SAT_SINE_Q16  = 32'sd51472;  // ±45.0° (0.7854 rad * 65536) Mode 2/3 正弦动态跟踪拓宽至±45°保障线性刚度
+    localparam signed [31:0] ARM_ERR_SAT_Q16       = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) Mode 0
+    localparam signed [31:0] ARM_ERR_SAT_SERVO_Q16 = 32'sd40033;  // ±35.0° (0.6109 rad * 65536) Mode 1/2 外环位置项平滑推进，避免启动倒车
+    localparam signed [31:0] ARM_ERR_SAT_SINE_Q16  = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) Mode 3 正弦动态跟踪
     localparam signed [31:0] ARM_VEL_SAT_Q16       = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
 
-    wire signed [31:0] arm_err_sat_curr = (traj_mode == 2'd3) ? ARM_ERR_SAT_SINE_Q16 : ARM_ERR_SAT_Q16;
+    wire signed [31:0] arm_err_sat_curr = (traj_mode == 2'd3) ? ARM_ERR_SAT_SINE_Q16 :
+                                          ((traj_mode == 2'd0) ? ARM_ERR_SAT_Q16 : ARM_ERR_SAT_SERVO_Q16);
 
-    wire signed [31:0] alpha_err_clamped = (alpha_err_q16 > arm_err_sat_curr) ? arm_err_sat_curr :
-                                           ((alpha_err_q16 < -arm_err_sat_curr) ? -arm_err_sat_curr : alpha_err_q16);
+    wire signed [31:0] alpha_err_clamped = (alpha_err_raw_r > arm_err_sat_curr) ? arm_err_sat_curr :
+                                           ((alpha_err_raw_r < -arm_err_sat_curr) ? -arm_err_sat_curr : alpha_err_raw_r);
     wire signed [31:0] dalpha_err_clamped = (dalpha_err_q16 > ARM_VEL_SAT_Q16) ? ARM_VEL_SAT_Q16 :
                                             ((dalpha_err_q16 < -ARM_VEL_SAT_Q16) ? -ARM_VEL_SAT_Q16 : dalpha_err_q16);
 
@@ -593,15 +690,16 @@ module j280_hw_top #(
     // 纯靠转臂速度阻尼 (K4) 将微动动能耗散衰减，使转臂稳定吸附于减速箱齿隙静摩擦区内；
     // 偏离 > ±4.5° 时线性连续平滑拉回。
     // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度。
-    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147;  // ±4.5° (0.07854 rad * 65536, 容纳摆杆半周期减速滑行, 引导转臂沉入静摩擦自锁)
+    // Mode 0 维持 ±4.5° 静摩擦锁死区 (绝对不可修改!);
+    // Mode 0 维持 ±4.5° 静摩擦锁死区 (绝对不可修改!);
+    // 伺服模式 (Mode 1~3) 100% 零死区连续强动态伺服，任何 0.1° 误差均实时闭环微调
+    localparam signed [31:0] ARM_DEADZONE_MODE0_Q16 = 32'sd5147;  // ±4.5° Mode 0 静摩擦锁死区 (绝对不可修改!)
 
-    wire signed [31:0] alpha_err_mode0_deadzone =
+    wire signed [31:0] alpha_err_mode0 =
         (alpha_err_clamped > ARM_DEADZONE_MODE0_Q16)  ? (alpha_err_clamped - ARM_DEADZONE_MODE0_Q16) :
         ((alpha_err_clamped < -ARM_DEADZONE_MODE0_Q16) ? (alpha_err_clamped + ARM_DEADZONE_MODE0_Q16) : 32'sd0);
 
-    // 伺服模式 (Mode 1~3) 100% 旁路死区以确保定点伺服精度与消除稳态静差
-    wire signed [31:0] alpha_err_selected = 
-        (traj_mode == 2'd0) ? alpha_err_mode0_deadzone : alpha_err_clamped;
+    wire signed [31:0] alpha_err_selected = (traj_mode == 2'd0) ? alpha_err_mode0 : alpha_err_clamped;
 
     // 平衡捕获分阶接入与 1 拍流水打拍寄存器 (对齐 AGENTS.md §3.4 规范):
     // 切断转臂编码器与轨迹减法至 LQR 乘法器的长组合路径，确保 50MHz 零违例时序收敛
@@ -650,6 +748,14 @@ module j280_hw_top #(
     reg signed [17:0] param_k4_min_p1;
     reg signed [17:0] param_k4_max_p1;
 
+    // Mode 1 & 2: 直接沿用 Mode 0 的固化参数 (param_k4_18/param_k4_max_18)
+    // 2026-10-28 定案: 伺服模式的摆杆/转臂控制律完全复用 Mode 0 这套已验证 91s 锁定
+    // 的参数, 唯一的执行器是 13d 的摆杆零点偏置。不要再引入任何伺服专用增益。
+    wire signed [17:0] k4_min_curr = (traj_mode == 2'd0) ? param_k4_18     :
+                                     ((traj_mode == 2'd3) ? -18'sd4800 : param_k4_18);
+    wire signed [17:0] k4_max_curr = (traj_mode == 2'd0) ? param_k4_max_18 :
+                                     ((traj_mode == 2'd3) ? -18'sd6400 : param_k4_max_18);
+
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             abs_dalpha_p1   <= 32'd0;
@@ -658,9 +764,9 @@ module j280_hw_top #(
             param_k4_max_p1 <= -18'sd3200;
         end else begin
             abs_dalpha_p1   <= (lqr_dalpha_err_q16[31]) ? (-lqr_dalpha_err_q16) : lqr_dalpha_err_q16;
-            delta_k4_p1     <= param_k4_max_18 - param_k4_18;
-            param_k4_min_p1 <= param_k4_18;
-            param_k4_max_p1 <= param_k4_max_18;
+            delta_k4_p1     <= k4_max_curr - k4_min_curr;
+            param_k4_min_p1 <= k4_min_curr;
+            param_k4_max_p1 <= k4_max_curr;
         end
     end
 
@@ -741,7 +847,7 @@ module j280_hw_top #(
         end
     end
 
-    wire signed [31:0] theta_smooth_curr = (fsm_state == 2'd2 && traj_mode == 2'd0) ? theta_filtered_mode0 : theta_err_with_ff;
+    wire signed [31:0] theta_smooth_curr = (fsm_state == 2'd2) ? theta_filtered_mode0 : theta_err_with_ff;
 
     // -------------------------------------------------------------------------
     // 11c. 摆杆平衡核 1 LSB 角度 C0 连续软死区 (消除 10 位 ADC 固有底噪注入)
@@ -791,14 +897,14 @@ module j280_hw_top #(
             rebase_en         <= 1'b0;
         end else begin
             rebase_en <= 1'b0;
-            if (fsm_state != 2'd2 || traj_mode != 2'd0) begin
+            if (fsm_state != 2'd2) begin
                 rebase_win_cnt    <= 9'd0;
                 arm_stall_cnt     <= 9'd0;
                 rebase_alpha_snap <= alpha_rad_q16;
                 stall_alpha_snap  <= alpha_rad_q16;
             end else if (sample_done) begin
-                // 1. 严格铅垂重锚定计数器 (|Δpulse| <= 2 且 |theta| <= 1.0°)
-                if (rebase_move_a > REBASE_MOVE_Q16 || rebase_theta_a > REBASE_THETA_Q16) begin
+                // 1. 严格铅垂重锚定计数器 (|Δpulse| <= 2 且 |theta| <= 1.0°, 仅 Mode 0 生效)
+                if (traj_mode != 2'd0 || rebase_move_a > REBASE_MOVE_Q16 || rebase_theta_a > REBASE_THETA_Q16) begin
                     rebase_win_cnt    <= 9'd0;
                     rebase_alpha_snap <= alpha_rad_q16;
                 end else if (rebase_win_cnt >= REBASE_WIN_MS) begin
@@ -807,7 +913,8 @@ module j280_hw_top #(
                     rebase_win_cnt <= rebase_win_cnt + 9'd1;
                 end
 
-                // 2. 宽容异位停稳计数器 (|Δpulse| <= 2 且 |theta| <= 1.5°)
+                // 2. 宽容停稳计数器 (|Δpulse| <= 2 且 |theta| <= 1.5°)
+                // 在所有平衡模式 (Mode 0, 1, 2) 下均工作，停稳满 200ms 触发 stall_dalpha_mute
                 if (stall_move_a > REBASE_MOVE_Q16 || rebase_theta_a > STALL_THETA_Q16) begin
                     arm_stall_cnt    <= 9'd0;
                     stall_alpha_snap <= alpha_rad_q16;
@@ -838,7 +945,7 @@ module j280_hw_top #(
             zero_adapt_off <= 6'sd0;
             zero_adapt_div <= 7'd0;
             zero_decay_div <= 9'd0;
-        end else if (fsm_state == 2'd0 || traj_mode != 2'd0 || param_zero_updated_pulse || sw3_trigger) begin
+        end else if (fsm_state == 2'd0 || param_zero_updated_pulse || sw3_trigger) begin
             zero_adapt_off <= 6'sd0;
             zero_adapt_div <= 7'd0;
             zero_decay_div <= 9'd0;
@@ -873,22 +980,131 @@ module j280_hw_top #(
         end
     end
 
-    // 停稳态 pk4 静默: 持续停稳 >= 200ms (arm_stall_cnt >= 200, |theta| <= 1.5°) 时强制 pk4 = 0
-    wire stall_dalpha_mute = (fsm_state == 2'd2) && (traj_mode == 2'd0) &&
-                             (arm_stall_cnt >= REBASE_WIN_MS);
+    // 停稳态 pk4 静默: Mode 0 停稳满 200ms 强制 pk4 = 0 (保持固化自锁逻辑 100% 绝对不变; Mode 1/2 绝不安静，保持阻尼!)
+    wire stall_dalpha_mute = (fsm_state == 2'd2) &&
+                             (traj_mode == 2'd0 && arm_stall_cnt >= REBASE_WIN_MS);
 
-    wire signed [31:0] lqr_theta_in  = (traj_mode == 2'd0) ? theta_err_mode0_deadzone : theta_smooth_curr;
-    wire signed [31:0] lqr_dtheta_in = (traj_mode == 2'd0) ? dtheta_mode0_soft         : dtheta_q16;
-    wire signed [31:0] lqr_dalpha_in = stall_dalpha_mute   ? 32'sd0                    : lqr_dalpha_err_q16;
+    // 2026-10-28 伺服模式旁路摆杆软死区 (Mode 0 保持 100% 原始逻辑不变; Mode 1/2 全程保持满刚度):
+    wire signed [31:0] lqr_theta_in  = is_servo_mode ? theta_smooth_curr : theta_err_mode0_deadzone;
+
+    // -------------------------------------------------------------------------
+    // 11f. Mode 1/2 专用抗噪摆杆角速度估计器 (16ms 滑动均值 + α=0.25 IIR)
+    // -------------------------------------------------------------------------
+    // 2026-10-27 实测结论: 现役 8ms 窗口 + α=0.12 IIR 的量化台阶为 0.768 rad/s/LSB。
+    // CARE 标定需要的 K2≈3000 (2.93 V/(rad/s)) 会把单个 LSB 台阶放大成约 187 PWM
+    // 的高频抖动 (0.4xCARE 实测 pk2 打满 ±1000~2000, 摆杆 10s 跌落)。
+    // 本路径把窗口扩到 16ms, 量化台阶减半至 0.384 rad/s/LSB; IIR 系数改为
+    // α=0.25 (>>>2) 抵消窗口增加的群延迟, 总滞后仍约 11ms, 不恶化相位裕度。
+    // 滑动和采用 "加新减旧" 递推 (两次加减), 无 16 输入加法树, 时序零压力。
+    // 严格仅在 Mode 1/2 使用; Mode 0/3 继续走原 dtheta_q16 / dtheta_mode0_soft,
+    // 行为 100% 不变。
+    reg  signed [31:0] theta_prev_servo;
+    reg  signed [31:0] th_step_pipe [0:15];
+    reg  signed [31:0] th_step_sum_reg;
+    reg  signed [31:0] th_vel_raw_r;
+    reg  signed [31:0] dtheta_servo_q16;
+    reg         sd_p1, sd_p2;   // sample_done 后 1/2 拍有效 (流水对齐)
+    integer vh;
+
+    wire signed [31:0] th_step_diff_raw = theta_err_q16 - theta_prev_servo;
+    // 最短角位移解卷绕 (±pi), 与 angle_sensor_reader 内同一判据
+    wire signed [31:0] th_step_diff     = (th_step_diff_raw > 32'sd205887)    ? (th_step_diff_raw - 32'sd411775) :
+                                          ((th_step_diff_raw < -32'sd205888) ? (th_step_diff_raw + 32'sd411775) :
+                                                                               th_step_diff_raw);
+    wire signed [31:0] th_step_sum_new  = th_step_sum_reg + th_step_diff - th_step_pipe[15];
+    // ×62.5 (125/2 = 128/2 - 2/2 - 1/2): 125 = 128 - 2 - 1, 先 ×125 再 >>>1
+    wire signed [39:0] th_vel_ext       = {{8{th_step_sum_reg[31]}}, th_step_sum_reg};
+    wire signed [39:0] th_vel_x125      = (th_vel_ext <<< 7) - (th_vel_ext <<< 1) - th_vel_ext;
+    wire signed [39:0] th_vel_shift     = th_vel_x125 >>> 1;
+    wire signed [31:0] th_vel_raw_q16   = th_vel_shift[31:0];
+    // ±35 rad/s 物理安全限幅 (与 angle_sensor_reader 一致, 防 345° 盲区跳变)
+    wire signed [31:0] th_vel_clamped   = (th_vel_raw_q16 > 32'sd2293760)  ? 32'sd2293760 :
+                                          ((th_vel_raw_q16 < -32'sd2293760) ? -32'sd2293760 : th_vel_raw_q16);
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            sd_p1 <= 1'b0;
+            sd_p2 <= 1'b0;
+        end else begin
+            sd_p1 <= sample_done;
+            sd_p2 <= sd_p1;
+        end
+    end
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            theta_prev_servo <= 32'sd0;
+            th_step_sum_reg  <= 32'sd0;
+            th_vel_raw_r     <= 32'sd0;
+            dtheta_servo_q16 <= 32'sd0;
+            for (vh = 0; vh < 16; vh = vh + 1)
+                th_step_pipe[vh] <= 32'sd0;
+        end else if (!is_servo_mode) begin
+            // 非伺服模式: 清零并跟随当前角度, 切入伺服时无历史残余冲击
+            theta_prev_servo <= theta_err_q16;
+            th_step_sum_reg  <= 32'sd0;
+            th_vel_raw_r     <= 32'sd0;
+            dtheta_servo_q16 <= 32'sd0;
+            for (vh = 0; vh < 16; vh = vh + 1)
+                th_step_pipe[vh] <= 32'sd0;
+        end else begin
+            // 流水 1: 1ms 差分解卷绕 + 16 点滑动和 (加新减旧)
+            if (sample_done) begin
+                theta_prev_servo <= theta_err_q16;
+                th_step_sum_reg  <= th_step_sum_new;
+                th_step_pipe[0]  <= th_step_diff;
+                for (vh = 1; vh < 16; vh = vh + 1)
+                    th_step_pipe[vh] <= th_step_pipe[vh-1];
+            end
+            // 流水 2: ×62.5 换算 rad/s + ±35 rad/s 限幅
+            if (sd_p1)
+                th_vel_raw_r <= th_vel_clamped;
+            // 流水 3: α=0.25 IIR
+            if (sd_p2)
+                dtheta_servo_q16 <= dtheta_servo_q16 + ((th_vel_raw_r - dtheta_servo_q16) >>> 2);
+        end
+    end
+
+    wire signed [31:0] lqr_dtheta_in = is_servo_mode ? dtheta_servo_q16 :
+                                       ((fsm_state == 2'd2) ? dtheta_mode0_soft : dtheta_q16);
+    wire signed [31:0] lqr_dalpha_in = stall_dalpha_mute ? 32'sd0 : lqr_dalpha_err_q16;
+
+    // 模式自适应外环刚度 K3:
+    // Mode 0: param_k3_18 (默认 -600 黄金刚度, 保持固化逻辑 100% 绝对不变!)
+    // Mode 3: -18'sd2400 强跟踪刚度 (保持 Mode 3 逻辑 100% 绝对不变!)
+    // Mode 1 & 2: 沿用 Mode 0 的固化 param_k3_18 (伺服模式 alpha_err 恒为 0, 该项实际为 0)
+    wire signed [17:0] active_k3 = (traj_mode == 2'd0) ? param_k3_18 :
+                                   ((traj_mode == 2'd3) ? -18'sd2400 : SRV_K3_POS);
+
+    // 模式自适应转臂速度阻尼 K4: 插入打拍寄存器切断长布线组合路径，确保 50MHz 时钟约束下零 Setup 违例 (Fmax >= 50MHz)
+    reg signed [17:0] active_k4_reg;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            active_k4_reg <= -18'sd600;
+        else
+            active_k4_reg <= dynamic_k4_reg;
+    end
+
+    // 内环刚度 K1/K2:
+    // Mode 0: 保持固化 param_k1_18 (-16500) 与 param_k2_18 (-1020)
+    // Mode 3: 保持实测最优 -18000 / -1020
+    // Mode 1 & 2: AGENTS.md 记录的成功配置 K1=-22000 / K2=-1600。
+    // 0.4xCARE (K1=-38000/K2=-3000) 版本虽然摆杆更硬, 但转臂位置环 (K3=-2900) 会把
+    // 转臂推出 ±8° 引导窗口后一路飞车 (实测 500°/s 量级), 故回到弱内环 + 弱外环,
+    // 让 13d 非线性继电器成为 45° 附近的绝对主导。
+    wire signed [17:0] active_k1 = (traj_mode == 2'd0) ? param_k1_18 :
+                                   ((traj_mode == 2'd3) ? -18'sd18000 : param_k1_18);
+    wire signed [17:0] active_k2 = (traj_mode == 2'd0) ? param_k2_18 :
+                                   ((traj_mode == 2'd3) ? -18'sd1020 : param_k2_18);
 
     furuta_lqr_ctrl u_lqr_core (
         .clk        (clk_50m),
         .rst_n      (rst_n),
         .calc_en    (sample_done),
-        .k1_in      (param_k1_18),
-        .k2_in      (param_k2_18),
-        .k3_in      (param_k3_18),
-        .k4_in      (dynamic_k4_reg),
+        .k1_in      (active_k1),
+        .k2_in      (active_k2),
+        .k3_in      (active_k3),
+        .k4_in      (active_k4_reg),
         .theta_err  (lqr_theta_in),
         .dtheta     (lqr_dtheta_in),
         .alpha_err  (lqr_alpha_err_q16),
@@ -913,12 +1129,46 @@ module j280_hw_top #(
             pwm_ff_p1 <= pwm_ff_duty;
     end
 
+    // 伺服模式目标角度基准零点配平前馈: 归零 (0 PWM) 消除单向直流前推漂移
+    wire signed [15:0] servo_bias_duty = 16'sd0;
+
     // LQI 输出与动力学前馈叠加 (严格有符号符号位拓展与 ±1000 饱和钳位)
-    wire signed [16:0] lqr_duty_ext   = lqr_pwm_duty;
-    wire signed [16:0] pwm_ff_ext     = param_ff_en ? pwm_ff_p1 : 16'sd0;
+    wire signed [16:0] lqr_duty_ext    = lqr_pwm_duty;
+    wire signed [16:0] pwm_ff_ext      = param_ff_en ? (pwm_ff_p1 + servo_bias_duty) : servo_bias_duty;
     wire signed [16:0] lqr_pwm_sum_raw = lqr_duty_ext + pwm_ff_ext;
-    wire signed [15:0] lqr_pwm_sum    = (lqr_pwm_sum_raw > 17'sd1000)  ? 16'sd1000 :
-                                        ((lqr_pwm_sum_raw < -17'sd1000) ? -16'sd1000 : lqr_pwm_sum_raw[15:0]);
+    wire signed [15:0] lqr_pwm_sum     = (lqr_pwm_sum_raw > 17'sd1000)  ? 16'sd1000 :
+                                         ((lqr_pwm_sum_raw < -17'sd1000) ? -16'sd1000 : lqr_pwm_sum_raw[15:0]);
+
+    // -------------------------------------------------------------------------
+    // 12c. Mode 1/2 落点阻尼 (Landing Damper)
+    // -------------------------------------------------------------------------
+    // 2026-10-27 实测: LQR 的 K4 速度项在低速段是负阻尼(与运动同向助攻)，转臂到 45°
+    // 附近仍以 5~10°/s 漂移，靠静摩擦停不住。本模块仅在 "目标附近 + 低速" 时叠加
+    // 真正的阻尼力矩 -Kd*alpha_dot (Kd=3000 -> 244 PWM/(rad/s))，其余工况完全旁路。
+    // 高速段保持 LQR 原极性不变 (反号实验已证明全面反号会在 1.9s 内掀翻摆杆)。
+    localparam signed [31:0] LAND_ERR_WIN_Q16 = 32'sd2288;   // |alpha_err| < 2.0°
+    localparam signed [31:0] LAND_VEL_WIN_Q16 = 32'sd19661;  // |alpha_dot| < 0.30 rad/s
+    wire signed [31:0] abs_land_err = alpha_err_q16[31]      ? (-alpha_err_q16)      : alpha_err_q16;
+    wire signed [31:0] abs_land_vel = dalpha_rad_s_q16[31]   ? (-dalpha_rad_s_q16)   : dalpha_rad_s_q16;
+    // 2026-10-27 起永久关闭: 落入 "慢速偏置逼近 + 摩擦锁死" 架构后, 转臂速度由 13d
+    // 继电器的滑行门限直接约束, 本阻尼项会与继电器反向拉扯 (实测反而延长漂移), 故停用。
+    // 该模块只作用于 is_servo_mode 分支, Mode 0 / Mode 3 路径完全不受影响。
+    wire landing_damp_en = 1'b0 && is_servo_mode &&
+                           (abs_land_err < LAND_ERR_WIN_Q16) &&
+                           (abs_land_vel < LAND_VEL_WIN_Q16);
+
+    // ×244/65536 (244 = 256 - 16 + 4): 纯移位乘法, 0 DSP 占用
+    wire signed [39:0] land_vel_ext  = {{8{dalpha_rad_s_q16[31]}}, dalpha_rad_s_q16};
+    wire signed [39:0] land_prod     = (land_vel_ext <<< 8) - (land_vel_ext <<< 4) + (land_vel_ext <<< 2);
+    wire signed [23:0] land_q        = land_prod >>> 16;
+    wire signed [15:0] land_sat      = (land_q > 24'sd200)  ? 16'sd200 :
+                                       ((land_q < -24'sd200) ? -16'sd200 : land_q[15:0]);
+    wire signed [15:0] land_damp_pwm = landing_damp_en ? (-land_sat) : 16'sd0;
+
+    wire signed [16:0] lqr_sum_damped     = {lqr_pwm_sum[15], lqr_pwm_sum} + land_damp_pwm;
+    wire signed [15:0] lqr_pwm_sum_servo  = (lqr_sum_damped > 17'sd1000)  ? 16'sd1000 :
+                                            ((lqr_sum_damped < -17'sd1000) ? -16'sd1000 : lqr_sum_damped[15:0]);
+    wire signed [15:0] lqr_pwm_final      = is_servo_mode ? lqr_pwm_sum_servo : lqr_pwm_sum;
 
     // -------------------------------------------------------------------------
     // 13. 例化: 四态主控制状态机 (P1 / F5 / F6 / F8)
@@ -933,7 +1183,7 @@ module j280_hw_top #(
         .theta_err_q16       (theta_err_q16),
         .dtheta_q16          (dtheta_q16),
         .pwm_swing_duty      (swing_pwm_duty),
-        .pwm_lqr_duty        (lqr_pwm_sum),
+        .pwm_lqr_duty        (lqr_pwm_final),
         .lqr_calc_done       (lqr_calc_done),
         .swing_calc_done     (swing_calc_done),
         .current_state       (fsm_state),
@@ -984,7 +1234,403 @@ module j280_hw_top #(
         (pwm_with_friction > 16'sd1000)  ? 16'sd1000 :
         ((pwm_with_friction < -16'sd1000) ? -16'sd1000 : pwm_with_friction);
 
-    wire signed [15:0] active_motor_pwm = (fsm_state == 2'd2) ? pwm_comp_clamped : final_pwm_duty;
+    // 伺服模式 (Mode 1 & 2) 连续灵敏破摩前馈 (C0 连续，零自锁死区陷阱):
+    // 针对 30:1 行星减速箱 50 PWM 静摩擦区，在 |u| <= 8 时线性过渡 (斜率 6.5x)，
+    // 在 |u| > 8 时无缝衔接 u ± 44 PWM 前馈，彻底消除静止卡滞，电机对 0.1° 误差即时灵敏响应！
+    wire signed [15:0] u_linear = (final_pwm_duty <<< 2) + (final_pwm_duty <<< 1) + (final_pwm_duty >>> 1); // 6.5x
+    wire signed [15:0] pwm_servo_raw =
+        (final_pwm_duty > 16'sd8)   ? (final_pwm_duty + 16'sd44) :
+        ((final_pwm_duty < -16'sd8) ? (final_pwm_duty - 16'sd44) : u_linear);
+
+    wire signed [15:0] pwm_servo_clamped =
+        (pwm_servo_raw > 16'sd1000)  ? 16'sd1000 :
+        ((pwm_servo_raw < -16'sd1000) ? -16'sd1000 : pwm_servo_raw);
+
+    // -------------------------------------------------------------------------
+    // 13d. Mode 1/2 摆杆零点偏置驱动 (Zero-Bias Steering) + 编码器脉冲锁定
+    // -------------------------------------------------------------------------
+    // 2026-10-27 实测定性 (7 轮实机):
+    //   - pk3 与 (alpha-参考) 同号 => LQR 转臂位置项是"背离参考"的正反馈推力;
+    //   - pk4 与 dalpha 同号       => 速度正反馈, 回路增益 >1, 任何扰动都被放大成
+    //     90~160°/s 的恒速飞车 (实测转臂一路转到 500°+, 而摆杆全程平衡);
+    //   - K3/K4 反号或清零 / 外加转臂阻尼 => 摆杆 1.5~3s 内失稳 (已三次否决)。
+    // 结论: 只要"用电机的力矩去推/刹转臂", 就必然与摆杆内环打架。
+    //
+    // 本模块改用 Mode 0 已验证的同一机制 —— 让摆杆内环去追一个被故意倾斜的零点:
+    //   theta_err = (ADC - zero_eff) * k,  zero_eff = ZERO + servo_zero_bias
+    // 零点偏置 Δ 码 => 摆杆内环为了"追平零点"会让转臂持续加速。标度换算 (12 位域):
+    //   1 码 = 360/4096 = 0.088° 倾角 => K1(-22000) 输出约 2.75 PWM
+    //   (0.352° 是 10 位硬件 ADC 的 1 个 LSB = 4 码, 勿混用)
+    //   30 码 = 2.64° 倾角 => 约 82 PWM, 等效转臂角加速度 a = g*tan(2.64°)/L1
+    //   ≈ 2.97 rad/s² ≈ 170°/s² —— 足以在 0.8 rad/s 以内把转臂按住。
+    // 转臂的"慢速偏置逼近"因此完全由摆杆自己的闭环产生, 内环始终工作在零误差点,
+    // 不存在任何与摆杆对抗的外加力矩。
+    //
+    // 控制律 (仅 Mode 1/2, 基准为编码器脉冲):
+    //   ① 逼近: |pulse_err| > 3 脉冲 (0.27°) 时 servo_zero_bias = -sign(pulse_err)*Δ;
+    //      速度闸门: 转臂已朝目标方向超过 0.50 rad/s (28.6°/s) 则撤偏置滑行 ——
+    //      倾角偏置给的是"加速度"而不是"速度", 不设闸门会一路加速;
+    //   ② 锁定: |pulse_err| <= 3 脉冲 (0.27°) 时偏置归零, 转臂靠减速箱静摩擦停住。
+    //      实测零点微抖对 AL/TH 毫无帮助 (500Hz 远高于摆杆 1.3Hz, 摆杆不响应), 只会
+    //      让 K1/K2 对"幻影倾角"反复输出交替力矩, 把转臂在死区边界推来推去制造
+    //      无谓极限环, 故不加;
+    //   ③ 到位后转臂靠减速箱 55~60 PWM 静摩擦自行停住 (速度压在 30°/s 以下)。
+    //
+    // 红线: servo_zero_bias 只在 traj_mode==1/2 时并入 zero_eff; Mode 0 / 3 恒为 0。
+    localparam signed [31:0] SRV_TGT_P_POS   = 32'sd500;    // +45° 真实物理目标 (500 脉冲 = 45.00°)
+    localparam signed [31:0] SRV_TGT_P_NEG   = -32'sd500;   // -45° 真实物理目标 (-500 脉冲 = -45.00°)
+    localparam signed [31:0] SRV_PULSE_DB       = 32'sd7;      // 用户授权微放宽至 ±7 脉冲 (0.63°，精准囊括 504~506 停稳点)
+    localparam signed [31:0] SRV_PULSE_DB_EXIT  = 32'sd11;     // 锁定迟滞退出门限 ±11 脉冲 (0.99°)
+    localparam signed [31:0] SRV_LOCK_V_MAX     = 32'sd3431;   // 3.0°/s 停稳速度门限 (匹配进场残余微速)
+
+    // ---- f(Δzero) 标定常数 (2026-10-28 实物开环标定, 详见 calib_zerobias_r7.csv) ----
+    //   Δ_min   ≈ 8~10 码  (含 ±0.45° 软死区 5.1 码; RTL 取地板 12 码留裕量)
+    //   Kz      约 30~50 (°/s²)/码, 但 10 码以上即饱和 => 只用"地板 + 比例微增"即可
+    //   A_br    85~140 °/s² (速度斜率法实测), 速度规划按保守值 60 °/s² 设计
+    //   => 45° 全程时间-最优约 2.4~2.7 s, 满足 ts ≤ 3.0 s
+    localparam signed [31:0] SRV_VMAX_Q16   = 32'sd45750;   // 40°/s 速度上限 (0.698 rad/s)
+    localparam signed [31:0] SRV_D_LO_Q16   = 32'sd572;     // 0.50°/s 速度误差死区 (精细末端到位)
+    localparam signed [31:0] SRV_D_BIG_Q16  = 32'sd11449;   // 10°/s 大速度误差门限
+    localparam signed [12:0] SRV_DZ_MIN     = 13'sd12;      // 破摩地板 Δ_min (g3 实测 6 会在 43.8° 失速倒溜, 回退 12)
+    localparam signed [12:0] SRV_DZ_BOOST   = 13'sd22;      // 大速度误差时的地板
+    // 2026-10-28 最终定案: 之前测到的"45° 处真零点偏高 +18 码 / 正推弱反刹暴烈"，
+    // 根因是底座左下角误垫了几张纸，把整机垫歪了，不是摆杆真零点随角度漂移。
+    // 抽掉纸后实测四向自锁 ADC: 上 3220 / 下 3190 / 左 3200 / 右 3200，
+    // 拟合 ADC(α)=3205+15cos(α-180°)，在 +45° 处为 3194，与 ZERO_OFFSET=3196 只差 -2 码。
+    // => 工作点上没有可用的零点漂移，非对称限幅 +40/-20 失去依据，恢复对称 ±30。
+    localparam signed [31:0] SRV_DZ_MAX_P   = 32'sd30;      // 正向偏置上限
+    localparam signed [31:0] SRV_DZ_MAX_N   = 32'sd30;      // 负向偏置上限 (取绝对值)
+
+    wire signed [31:0] srv_tgt_pulse = (traj_mode == 2'd2) ? SRV_TGT_P_NEG : SRV_TGT_P_POS;
+    wire signed [31:0] srv_pulse_err = pulse_count - srv_tgt_pulse;
+    wire signed [31:0] srv_pulse_abs = srv_pulse_err[31] ? (-srv_pulse_err) : srv_pulse_err;
+    wire signed [31:0] srv_arm_vel   = dalpha_rad_s_q16;
+
+    // ---- 13f 三段式 AL 定位/保持判决 (此处提前声明: servo_zero_bias 装载器要用来门控) ----
+    // 段 C 粗接近: |e| > 60 脉冲 (5.4°)  -> 13d 零点偏置速度级联
+    // 段 B 继电器: 8 < |e| <= 60 脉冲     -> ±75 PWM 占空比定位 (刹车包络内)
+    // 段 A 断电保持: |e| <= 4 进 / > 8 出 -> Δz 与继电器全撤, 减速箱静摩擦锁死
+    localparam signed [31:0] SRV_COARSE_WIN    = 32'sd60;    // 段 C/B 分界
+    localparam signed [31:0] SRV_HOLD_ENTER    = 32'sd4;     // 段 A 进入 (0.36°)
+    localparam signed [31:0] SRV_HOLD_EXIT     = 32'sd8;     // 段 A 退出 (0.72°, 迟滞)
+    localparam signed [31:0] SRV_SETTLE_V_Q16  = 32'sd3433;  // 3°/s: 判定"已停稳"才能进段 A
+    localparam signed [15:0] SRV_RELAY_PWM     = 16'sd75;    // 继电器单边满力
+
+    wire srv_coarse_en = is_servo_mode;   // 模拟全程使用 Δz 级联, 不做段切换 (段切换会引发零点阶跃)
+
+    // ---- 第 1 级: 位置 -> 速度指令, 内建 sqrt 型刹车曲线 v = sqrt(2·A_br·d) ----
+    // 3 段折线 (Q16 rad/s), 锚点: 16 脉冲=12.5°/s, 64 脉冲=26.0°/s, 144 脉冲=39.4°/s
+    //   斜率1 = 896 Q16/脉冲 (0.78°/s 每脉冲)
+    //   斜率2 = 320 Q16/脉冲
+    //   斜率3 = 192 Q16/脉冲
+    // 相比原先的"常数限速 21°/s", 近目标段自动减速到 5~12°/s, 是消除 15° 超调的关键。
+    //
+    // 采用 5 级流水 (每拍推进, 总延时 5 个 50MHz 周期 = 100ns, 对 1kHz 控制周期无影响),
+    // 把原本 ~24.7ns 的组合链拆开, 保证 Fmax ≥ 50MHz。
+    //   P1: pulse_err / |e|                     P2: 折线幅值曲线 v_mag
+    //   P3: 带符号 v_des                        P4: 速度误差 d = v_des - v
+    //   P5: 零点偏置 Δz
+    // 2026-10-28 g22 终极收官: 黄金单一连续线性斜坡进场 (320 Q16/脉冲, 80 脉冲无缝衔接)
+    // 1) 远端高速巡航 (ae > 80 脉冲, 即 < 37.80°): 满速 22.38°/s (25600 Q16), 1.7s 平顺抵达 37.80°;
+    // 2) 进场缓速斜坡 (ae <= 80 脉冲): 80 处 80*320=25600 C0 严格无缝衔接, 斜率 320 Q16/脉冲, 理论摆杆倾角仅 1.04°;
+    // 3) 死区入位 (ae <= 5 脉冲, 即 44.55° ~ 45.45°): 进场速度降至 1.12°/s 平滑滑入, 迟滞锁死在 3200 (平衡零点), 静摩擦锁死!
+    wire [31:0] srv_ae       = srv_pulse_abs;
+    wire [31:0] srv_v_slope  = (srv_ae <<< 8) + (srv_ae <<< 6); // ae * 320 (Q16 rad/s, 恢复 g22_rep2 黄金柔顺刹车斜率)
+    wire [31:0] srv_v_mag    = (srv_v_slope > 32'd38400) ? 32'd38400 : srv_v_slope; // 巡航上限保持 33.5°/s (<34° 全速无停顿爬升)
+
+    reg signed [31:0] srv_vdes_ramp;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            srv_vdes_ramp <= 32'sd0;
+        end else if (!is_servo_mode) begin
+            srv_vdes_ramp <= 32'sd0;
+        end else if (sample_done) begin
+            // 启动平滑加速度限制: 每 ms 递增 64 Q16 (56 °/s²), 0.6s 升至 38400 (33.5°/s) 巡航
+            if (srv_vdes_ramp < srv_vdes_p3 - 32'sd64)
+                srv_vdes_ramp <= srv_vdes_ramp + 32'sd64;
+            else if (srv_vdes_ramp > srv_vdes_p3 + 32'sd64)
+                srv_vdes_ramp <= srv_vdes_ramp - 32'sd64;
+            else
+                srv_vdes_ramp <= srv_vdes_p3;
+        end
+    end
+
+    reg [31:0]        srv_ae_p1;
+    reg signed [31:0] srv_pe_p1;
+    reg [31:0] srv_vmag_p2;
+    reg        srv_vsig_p2;   // 1 -> v_des 为正 (e < 0)
+    reg        srv_hold_p2;   // 1 -> |e| 在死区内, v_des = 0
+    reg signed [31:0] srv_vdes_p3;
+    reg signed [31:0] srv_ev_p4;
+    reg signed [12:0] srv_dz_p5;
+
+    // 第 5 级: 速度误差 -> 零点偏置 (破摩地板 + 比例微增, 严格符号)
+    // Δz = sign(d) · clamp( floor + |d|>>8 , 正向 40 / 负向 20 ),  |d| < 1.5°/s 时 Δz = 0
+    //   |d|=1.5°/s -> 12+6 = 18 码;  |d|=3°/s -> 12+13 = 25 码;  |d|>10°/s 地板抬到 22
+    // 2026-10-28 g7 实测 (抽掉垫纸、零点恢复 3194 后): 末端仍 40.6~48.1° 大摆、TH 7°。
+    // => 极限环的成因不是零点漂移, 就是 Δz 继电器本身: 幅度正比于限幅, TH 正比于加速度。
+    // g8: 末端区 (|e| <= 80 脉冲) 把动态限幅 30 -> 14、地板 12/22 -> 7 (去掉 BOOST 台阶)。
+    // 为避免 |e|=80 处出现 16 码零点阶跃 (正是 g1/g2 飞车的失败模式), 在 80~160 脉冲间线性过渡,
+    // 过渡斜率 1 码 / 4 脉冲 (80 脉冲 -> +20 码), 全程连续无跳变。
+    // 2026-10-28 优化 (对齐 15:19 决策指令):
+    // 1. 末端限幅收窄至 8 码, 地板降为 4 码 (摆杆死区解除后 4 码已足够驱动内环)
+    // 2. 比例项先减去速度死区 (|ev| - SRV_D_LO_Q16), 增益降为 /512 (2.2 码/(°/s))
+    // 3. 消除一跨过死区就直接顶死限幅的二值跳变, 恢复连续平滑比例区
+    localparam signed [31:0] SRV_TERM_MAX = 32'sd8;        // 末端区动态限幅 (8 码)
+    localparam signed [12:0] SRV_TERM_MIN = 13'sd8;        // 末端区破摩地板 (8 码, 破除静摩擦死区)
+    localparam SRV_TERM_EN = 1'b1;                          // 1 = 末端 taper; 0 = 全程 ±30
+    wire signed [31:0] srv_ev_a    = srv_ev_p4[31] ? (-srv_ev_p4) : srv_ev_p4;
+    wire signed [31:0] srv_ev_sub  = (srv_ev_a > SRV_D_LO_Q16) ? (srv_ev_a - SRV_D_LO_Q16) : 32'sd0;
+    wire signed [31:0] srv_ev_prop = srv_ev_sub >>> 9;     // /512 (Q16 rad/s -> ADC 码, 2.2 码/(°/s))
+    wire [31:0] srv_ae_c  = (srv_ae_p1 > 32'd160) ? 32'd160 : srv_ae_p1;
+    wire [31:0] srv_ae_x  = (srv_ae_c > 32'd80) ? (srv_ae_c - 32'd80) : 32'd0;
+    wire [31:0] srv_lim_u = SRV_TERM_EN ? ((srv_ae_x >> 2) + 32'd8) : 32'd30;
+    wire signed [31:0] srv_dz_lim_raw = ($signed({1'b0, srv_lim_u[30:0]}) > SRV_DZ_MAX_P) ?
+                                         SRV_DZ_MAX_P : $signed({1'b0, srv_lim_u[30:0]});
+    // 仅当转臂以 > 8.0 deg/s 高速向后倒退时，将正偏置上限压到 6 码，先让 K4 刹停后退动量；
+    // 正常起步反蹲保持 28 码不变。
+    wire srv_fast_backing = (traj_mode == 2'd1) ? (dalpha_rad_s_q16 < -32'sd9150) :
+                            (traj_mode == 2'd2) ? (dalpha_rad_s_q16 >  32'sd9150) : 1'b0;
+    wire signed [31:0] srv_dz_lim = srv_fast_backing ? 32'sd6 : srv_dz_lim_raw;
+    wire signed [31:0] srv_floor   = (SRV_TERM_EN && (srv_ae_p1 <= 32'd80)) ?
+                                     $signed({19'd0, SRV_TERM_MIN}) :
+                                     ((srv_ev_a > SRV_D_BIG_Q16) ? $signed({19'd0, SRV_DZ_BOOST}) :
+                                                                   $signed({19'd0, SRV_DZ_MIN}));
+    wire signed [31:0] srv_dz_mag32 = srv_floor + srv_ev_prop;
+    wire signed [31:0] srv_dz_mag   = (srv_dz_mag32 > srv_dz_lim) ? srv_dz_lim : srv_dz_mag32;
+
+    // 2026-10-28 g22: 静止迟滞锁死 (±5 进 / ±7 出) + 3200 真实零点微偏 (+4 码) + 远端防误刹
+    wire [31:0] abs_arm_vel = srv_arm_vel[31] ? (-srv_arm_vel) : srv_arm_vel;
+
+    // 摆杆真实物理绝对垂直倾角与角速度 (严格基于真实自然平衡零点 DEF_ZERO_OFFSET=3196, 绝不看虚假 delta_z)
+    wire signed [12:0] real_pole_err = ({1'b0, raw_adc_data}) - ({1'b0, DEF_ZERO_OFFSET});
+    wire [12:0] abs_real_pole_err = real_pole_err[12] ? (-real_pole_err) : real_pole_err;
+    wire pole_pos_ok = (abs_real_pole_err <= 13'd10);    // 1. 摆杆真垂直在 3196 ± 10 码 (约 ±0.88°)
+    wire pole_vel_ok = (abs_dtheta <= 32'd19661);       // 2. 摆杆角速度 <= 0.30 rad/s (摆杆静止)
+    wire arm_pos_ok  = (srv_ae_p1 <= SRV_PULSE_DB[31:0]); // 3. 转臂在位 |e| <= 4 脉冲 (0.36°)
+    wire arm_vel_ok  = (abs_arm_vel < SRV_LOCK_V_MAX);   // 4. 转臂停稳 |v| < 2.0°/s
+    wire srv_lock_enter = arm_pos_ok && arm_vel_ok && pole_pos_ok && pole_vel_ok;
+    wire srv_lock_exit  = (srv_ae_p1 > SRV_PULSE_DB_EXIT[31:0]) ||
+                          ((srv_ae_p1 > SRV_PULSE_DB[31:0]) && (abs_arm_vel > SRV_LOCK_V_MAX)) ||
+                          (abs_real_pole_err > 13'd25);
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            srv_locked <= 1'b0;
+        end else if (!is_servo_mode) begin
+            srv_locked <= 1'b0;
+        end else if (sample_done) begin
+            if (!srv_locked) begin
+                if (srv_lock_enter)
+                    srv_locked <= 1'b1;
+            end else begin
+                if (srv_lock_exit)
+                    srv_locked <= 1'b0;
+            end
+        end
+    end
+
+    // 首次到位锁存 srv_arrived: 到位后 (|e| <= 7 且 |v| < 3°/s) 置 1; 仅当发生强扰离开 > 25 脉冲时才复位
+    reg srv_arrived;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_arrived <= 1'b0;
+        else if (!is_servo_mode || cmd_traj_target_pulse)
+            srv_arrived <= 1'b0;
+        else if (sample_done) begin
+            if (srv_ae_p1 <= 32'd7 && abs_arm_vel < SRV_LOCK_V_MAX)
+                srv_arrived <= 1'b1;
+            else if (srv_ae_p1 > 32'd25)
+                srv_arrived <= 1'b0;
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // 近端 (|e| <= 25 脉冲): 恢复 4 象限双向速度刹车阻尼闭环, 并将 Chattering 极性优化为
+    //                      +8 (3204) / -4 (3192), 动态中点 3198 完美对准 45.00°!
+    // 远端 (|e| > 25 脉冲): 单向防急刹法则 + srv_vdes_ramp 启动斜坡 (防止半路误踩刹车)
+    // -------------------------------------------------------------------------
+    // 近端 (|e| <= 25 脉冲): 恢复 g22_rep8 经过实测验证的 4 象限双向速度刹车 (+8 / -4)
+    // 远端 (|e| > 25 脉冲): 单向防急刹法则 + srv_vdes_ramp 启动斜坡 (防止半路误踩刹车)
+    // 终极单向防反甩运动法则 (对齐 g22_rep7 黄金基准，杜绝过冲反甩):
+    // e < 0 (低于目标): 只允许正推 (+srv_dz_mag) 或滑行 (0)，严禁负向倒拉！
+    // e > 0 (高于目标): 只允许后拉 (-srv_dz_mag) 或滑行 (0)，严禁正向前推！
+    // 爬升防误刹车保护: |e| > 25 脉冲 (<42.75°) 时，超速只能将偏置归零滑行，禁止施加反向急刹！
+    wire srv_climb_fwd = (traj_mode == 2'd1) && (srv_pe_p1 < -32'sd25); // 仅 Mode 1 顺时针冲向 42.75°
+    wire srv_climb_rev = (traj_mode == 2'd2) && (srv_pe_p1 > 32'sd25);  // 仅 Mode 2 逆时针冲向 -42.75°
+    // 近端 (|e| <= 25 脉冲): 比例平滑衰减防止非最小相位突跳踢飞 (rep15 成功经验)
+    // 16 脉冲以上保持 8 码预刹车; 6~15 脉冲平滑衰减至 1 码; <= 5 脉冲 (目标区) 严格归零切断前推力!
+    wire signed [12:0] srv_dz_taper = (srv_ae_p1 >= 32'd16) ? 13'sd8 :
+                                      ((srv_ae_p1 <= 32'd7) ? 13'sd0 : ({2'b00, (srv_ae_p1[11:1] - 11'd2)}));
+    wire signed [12:0] srv_dz_near = srv_ev_p4[31] ? (-srv_dz_taper) : srv_dz_taper;
+
+    wire signed [12:0] srv_dz_motion = (srv_ae_p1 <= 32'd25) ? srv_dz_near :
+        (srv_climb_fwd ? (srv_ev_p4[31] ? 13'sd0 : srv_dz_mag[12:0]) :
+        (srv_climb_rev ? (!srv_ev_p4[31] ? 13'sd0 : -srv_dz_mag[12:0]) :
+        (srv_ev_p4[31] ? -srv_dz_mag[12:0] : srv_dz_mag[12:0])));
+
+    // 锁死态微偏: 严格为 0 (zero_eff = 3196 自然垂直重心，电机 0 PWM 输出，行星减速箱依靠静摩擦自锁)
+    wire signed [12:0] srv_bias_locked = 13'sd0;
+    wire signed [12:0] srv_dz_motion_final =
+        (srv_arrived && (srv_ae_p1 <= 32'd20)) ? 13'sd0 : srv_dz_motion;
+    wire signed [12:0] srv_dz_raw = srv_locked ? srv_bias_locked : srv_dz_motion_final;
+    wire signed [12:0] srv_dz_body = srv_dz_raw;
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            srv_ae_p1   <= 32'd0;
+            srv_pe_p1   <= 32'd0;
+            srv_vmag_p2 <= 32'd0;
+            srv_vsig_p2 <= 1'b0;
+            srv_hold_p2 <= 1'b1;
+            srv_vdes_p3 <= 32'sd0;
+            srv_ev_p4   <= 32'sd0;
+            srv_dz_p5   <= 13'sd0;
+        end else begin
+            // P1: 位置误差 + 绝对值
+            srv_ae_p1   <= srv_ae;
+            srv_pe_p1   <= srv_pulse_err;
+            // P2: 刹车曲线幅值 (只用 P1 寄存器, 不再穿透到 pulse_count)
+            srv_vmag_p2 <= srv_v_mag;
+            srv_vsig_p2 <= srv_pe_p1[31];
+            srv_hold_p2 <= (srv_ae_p1 <= SRV_PULSE_DB[31:0]);
+            // P3: 带符号速度指令
+            srv_vdes_p3 <= srv_hold_p2 ? 32'sd0 :
+                           (srv_vsig_p2 ? $signed(srv_vmag_p2) : (-$signed(srv_vmag_p2)));
+            // P4: 速度误差 (采用平滑加速度梯形斜坡, 消除 t=0 瞬态 33.5°/s 阶跃诱发的 -10° 反蹲)
+            srv_ev_p4   <= srv_vdes_ramp - srv_arm_vel;
+            // P5: 零点偏置
+            srv_dz_p5   <= srv_dz_body;
+        end
+    end
+
+    // 到位后 Δz 归零, 零位回到基准 3196, 摆杆在 45° 完美直立并由减速箱静摩擦自锁保持
+    wire signed [12:0] srv_zb_lim = srv_dz_p5;
+
+    // 13d-a. 判决驻留: Δz 每 50ms 更新一次 (20Hz)。
+    // 实测 (run3_dbg) 1kHz 直接判决时, Δz 在 ±30 之间 1kHz 高频倒相, 转臂速度
+    // 在 -31~+73°/s 之间乱摆, 摆杆被反复拉扯到 ±8°。转臂对 Δz 的响应时间常数
+    // 约 50ms, 判决频率必须降到该带宽以下才有真实作用, 否则只是无效抖动。
+    reg [5:0] srv_dz_div;
+    // 注意: 装载脉冲必须与 sample_done 同拍 (srv_dz_div 在 sample_done 拍计数到 49
+    // 时即为装载拍), 不能用打拍冗余寄存器, 否则与 sample_done 门控错开一拍, 永远不会装载。
+    wire srv_dz_ld = sample_done && (srv_dz_div >= 6'd49);
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_dz_div <= 6'd0;
+        else if (sample_done)
+            srv_dz_div <= (srv_dz_div >= 6'd49) ? 6'd0 : (srv_dz_div + 6'd1);
+    end
+
+    // [临时调试] Mode 1/2 下 LQR 的 pk3 (K3*alpha_err) 恒为 0, 借用该遥测通道回传
+    // 闭环 Δz (servo_zero_bias, 单位 ADC 码, 已含正负号)。
+    // 2026-10-28: 此前回传 dalpha_q16>>>8, 但 alpha_deg_precise 已有 0.01° 分辨率,
+    //   转臂速度可由 CSV 直接差分得到, 而 Δz 完全没有其它观测通道 —— 所有关于
+    //   "保持偏置 +10 码 / 换向次数" 的结论都只能反推。改为直接回传 Δz。
+    // Mode 0 / Mode 3 仍回传真实 pk3, 行为 100% 不变。
+    wire signed [15:0] tel_pk3 = is_servo_mode ?
+                                 {{3{servo_zero_bias[12]}}, servo_zero_bias} : lqr_pwm_k3;
+
+    // 13e. 标定专用开环零点偏置覆盖 (CMD=0x05)
+    // -------------------------------------------------------------------------
+    // 目的: §6.2 参数标定需要"恒定 Δz"这一开环激励, 而 13d 的级联输出是随速度
+    //       变化的闭环保, 无法用来测 Kz / Δ_min / A_br。
+    // 安全: 仅 is_servo_mode && fsm_state==2 && |pulse_err|<1200 脉冲 时生效,
+    //       超出窗口立刻退回 13d 闭环; Mode 0 / Mode 3 永久旁路; 急停/'R' 自动撤销。
+    localparam signed [31:0] CAL_PULSE_WIN = 32'sd1200;   // ±108° 安全窗
+
+    wire signed [12:0] cal_bias_13 = {{5{param_cal_bias_8[7]}}, param_cal_bias_8};
+    wire cal_active = param_cal_en && is_servo_mode && (fsm_state == 2'd2) &&
+                      (srv_pulse_abs < CAL_PULSE_WIN);
+
+    // 段切换 (粗接近 -> 继电器) 时绝不允许 Δz 阶跃。
+    // 2026-10-28 g1 实测: Δz 在 60 脉冲边界由 +30 瞬间砍到 0, 等于给摆杆内环一个
+    // 2.64° 的零点阶跃, 摆杆被打到 -6°, K4 速度正反馈把转臂反向甩到 -48°/s,
+    // 随后 3.5s 周期在 22~43° 之间大摆。故 50ms 锁存目标后, 再以 1 码/ms 斜率逼近。
+    reg signed [12:0] srv_zb_hold;
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_zb_hold <= 13'sd0;
+        else if (sample_done) begin
+            if (!is_servo_mode || !srv_coarse_en)
+                srv_zb_hold <= 13'sd0;                // 段 A/B: 目标归零 (再由斜率限幅缓降)
+            else if (srv_dz_ld)
+                srv_zb_hold <= srv_zb_lim;            // 段 C: 50ms 驻留装载
+        end
+    end
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            servo_zero_bias <= 13'sd0;
+        end else if (sample_done) begin
+            if (!is_servo_mode)
+                servo_zero_bias <= 13'sd0;
+            else if (cal_active)
+                servo_zero_bias <= cal_bias_13;       // 标定覆盖: 立即生效
+            else if (servo_zero_bias < srv_zb_hold - 13'sd1)
+                servo_zero_bias <= servo_zero_bias + 13'sd1;   // 斜率限幅 ±1 码/ms
+            else if (servo_zero_bias > srv_zb_hold + 13'sd1)
+                servo_zero_bias <= servo_zero_bias - 13'sd1;
+            else
+                servo_zero_bias <= srv_zb_hold;
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // 13f. 已否决: 外加力矩继电器 (±75 PWM Chattering) —— 保留记录, 不再启用
+    // -------------------------------------------------------------------------
+    // 2026-10-28 g1/g2 两轮实测 (logs/mode1_pos45_g1_3zone.csv, g2_slew.csv):
+    //   继电器接入后, 转臂在 43° 附近被 LQR 的 pk4 (K4 速度项) 反甩到 -61°/s,
+    //   当场 pk4 = -335 PWM, 是继电器 ±75 的 4.5 倍 —— 外加力矩完全压不住,
+    //   系统随即进入 3.5s 周期 / 22~43° 的大摆, 摆杆 TH 冲到 7~8°。
+    //   同 g1 与 g2 中"Δz 在 60 脉冲边界由 +30 砍到 0"造成的 2.64° 零点阶跃,
+    //   是触发这次失控的直接扰动。
+    // 结论: 转臂轴由 K4 速度正反馈主导, 任何外加力矩通道都会被放大成飞车
+    //       (与 2026-10-27 relay run1~7 的七轮结论一致)。伺服模式只保留
+    //       摆杆零点偏置 Δz 这唯一稳定通道。
+    wire signed [15:0] u_arm_relay = 16'sd0;
+
+    // -------------------------------------------------------------------------
+    // 13c. 模式分档电机驱动输出 (模式隔离红线架构)
+    // -------------------------------------------------------------------------
+    // Mode 1~2: 摆杆内环 (pwm_comp_clamped 软锁映射) + 13f 紧绷 Chattering 叠加
+    // Mode 1~2: 专属单向破摩门控 (Mode 0 保持 100% 原始 pwm_comp_clamped 绝对不受任何影响!)
+    // 欠位区 (srv_pe_p1 < -6): 严禁施加负向倒车破摩 (-46 PWM), 斩断倒车推手!
+    // 过冲区 (srv_pe_p1 > +6): 严禁施加正向超调破摩 (+46 PWM), 斩断前冲推手!
+    // 死区内 (|e| <= 6): 正负破摩全切断，沉入静摩擦自锁!
+    // 进场满分圈 / 到位后 ±15 脉冲关断破摩前馈:
+    // 进场前 (!srv_arrived)：仅在 |e| <= 6 脉冲 (满分圈内) 关断破摩前馈，保证 43.6°~44.5° 不提前失速！
+    // 到位后 (srv_arrived) ：在 |e| <= 15 脉冲内全面关断 ±46 PWM 破摩前馈，用 55 PWM 静摩擦焊死转臂！
+    wire srv_in_settle_zone = (srv_ae_p1 <= 32'd6) || (srv_arrived && (srv_ae_p1 <= 32'd15)) || srv_locked;
+    wire srv_allow_pos_fric = (!srv_in_settle_zone) && (srv_pe_p1 < -32'sd6);
+    wire srv_allow_neg_fric = (!srv_in_settle_zone) && (srv_pe_p1 >  32'sd6);
+
+    wire signed [15:0] pwm_servo_with_fric =
+        (final_pwm_duty > FRIC_ACTIVE_BOUND)   ? (srv_allow_pos_fric ? (final_pwm_duty + FRIC_OFFSET) : final_pwm_duty) :
+        ((final_pwm_duty < -FRIC_ACTIVE_BOUND) ? (srv_allow_neg_fric ? (final_pwm_duty - FRIC_OFFSET) : final_pwm_duty) :
+        ((final_pwm_duty > FRIC_QUIET_BOUND)   ? (srv_allow_pos_fric ? pwm_trans_pos : final_pwm_duty) :
+        ((final_pwm_duty < -FRIC_QUIET_BOUND)  ? (srv_allow_neg_fric ? pwm_trans_neg : final_pwm_duty) : final_pwm_duty)));
+
+    wire signed [15:0] pwm_servo_comp_clamped =
+        (pwm_servo_with_fric > 16'sd1000)  ? 16'sd1000 :
+        ((pwm_servo_with_fric < -16'sd1000) ? -16'sd1000 : pwm_servo_with_fric);
+
+    wire signed [16:0] pwm_servo_sum   = {pwm_servo_comp_clamped[15], pwm_servo_comp_clamped} +
+                                         {u_arm_relay[15], u_arm_relay};
+    wire signed [15:0] pwm_servo_final =
+        (pwm_servo_sum > 17'sd1000)  ? 16'sd1000 :
+        ((pwm_servo_sum < -17'sd1000) ? -16'sd1000 : pwm_servo_sum[15:0]);
+
+    // Mode 0 / Mode 1~2: 统一使用 pwm_comp_clamped (Mode 0 固化的软静摩擦自锁曲线)。
+    //   伺服模式的转臂运动完全由 13d/13e 的摆杆零点偏置驱动, 驱动映射必须与 Mode 0 一致,
+    //   才能保证"到位后由静摩擦自然锁死"的行为与 Mode 0 完全相同。
+    //   2026-10-28 run9 实测: 温和破摩映射 pwm_servo_clamped (|u|<=8 时 6.5x) 在小信号段
+    //   反而更猛, 慢摆幅由 9° 放大到 25°, 已回退至 Mode 0 软锁映射 (run8 配置)。
+    // Mode 3: 0.2Hz 正弦连续跟踪使用 final_pwm_duty
+    wire signed [15:0] active_motor_pwm =
+        (fsm_state == 2'd2 && (traj_mode == 2'd1 || traj_mode == 2'd2)) ? pwm_servo_final :
+        ((fsm_state == 2'd2 && traj_mode == 2'd0) ? pwm_comp_clamped : final_pwm_duty);
 
     // 1 拍流水寄存器: 切断死区补偿长组合路径，确保 50MHz 时序裕量充足
     reg signed [15:0] active_motor_pwm_reg;
@@ -1071,7 +1717,7 @@ module j280_hw_top #(
         .key_sw_raw           (key_sw),
         .pwm_k1               (lqr_pwm_k1),
         .pwm_k2               (lqr_pwm_k2),
-        .pwm_k3               (lqr_pwm_k3),
+        .pwm_k3               (tel_pk3),
         .pwm_k4               (lqr_pwm_k4),
         .query_params_trigger (cmd_query_params_pulse),
         .param_k1             (param_k1_18),

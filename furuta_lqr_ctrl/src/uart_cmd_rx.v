@@ -61,6 +61,12 @@ module uart_cmd_rx #(
     output reg                    param_ff_en,
     output reg                    cmd_traj_target_pulse,
 
+    // 标定专用开环摆杆零点偏置接口 (CMD=0x05 6字节帧, 仅 Mode 1/2 生效)
+    //   载荷: [0]=enable, [1]=bias (signed 8bit, 12位ADC码)
+    //   Mode 0 / Mode 3 下该覆盖值被顶层强制旁路, 不影响固化逻辑。
+    output reg                    param_cal_en,
+    output reg  signed [7:0]      param_cal_bias_8,
+
     // 零位在线微调与设定寄存器接口 (CMD=0x03)
     output reg  [11:0]            param_zero_offset_12,
     output reg                    param_zero_updated_pulse,
@@ -219,6 +225,8 @@ module uart_cmd_rx #(
             cmd_traj_target_pulse    <= 1'b0;
             param_zero_offset_12     <= DEF_ZERO_OFFSET;
             param_zero_updated_pulse <= 1'b0;
+            param_cal_en             <= 1'b0;   // 标定覆盖默认关闭
+            param_cal_bias_8         <= 8'sd0;
             pkt_state                <= PKT_IDLE;
             pkt_cmd                  <= 8'd0;
             byte_idx                 <= 5'd0;
@@ -299,6 +307,7 @@ module uart_cmd_rx #(
                                    rx_byte == 8'h51 || rx_byte == 8'h71 ||    // 'Q' / 'q' (Quit / Stop)
                                    rx_byte == 8'h30) begin                    // '0' (显式停机)
                             cmd_motor_stop_pulse  <= 1'b1;
+                            param_cal_en          <= 1'b0;   // 急停必定撤销标定覆盖
                         end else if (rx_byte == 8'h5A || rx_byte == 8'h7A) begin // 'Z' / 'z' (归零)
                             cmd_sw2_pulse <= 1'b1;
                         end else if (rx_byte == 8'h43 || rx_byte == 8'h63) begin // 'C' / 'c' (标定)
@@ -331,6 +340,8 @@ module uart_cmd_rx #(
                             param_ff_en              <= 1'b1;
                             param_zero_offset_12     <= DEF_ZERO_OFFSET;
                             param_zero_updated_pulse <= 1'b1;
+                            param_cal_en             <= 1'b0;   // 复位参数必定撤销标定覆盖
+                            param_cal_bias_8         <= 8'sd0;
                             cmd_reset_pulse          <= 1'b1;
                         end else if (rx_byte == 8'hAA) begin
                             // 2. 检测到二进制调参/控制帧同步字 1
@@ -361,6 +372,11 @@ module uart_cmd_rx #(
                             byte_idx  <= 5'd0;
                             chk_sum   <= 8'h04;
                             pkt_state <= PKT_DATA;
+                        end else if (rx_byte == 8'h05) begin // CMD_CAL_BIAS (0x05) - 6 字节开环零点偏置标定帧
+                            pkt_cmd   <= 8'h05;
+                            byte_idx  <= 5'd0;
+                            chk_sum   <= 8'h05;
+                            pkt_state <= PKT_DATA;
                         end else begin
                             pkt_state <= PKT_IDLE;
                         end
@@ -375,6 +391,9 @@ module uart_cmd_rx #(
                             pkt_state <= PKT_CHK;
                         end else if (pkt_cmd == 8'h04 && byte_idx == 5'd7) begin
                             // CMD_TRAJ_CTRL (0x04): 8 字节载荷结束，等待校验字
+                            pkt_state <= PKT_CHK;
+                        end else if (pkt_cmd == 8'h05 && byte_idx == 5'd1) begin
+                            // CMD_CAL_BIAS (0x05): 2 字节载荷结束，等待校验字
                             pkt_state <= PKT_CHK;
                         end else if (pkt_cmd == 8'h01) begin
                             if (byte_idx == 5'd19) begin
@@ -426,6 +445,10 @@ module uart_cmd_rx #(
                                 param_traj_mode        <= pkt_buf[6][1:0];
                                 param_ff_en            <= pkt_buf[7][0];
                                 cmd_traj_target_pulse  <= 1'b1;
+                            end else if (pkt_cmd == 8'h05) begin
+                                // 6 字节开环零点偏置标定帧: [0]=enable, [1]=signed 8bit bias
+                                param_cal_en      <= pkt_buf[0][0];
+                                param_cal_bias_8  <= pkt_buf[1];
                             end
                         end
                         legacy_20_candidate <= 1'b0;

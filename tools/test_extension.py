@@ -96,6 +96,7 @@ TELEMETRY_REGEX = re.compile(
     r"TH=(?P<TH>[+-]?\d+)\s+A[LN]=(?P<AL>[+-]?\d+)\s*\|\s*"
     r"PLS=(?P<PLS>[+-]?\d+)\s+PWM=(?P<PWM>[+-]?\d+)"
     r"(?:\s*\|\s*PK1=(?P<PK1>[+-]?\d+)\s+PK2=(?P<PK2>[+-]?\d+)\s+PK3=(?P<PK3>[+-]?\d+)\s+PK4=(?P<PK4>[+-]?\d+))?"
+    r"(?:\s*\|\s*DBG:FL=(?P<FL>[0-9A-Fa-f]{2})\s+DZ=(?P<DZ>[+-]?\d+)\s+TP=(?P<TP>\d+)\s+V=(?P<V>[+-]?\d+))?"
 )
 
 
@@ -185,7 +186,8 @@ class TelemetryFrame:
     __slots__ = (
         "timestamp", "state", "motor_en", "calib_done", "soft_limit",
         "key_mask", "raw_adc", "zero_offset", "theta_deg", "alpha_deg",
-        "pulse_cnt", "pwm_duty", "pk1", "pk2", "pk3", "pk4", "alpha_deg_precise"
+        "pulse_cnt", "pwm_duty", "pk1", "pk2", "pk3", "pk4", "alpha_deg_precise",
+        "dbg_fl", "dbg_dz", "dbg_tp", "dbg_v"
     )
 
     def __init__(
@@ -206,6 +208,10 @@ class TelemetryFrame:
         pk2: Optional[int] = None,
         pk3: Optional[int] = None,
         pk4: Optional[int] = None,
+        dbg_fl: Optional[str] = None,
+        dbg_dz: Optional[int] = None,
+        dbg_tp: Optional[int] = None,
+        dbg_v: Optional[int] = None,
     ):
         self.timestamp = timestamp
         self.state = state
@@ -223,6 +229,10 @@ class TelemetryFrame:
         self.pk2 = pk2
         self.pk3 = pk3
         self.pk4 = pk4
+        self.dbg_fl = dbg_fl
+        self.dbg_dz = dbg_dz
+        self.dbg_tp = dbg_tp
+        self.dbg_v = dbg_v
         # 使用 4000 CPR 编码器脉冲换算的高精度转臂角度 (0.09° 分辨率)
         self.alpha_deg_precise = float(pulse_cnt) * DEG_PER_PULSE
 
@@ -249,6 +259,10 @@ class TelemetryFrame:
             "pk2": self.pk2,
             "pk3": self.pk3,
             "pk4": self.pk4,
+            "dbg_fl": self.dbg_fl if self.dbg_fl is not None else "",
+            "dbg_dz": self.dbg_dz if self.dbg_dz is not None else "",
+            "dbg_tp": self.dbg_tp if self.dbg_tp is not None else "",
+            "dbg_v": self.dbg_v if self.dbg_v is not None else "",
         }
 
 
@@ -268,6 +282,10 @@ class TelemetryParser:
         pk2 = int(m.group("PK2")) if m.group("PK2") else None
         pk3 = int(m.group("PK3")) if m.group("PK3") else None
         pk4 = int(m.group("PK4")) if m.group("PK4") else None
+        fl = m.group("FL") if ("FL" in m.groupdict() and m.group("FL")) else None
+        dz = int(m.group("DZ")) if ("DZ" in m.groupdict() and m.group("DZ")) else None
+        tp = int(m.group("TP")) if ("TP" in m.groupdict() and m.group("TP")) else None
+        v  = int(m.group("V")) if ("V" in m.groupdict() and m.group("V")) else None
 
         return TelemetryFrame(
             timestamp=ts,
@@ -285,7 +303,11 @@ class TelemetryParser:
             pk1=pk1,
             pk2=pk2,
             pk3=pk3,
-            pk4=pk4
+            pk4=pk4,
+            dbg_fl=fl,
+            dbg_dz=dz,
+            dbg_tp=tp,
+            dbg_v=v
         )
 
 
@@ -1087,7 +1109,8 @@ def save_csv_log(path: str, frames: List[TelemetryFrame]):
     fields = [
         "timestamp", "state", "motor_en", "calib_done", "soft_limit", "key_mask",
         "raw_adc", "zero_offset", "theta_deg", "alpha_deg", "alpha_deg_precise",
-        "pulse_cnt", "pwm_duty", "pk1", "pk2", "pk3", "pk4"
+        "pulse_cnt", "pwm_duty", "pk1", "pk2", "pk3", "pk4",
+        "dbg_fl", "dbg_dz", "dbg_tp", "dbg_v"
     ]
     target_path = abs_path
     try:

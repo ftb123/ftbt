@@ -1,0 +1,153 @@
+{
+  "rep": "188_bias_probe",
+  "stop_reason": "duration",
+  "sample_count": 401,
+  "elapsed_s": 20.039257049560547,
+  "port": "COM8",
+  "startup_mode": "Mode 0 selected explicitly before swing-up",
+  "origin_before_zero": {
+    "pulse_cnt": 592,
+    "arm_deg_from_swingup_start": 53.28,
+    "raw_adc": 3184,
+    "zero_offset": 3196,
+    "arm_velocity_deg_s": 0
+  },
+  "diagnostic_events": [
+    {
+      "elapsed_s": 4.038884401321411,
+      "zero_hold_requested": true,
+      "ack_elapsed_s": 4.088502407073975
+    }
+  ],
+  "position_events": [],
+  "bias_events": [
+    {
+      "elapsed_s": 7.03868842124939,
+      "bias_codes": 1,
+      "expected_zero_offset": 3197,
+      "ack_elapsed_s": 7.089115858078003
+    },
+    {
+      "elapsed_s": 7.138473272323608,
+      "bias_codes": 2,
+      "expected_zero_offset": 3198,
+      "ack_elapsed_s": 7.188575267791748
+    },
+    {
+      "elapsed_s": 7.238282203674316,
+      "bias_codes": 3,
+      "expected_zero_offset": 3199,
+      "ack_elapsed_s": 7.289053440093994
+    },
+    {
+      "elapsed_s": 7.3390843868255615,
+      "bias_codes": 4,
+      "expected_zero_offset": 3200,
+      "ack_elapsed_s": 7.388986587524414
+    },
+    {
+      "elapsed_s": 7.439019441604614,
+      "bias_codes": 5,
+      "expected_zero_offset": 3201,
+      "ack_elapsed_s": 7.488473653793335
+    },
+    {
+      "elapsed_s": 7.539263010025024,
+      "bias_codes": 6,
+      "expected_zero_offset": 3202,
+      "ack_elapsed_s": 7.588266849517822
+    },
+    {
+      "elapsed_s": 7.6389665603637695,
+      "bias_codes": 7,
+      "expected_zero_offset": 3203,
+      "ack_elapsed_s": 7.6888110637664795
+    },
+    {
+      "elapsed_s": 7.73842978477478,
+      "bias_codes": 8,
+      "expected_zero_offset": 3204,
+      "ack_elapsed_s": 7.7886106967926025
+    },
+    {
+      "elapsed_s": 13.039106607437134,
+      "bias_codes": 7,
+      "expected_zero_offset": 3203,
+      "ack_elapsed_s": 13.088822841644287
+    },
+    {
+      "elapsed_s": 13.139111995697021,
+      "bias_codes": 6,
+      "expected_zero_offset": 3202,
+      "ack_elapsed_s": 13.188748836517334
+    },
+    {
+      "elapsed_s": 13.239238262176514,
+      "bias_codes": 5,
+      "expected_zero_offset": 3201,
+      "ack_elapsed_s": 13.288674116134644
+    },
+    {
+      "elapsed_s": 13.338399648666382,
+      "bias_codes": 4,
+      "expected_zero_offset": 3200,
+      "ack_elapsed_s": 13.38916301727295
+    },
+    {
+      "elapsed_s": 13.439087152481079,
+      "bias_codes": 3,
+      "expected_zero_offset": 3199,
+      "ack_elapsed_s": 13.488945007324219
+    },
+    {
+      "elapsed_s": 13.539220333099365,
+      "bias_codes": 2,
+      "expected_zero_offset": 3198,
+      "ack_elapsed_s": 13.589253425598145
+    },
+    {
+      "elapsed_s": 13.639662027359009,
+      "bias_codes": 1,
+      "expected_zero_offset": 3197,
+      "ack_elapsed_s": 13.688932657241821
+    },
+    {
+      "elapsed_s": 13.73868441581726,
+      "bias_codes": 0,
+      "expected_zero_offset": 3196,
+      "ack_elapsed_s": 13.788982391357422
+    }
+  ],
+  "position_profiles": {
+    "default": "uniform_x2_raw_feedback",
+    "test": "unused"
+  },
+  "source_sha256": "20b290e30f84e2a6e9869be9c7a35bfc1682af2f5c26677e24749ceef5c03896",
+  "bitstream_sha256": "12c663a85175579080dd855f23cb4c2acd6514aceefa6938cd25323fe104a5fb",
+  "final_deg": 44.01,
+  "max_deg": 45.54,
+  "min_deg": 0.18,
+  "final_error_deg": 0.990000000000002,
+  "last_second_range_deg": [
+    42.48,
+    44.28
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 6,
+  "startup_theta_max_deg": 5,
+  "convergence_start_s": 3.0889148712158203,
+  "convergence_theta_max_deg": 6,
+  "convergence_theta_below_5_pass": false,
+  "theta_acceptance": "Recorded only; hardware balance-state and arm-limit protection retained",
+  "theta_rms_deg": 1.9295574673873086,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false,
+  "acceptance": "Position only: final 5 seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit",
+  "final_hold_requested_s": 5.0,
+  "final_hold_span_s": 4.9507737159729,
+  "final_hold_range_deg": [
+    41.58,
+    44.82
+  ],
+  "final_hold_max_error_deg": 3.4200000000000017
+}

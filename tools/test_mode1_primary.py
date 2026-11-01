@@ -4,6 +4,7 @@ from pathlib import Path
 repo=Path(r'C:\Users\28399\Desktop\Gowin\Gowin')
 sys.path.insert(0,str(repo/'tools'))
 from test_extension import ExtensionTester, TelemetryParser, ExtensionProtocol, MODE_POINT_SERVO, MODE_SELF_BALANCE, save_csv_log
+from calib_zero_bias import pack_cal_bias
 
 args=argparse.ArgumentParser()
 args.add_argument('--port',default=None,help='Serial port; auto-detect when omitted')
@@ -13,10 +14,13 @@ args.add_argument('--position-only',action='store_true',help='Evaluate final hol
 args.add_argument('--hold-seconds',type=float,default=5.,help='Final position hold observation window (at least 1 second)')
 args.add_argument('--zero-hold-at',type=float,help='Diagnostic F toggle time; requires the diagnostic bitstream')
 args.add_argument('--zero-resume-at',type=float,help='Second diagnostic F toggle time')
-args.add_argument('--linear-at',type=float,help='G toggle to linear position feedback')
-args.add_argument('--shaped-at',type=float,help='G toggle back to baseline position shaping')
+args.add_argument('--linear-at','--profile-at',dest='linear_at',type=float,help='G toggle to the labelled test profile')
+args.add_argument('--shaped-at','--default-profile-at',dest='shaped_at',type=float,help='G toggle back to the labelled default profile')
 args.add_argument('--position-default-profile',default='166_shaped',help='Label for diagnostic G=0')
 args.add_argument('--position-test-profile',default='linear_x1',help='Label for diagnostic G=1')
+args.add_argument('--bias-at',type=float,help='Begin a Mode 1-only calibration-reference ramp')
+args.add_argument('--bias-codes',type=int,default=8,help='Calibration reference change, limited to +/-12 ADC codes')
+args.add_argument('--bias-return-at',type=float,help='Ramp the calibration reference back to zero')
 opt=args.parse_args()
 if opt.zero_hold_at is not None and not (0<opt.zero_hold_at<opt.seconds):
     args.error('--zero-hold-at must be inside the trial')
@@ -28,6 +32,17 @@ if opt.shaped_at is not None and (opt.linear_at is None or not(opt.linear_at<opt
     args.error('--shaped-at must follow --linear-at inside the trial')
 if opt.position_only and (opt.hold_seconds<1 or opt.hold_seconds>opt.seconds):
     args.error('--hold-seconds must be between 1 and --seconds')
+if opt.bias_at is not None:
+    if opt.zero_hold_at is None or not(opt.zero_hold_at+.5<opt.bias_at<opt.seconds-2):
+        args.error('--bias-at requires prior --zero-hold-at and time for observation')
+    if not(0<abs(opt.bias_codes)<=12):
+        args.error('--bias-codes must be nonzero and within +/-12')
+    if opt.bias_return_at is not None and not(opt.bias_at+2<opt.bias_return_at<opt.seconds-2):
+        args.error('--bias-return-at must follow the ramp with time for observation')
+    if opt.zero_resume_at is not None:
+        args.error('Keep zero adaptation frozen throughout the bias comparison')
+elif opt.bias_return_at is not None:
+    args.error('--bias-return-at requires --bias-at')
 source_path=repo/'furuta_lqr_ctrl/src/j280_hw_top.v'
 source_sha=hashlib.sha256(source_path.read_bytes()).hexdigest()
 bitstream_path=repo/'furuta_lqr_ctrl/impl/pnr/furuta_lqr_ctrl.fs'
@@ -40,6 +55,10 @@ start=None
 convergence_start=None
 diagnostic_events=[]
 position_events=[]
+bias_events=[]
+bias_current=0
+bias_base_zero=None
+bias_next_tick=0
 if not t.connect(): raise SystemExit(1)
 try:
     # A stopped previous trial can retain Mode 1 in the top-level mode latch.
@@ -109,6 +128,23 @@ try:
                     event['ack_elapsed_s']=elapsed
                 elif elapsed-event['elapsed_s']>.5:
                     reason='position_toggle_not_acknowledged'; break
+        if opt.bias_at is not None and elapsed>=opt.bias_at:
+            desired=0 if opt.bias_return_at is not None and elapsed>=opt.bias_return_at else opt.bias_codes
+            if bias_events and 'ack_elapsed_s' not in bias_events[-1]:
+                event=bias_events[-1]
+                if f.zero_offset==event['expected_zero_offset']:
+                    event['ack_elapsed_s']=elapsed
+                elif elapsed-event['elapsed_s']>.5:
+                    reason='bias_reference_not_acknowledged'; break
+            if bias_current!=desired and elapsed>=bias_next_tick and (not bias_events or 'ack_elapsed_s' in bias_events[-1]):
+                if bias_base_zero is None:
+                    bias_base_zero=f.zero_offset
+                bias_current+=1 if desired>bias_current else -1
+                t.send_raw(pack_cal_bias(True,bias_current))
+                bias_events.append(dict(elapsed_s=elapsed,bias_codes=bias_current,
+                                        expected_zero_offset=bias_base_zero+bias_current))
+                bias_next_tick=elapsed+.064
+                print(f'BIAS reference {bias_current:+d} ADC codes at {elapsed:.3f}s',flush=True)
         if convergence_start is None and f.pulse_cnt>=445:
             convergence_start=f.timestamp
             print(f'CONVERGENCE phase begins at {elapsed:.3f}s / {f.alpha_deg_precise:.2f} degrees',flush=True)
@@ -143,6 +179,7 @@ metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=t
              origin_before_zero=origin_before_zero,
              diagnostic_events=diagnostic_events,
              position_events=position_events,
+             bias_events=bias_events,
              position_profiles=dict(default=opt.position_default_profile,test=opt.position_test_profile),
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],

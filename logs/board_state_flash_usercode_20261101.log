@@ -1,0 +1,6 @@
+ Target Cable: Gowin USB Cable(GWU2X)/0/None/null@1.33 MHz
+ Target Device: GW2A-55C(0x0000281B)
+ Operation "Read User Code" for device#1...
+ User Code is: 0x00001EED
+ Finished.
+ Cost 0.09 second(s)

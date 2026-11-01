@@ -1,0 +1,64 @@
+{
+  "date": "2026-11-01",
+  "rtl_commit": "b47362566e77e116eaf5b2923564cb5192d0e842",
+  "usercode": "0x00001EED",
+  "bitstream_sha256": "dd9e84adc31b6df7dd487a5282e0ea96b152f9bdba5688913c09616ab1df7484",
+  "source_sha256": {
+    "furuta_lqr_ctrl/src/j280_hw_top.v": "c56eb1908eaa2adff982f27e3f20431d13c84b32afab56b3a5cd455eac26a7b2",
+    "furuta_lqr_ctrl/src/uart_cmd_rx.v": "fd4252d20f5059a7254b0fe458bd55a20afc00d15913e55b8541b5c020dd7ecd",
+    "furuta_lqr_ctrl/src/uart_telemetry.v": "0d716cb24afbf4db80476a826295f86865538a8a975a0525a0a06a18fec905b1",
+    "furuta_lqr_ctrl/src/ctrl_fsm.v": "78f3aed20b65aca35217c3e46d384db1fe2245aa84cfb69270aa17288b7ec916",
+    "furuta_lqr_ctrl/src/furuta_lqr_ctrl.v": "d78c4c131f4c48fb2d1ede0780548e34bfb38326d83c38c4c9c955f7671c9748",
+    "furuta_lqr_ctrl/src/traj_gen.v": "7361582db974e21f1763eb7be98a6b8f2b3055faf00b497b74fddcce28e455fd",
+    "tools/gui_tuner.py": "7b1320e73148f4223e656cf0e02159231cc7680a6df4dc55db3d78ff70dff5bd",
+    "tools/gui_tuner.html": "368e384802c9144a19f74264f0bcf1c9811e3370dabd71f28b30755ceb2a64da",
+    "tools/board_state_protocol.py": "18400fe5fe9cd1f6b1830a543b94bb64e2b7f17f25174aba170fbc394834a57e"
+  },
+  "build": {
+    "fmax_mhz": 50.315,
+    "warnings": 0,
+    "setup_violations": 0,
+    "hold_violations": 0,
+    "dsp": 20
+  },
+  "protocol": {
+    "version": 1,
+    "baud": 115200,
+    "query": "V/v",
+    "state_hz": 5,
+    "motion_hz": 20,
+    "payload_words": 49,
+    "wire_bytes": 407,
+    "crc": "CRC16/CCITT-FALSE"
+  },
+  "validation": {
+    "unit_tests": 11,
+    "stopped_hardware_cases": 15,
+    "initial_3sec_state_frames": 15,
+    "initial_3sec_motion_frames": 60,
+    "crc_errors": 0,
+    "browser_live_board": true,
+    "fpga_reload_detected": true,
+    "manual_cold_boot_tested": false
+  },
+  "flash": {
+    "program": true,
+    "independent_verify": true,
+    "jtag_reload": true,
+    "usercode_verified": true,
+    "notes": "An immediate read during FPGA configuration returned zero; after configuration completed, 0x00001EED and valid UART snapshots were confirmed."
+  },
+  "final": {
+    "mode": 0,
+    "motor_enabled": false,
+    "zero_config": 3196
+  },
+  "logs": [
+    "logs/board_state_initial_20261101.json",
+    "logs/board_state_hardware_checks_20261101.json",
+    "logs/board_state_flash_verify_20261101.log",
+    "logs/board_state_flash_reload_20261101.log",
+    "logs/board_state_flash_usercode_20261101.log",
+    "logs/board_state_flash_stopped_20261101.json"
+  ]
+}

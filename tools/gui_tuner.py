@@ -9,7 +9,9 @@ J280 姿态控制系统 —— HTML5 实时波形与在线调参工作台后台�
 核心职责:
   1. 完整对齐最新 FPGA 串口协议 (uart_cmd_rx.v & uart_telemetry.v, 115200 8-N-1):
      - 解析 20Hz 全状态遥测帧 (含 PLS*0.09° 高精度转臂角、PK1~PK4 分量及 DBG:FL/DZ/TP/V 白盒字段)
-     - 解析硬件回显帧: [PARAMS] K1=... 及 [M1TRIM] SET=... AP=... TGT=...
+     - [STATE] v1: 5Hz atomic 49-word state, CRC16; V/v queries after each command.
+     - Board snapshots own mode, target, configured/active gains and zero/trim/switches.
+     - Legacy [PARAMS] / [M1TRIM] echoes remain supported.
      - 发送单字符即时控制指令 ('1','X','S','Z','C','M','R','P','U','+','-','[',']','<','>','{','}','T','F','G','H')
      - 封装并发送二进制控制帧:
        * CMD=0x01: 28 字节原子调参帧 (K1, K2, K3, K4_min, K4_max, KICK)
@@ -40,6 +42,8 @@ import sys
 import threading
 import time
 import webbrowser
+
+from board_state_protocol import decode_state
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
@@ -138,10 +142,15 @@ class SerialWorkbenchHub:
         self.history: deque = deque(maxlen=8000)
         self.current_params: Dict[str, int] = self._load_config()
         self.m1_trim: Dict[str, int] = {"set": 11, "ap": 11, "tgt": 511}
-        # The firmware does not echo its mode/target. This is the last successful
-        # host command, never a claim that a physical key press was observed.
+        # RX-owned board truth. A successful write never changes confirmed state.
         self.traj_state: Optional[Dict[str, Any]] = None
         self.command_lock = threading.RLock()
+        self.board_state = None
+        self.board_received_at = 0.0
+        self.pending_query_seq = None
+        self.query_target = None
+        self.command_sent_at = 0.0
+        self.state_errors = 0
 
         # SSE 客户端订阅队列集合
         self.clients_lock = threading.Lock()
@@ -162,13 +171,14 @@ class SerialWorkbenchHub:
         return params
 
     def save_config(self, new_params: Optional[Dict[str, Any]] = None) -> bool:
+        params_to_save = dict(self.current_params)
         if new_params:
             for k in SOLIDIFIED_DEFAULT_PARAMS:
                 if k in new_params:
-                    self.current_params[k] = int(new_params[k])
+                    params_to_save[k] = int(new_params[k])
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump({"params": self.current_params}, f, indent=2, ensure_ascii=False)
+                json.dump({"params": params_to_save}, f, indent=2, ensure_ascii=False)
             return True
         except Exception:
             return False
@@ -228,6 +238,8 @@ class SerialWorkbenchHub:
         return self.connect(candidates[0], self.baud)
 
     def connect(self, port: str, baud: int = 115200) -> Tuple[bool, str]:
+        if baud != 115200:
+            return False, "当前 FPGA 固件串口波特率固定为 115200"
         if not HAS_SERIAL:
             return False, "系统未安装 pyserial 库"
         self.disconnect()
@@ -243,9 +255,8 @@ class SerialWorkbenchHub:
             self.rx_thread.start()
             msg = f"已连接串口 {port} @ {baud} bps"
             self.broadcast({"type": "conn_state", "connected": True, "port": port, "msg": msg})
-            # 连接成功后自动查询一次硬件当前生效参数与 Mode 1 Trim
-            threading.Timer(0.15, lambda: self.send_char_cmd("P")).start()
-            threading.Timer(0.30, lambda: self.send_char_cmd("U")).start()
+            # Read-only query; periodic snapshots also recover lost startup queries.
+            self.send_char_cmd("V")
             return True, msg
         except Exception as e:
             return False, f"连接 {port} 失败: {e}"
@@ -262,6 +273,11 @@ class SerialWorkbenchHub:
                     pass
             self.ser = None
         self.traj_state = None
+        self.board_state = None
+        self.board_received_at = 0.0
+        self.query_target = None
+        self.pending_query_seq = None
+        self.command_sent_at = 0.0
         self.broadcast({"type": "traj_state", "trajectory": None})
         self.broadcast({"type": "conn_state", "connected": False, "port": "", "msg": "串口已断开"})
 
@@ -274,7 +290,14 @@ class SerialWorkbenchHub:
                 return False, "串口未连接，请先连接板卡！"
             try:
                 self.ser.write(data)
+                # V follows the complete command, never interleaves packet bytes.
+                if data not in (b"V", b"v"):
+                    self.ser.write(b"V")
                 self.ser.flush()
+                self.command_sent_at = time.time()
+                if self.query_target is not None:
+                    self.query_target = (self.query_target + 1) & 0xFFFFFFFF
+                    self.pending_query_seq = self.query_target
             except Exception as e:
                 return False, f"串口写入异常: {e}"
         if log_desc:
@@ -284,39 +307,10 @@ class SerialWorkbenchHub:
     # -------------------------------------------------------------------------
     # 发送协议封装实现 (严格对齐 uart_cmd_rx.v)
     # -------------------------------------------------------------------------
-    def _set_traj_state(self, mode: int, target_q16: int, duration_ms: int):
-        slot = 0 if mode == 0 else 3 if mode == 2 else 1 if mode == 1 and target_q16 == 51472 else 2
-        self.traj_state = {
-            "slot": slot, "mode_sel": mode,
-            "target_q16": target_q16,
-            "target_deg": target_q16 * 180.0 / (math.pi * 65536.0),
-            "duration_ms": duration_ms, "start_time": time.time(),
-        }
-        self.broadcast({"type": "traj_state", "trajectory": self.traj_state})
-
     def send_char_cmd(self, ch: str) -> Tuple[bool, str]:
         with self.command_lock:
             ok, msg = self._send_char_cmd(ch)
-            if ok and ch:
-                c = ch[0].upper()
-                state = self.traj_state
-                if c == "M":
-                    if state is None:
-                        self.broadcast({"type": "traj_state", "trajectory": None})
-                    else:
-                        slot = (state["slot"] + 1) % 4
-                        self._set_traj_state([0, 1, 3, 2][slot], 51472 if slot == 1 else 0, 1024)
-                elif c == "Z" and state is not None:
-                    if state["slot"] == 2:
-                        # Match the RTL's integer step and pre-increment wrap test.
-                        q16 = state["target_q16"]
-                        q16 = 0 if q16 >= 411776 else q16 + 5719
-                        self._set_traj_state(3, q16, state["duration_ms"])
-                        msg = f"Mode 2 / SW2：已发送目标 +5°，上位机目标 {self.traj_state['target_deg']:.2f}°"
-                    else:
-                        self._set_traj_state(state["mode_sel"], state["target_q16"], state["duration_ms"])
-                        msg = "已发送编码器归零；伺服目标保持原设定"
-            return ok, msg
+            return ok, (msg + " · 等待板卡状态回读") if ok else msg
 
     def _send_char_cmd(self, ch: str) -> Tuple[bool, str]:
         if not ch:
@@ -330,16 +324,17 @@ class SerialWorkbenchHub:
         return self._write_bytes(c.encode("ascii"), f"CMD '{c}'")
 
     def send_params_0x01(self, params: Dict[str, Any]) -> Tuple[bool, str]:
+        requested_params = dict(self.current_params)
         for k in ["K1", "K2", "K3", "K4_min", "K4_max", "KICK", "ZERO"]:
             if k in params:
-                self.current_params[k] = int(params[k])
-        k1 = int(self.current_params["K1"])
-        k2 = int(self.current_params["K2"])
-        k3 = int(self.current_params["K3"])
-        k4_min = int(self.current_params["K4_min"])
-        k4_max = int(self.current_params["K4_max"])
-        kick = int(self.current_params["KICK"])
-        zero = int(self.current_params["ZERO"]) & 0x0FFF
+                requested_params[k] = int(params[k])
+        k1 = int(requested_params["K1"])
+        k2 = int(requested_params["K2"])
+        k3 = int(requested_params["K3"])
+        k4_min = int(requested_params["K4_min"])
+        k4_max = int(requested_params["K4_max"])
+        kick = int(requested_params["KICK"])
+        zero = int(requested_params["ZERO"]) & 0x0FFF
 
         # 1. 发送 28 字节 CMD=0x01 调参帧
         payload_01 = struct.pack(">iiiiii", k1, k2, k3, k4_min, k4_max, kick)
@@ -355,12 +350,10 @@ class SerialWorkbenchHub:
         # 2. 发送 6 字节 CMD=0x02 零位帧
         time.sleep(0.005)
         ok2, _ = self.send_zero_0x02(zero)
-        self.save_config()
-        return ok2, f"📤 已原子注入参数: K1={k1}, K2={k2}, K3={k3}, K4={k4_min}/{k4_max}, KICK={kick}, ZERO={zero}"
+        return ok2, f"📤 已发送参数，等待板卡回读: K1={k1}, K2={k2}, K3={k3}, K4={k4_min}/{k4_max}, KICK={kick}, ZERO={zero}"
 
     def send_zero_0x02(self, zero_val: int) -> Tuple[bool, str]:
         z = max(0, min(4095, int(zero_val)))
-        self.current_params["ZERO"] = z
         payload = struct.pack(">H", z & 0x0FFF)
         chk = (CMD_SET_ZERO + sum(payload)) & 0xFF
         pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_SET_ZERO) + payload + struct.pack(">B", chk)
@@ -386,11 +379,7 @@ class SerialWorkbenchHub:
             pkt,
             f"CMD=0x04 TRAJ mode={mode} target={target_deg:+.1f}° (Q16={target_q16}) dur={dur}ms ff={int(ff)}"
         )
-        if ok:
-            self._set_traj_state(mode, 0 if mode == 0 else target_q16, dur)
-            slot = self.traj_state["slot"]
-            msg = f"已发送 Mode {slot} 设定：{self.traj_state['target_deg']:+.2f}°"
-        return ok, msg
+        return ok, ("轨迹指令已发送，等待板卡回读") if ok else msg
 
     def send_cal_bias_0x05(self, enable: bool, bias: int) -> Tuple[bool, str]:
         en_byte = 0x01 if enable else 0x00
@@ -437,6 +426,52 @@ class SerialWorkbenchHub:
     def _parse_and_dispatch(self, line: str):
         now = time.time()
 
+        if line.startswith("[STATE]"):
+            try:
+                state = decode_state(line)
+            except ValueError:
+                self.state_errors += 1
+                self.broadcast({"type": "sync_error", "msg": "状态帧校验失败，等待下一帧", "errors": self.state_errors})
+                return
+            old = self.board_state
+            reboot = bool(old and state["sequence"] <= 2 and state["uptime_ms"] < 1000 and
+                          old["uptime_ms"] > state["uptime_ms"] + 100)
+            if old and not reboot:
+                delta = (state["sequence"] - old["sequence"]) & 0xFFFFFFFF
+                if delta == 0 or delta >= 0x80000000:
+                    return
+            state["received_at"] = now
+            state["reboot_detected"] = reboot
+            with self.lock:
+                self.board_state = state
+                self.board_received_at = now
+                if reboot:
+                    self.query_target = None
+                    self.pending_query_seq = None
+                    self.command_sent_at = 0.0
+                if self.pending_query_seq is not None:
+                    delta = (state["query_seq"] - self.pending_query_seq) & 0xFFFFFFFF
+                    if delta < 0x80000000:
+                        self.pending_query_seq = None
+                        self.command_sent_at = 0.0
+                else:
+                    self.command_sent_at = 0.0
+                if self.pending_query_seq is None:
+                    self.query_target = state["query_seq"]
+                self.current_params = {"K1": state["k1"], "K2": state["k2"], "K3": state["k3"],
+                                       "K4_min": state["k4_min"], "K4_max": state["k4_max"],
+                                       "KICK": state["kick"], "ZERO": state["zero_config"]}
+                self.m1_trim = {"set": state["trim_set"], "ap": state["trim_applied"], "tgt": 500 + state["trim_applied"]}
+                target = state["mode2_target_q16"] if state["mode"] == 2 else state["target_q16"]
+                self.traj_state = {"slot": state["mode"], "mode_sel": [0, 1, 3, 2][state["mode"]],
+                                   "target_q16": target, "target_deg": target * 180 / (math.pi * 65536),
+                                   "effective_target_deg": state["effective_target_q16"] * 180 / (math.pi * 65536),
+                                   "duration_ms": state["duration_ms"], "start_time": now, "source": "board"}
+            self.broadcast({"type": "board_state", "board": state, "trajectory": self.traj_state,
+                            "params": self.current_params, "trim": self.m1_trim,
+                            "pending": self.command_sent_at > 0, "pending_since": self.command_sent_at})
+            return
+
         # 1. 优先匹配周期遥测帧
         m_tel = TELEMETRY_REGEX.search(line)
         if m_tel:
@@ -481,7 +516,8 @@ class SerialWorkbenchHub:
                 "KICK": int(m_par.group("KICK")),
                 "ZERO": int(m_par.group("ZERO")),
             }
-            self.current_params.update(echo_params)
+            if self.board_state is None:
+                self.current_params.update(echo_params)
             self.broadcast({"type": "params_echo", "params": echo_params, "raw": line})
             return
 
@@ -493,7 +529,8 @@ class SerialWorkbenchHub:
                 "ap": int(m_trim.group("AP")),
                 "tgt": int(m_trim.group("TGT")),
             }
-            self.m1_trim = trim_info
+            if self.board_state is None:
+                self.m1_trim = trim_info
             self.broadcast({"type": "m1trim_echo", "trim": trim_info, "raw": line})
             return
 
@@ -584,6 +621,11 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 "params": HUB.current_params,
                 "m1_trim": HUB.m1_trim,
                 "trajectory": HUB.traj_state,
+                "board_state": HUB.board_state,
+                "board_received_at": HUB.board_received_at,
+                "pending": HUB.command_sent_at > 0,
+                "pending_since": HUB.command_sent_at,
+                "state_errors": HUB.state_errors,
             })
             return
 
@@ -642,7 +684,7 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                     ok, msg = HUB.auto_connect()
                 else:
                     ok, msg = HUB.connect(port, baud)
-                self._send_json({"connected": ok, "port": HUB.port if ok else "", "msg": msg})
+                self._send_json({"ok": ok, "connected": HUB.is_connected(), "port": HUB.port if HUB.is_connected() else "", "msg": msg})
             return
 
         if path == "/api/cmd":

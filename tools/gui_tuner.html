@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" href="data:,">
 <title>J280 姿态控制工作台 · Waveform & Tuning Studio</title>
 <style>
   :root {
@@ -677,6 +678,18 @@
       <!-- 视图 1: 串口连接 + 硬件控制指令 + 底层传感器读数 -->
       <div id="view_device" class="sidebar-view active">
         <div class="sidebar-scroll">
+          <div class="panel-card" style="border-color:rgba(56,189,248,.35);">
+            <div class="panel-card-header">
+              <span>📡 板卡状态同步</span>
+              <span id="boardSyncBadge" class="pill-badge warn">等待回读</span>
+            </div>
+            <div id="boardStateSummary" style="font-size:12px;line-height:1.9;color:var(--text-secondary);">连接后自动读取板卡模式、目标、参数与开关状态。</div>
+            <button class="btn btn-sm" style="margin-top:8px;" onclick="sendCharCmd('V')">立即回读全部状态</button>
+            <details style="font-size:11px;margin-top:10px;color:var(--text-secondary);">
+              <summary style="cursor:pointer;">完整板卡状态</summary>
+              <pre id="boardStateDetails" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;margin-top:8px;">尚未收到完整状态帧</pre>
+            </details>
+          </div>
 
           <!-- 串口连接卡片 -->
           <div class="panel-card">
@@ -688,8 +701,6 @@
               <select id="portSelect" style="flex:1;"></select>
               <select id="baudSelect" style="width:86px;">
                 <option value="115200" selected>115200</option>
-                <option value="230400">230400</option>
-                <option value="460800">460800</option>
               </select>
             </div>
             <button id="btnConnect" class="btn btn-primary" style="width:100%;" onclick="toggleConnect()">连接板卡串口</button>
@@ -710,7 +721,7 @@
               🔄 当前: Mode 0 (0°自平衡) · 点击切换
             </button>
             <div style="display:flex;gap:8px;margin-top:2px;">
-              <button class="btn btn-sm" style="flex:1;" onclick="queryHardwareParams()">🔍 回读板卡 ('P')</button>
+              <button class="btn btn-sm" style="flex:1;" onclick="queryHardwareParams()">🔍 回读全部状态 ('V')</button>
               <button class="btn btn-sm" style="flex:1;" onclick="exportCsv()">📁 导出 CSV</button>
             </div>
           </div>
@@ -795,6 +806,7 @@
               </select>
             </div>
 
+            <p id="paramSourceLabel" style="font-size:11px;color:var(--accent-amber);margin:6px 0;">等待板卡配置回读</p>
             <div class="slider-item">
               <div class="slider-top">
                 <span class="slider-label">K1 · 摆杆直立刚度</span>
@@ -911,9 +923,9 @@
               <button class="btn btn-sm" style="flex:1;" onclick="sendMode2Target(45)">+45°</button>
               <button class="btn btn-sm" style="flex:1;" onclick="sendMode2Target(-45)">−45°</button>
             </div>
-            <div id="mode2SentTarget" style="color:var(--accent-blue);font-size:13px;margin-top:12px;">尚未发送 Mode 2 目标</div>
+            <div id="mode2SentTarget" style="color:var(--accent-blue);font-size:13px;margin-top:12px;">等待板卡目标回读</div>
             <p style="font-size:11px;line-height:1.7;color:var(--text-secondary);margin-top:8px;">角度相对于编码器零位，0° 回位不会清零编码器。Mode 2 下 SW2 / Z 为目标 +5°，其他模式为编码器归零。</p>
-            <p style="font-size:11px;line-height:1.7;color:var(--text-muted);margin-top:6px;">此处记录上位机设定；板上按键不回传目标。手动切模式或按 SW2 后，请重新发送目标以同步界面。</p>
+            <p style="font-size:11px;line-height:1.7;color:var(--text-muted);margin-top:6px;">当前目标以板卡回读为准。SW2、SW4、复位和串口设置都会自动同步；发送后等待板卡确认。</p>
           </div>
           <div class="panel-card">
             <div class="panel-card-header">
@@ -1088,6 +1100,7 @@
           </select>
           <button id="btnPauseScope" class="btn btn-sm" onclick="toggleScopePause()">⏸ 暂停</button>
           <button class="btn btn-sm" onclick="clearScope()">🧹 清屏</button>
+          <span id="boardSyncTop" class="pill-badge warn">等待回读</span>
           <span id="badgeFsm" class="pill-badge">待机</span>
         </div>
       </header>
@@ -1158,6 +1171,11 @@ const HW_MODES = [
 let currentModeSlot = null;
 let trajectoryBusy = false;
 let mode1AppliedTrim = 11;
+let boardSnapshot = null;
+let lastBoardAt = 0;
+let boardPending = false;
+let lastCommandAt = 0;
+let paramsDirty = false;
 let currentParams = Object.assign({}, PRESETS.solidified);
 let isConnected = false;
 let scopePaused = false;
@@ -1259,25 +1277,80 @@ function applyTrajectoryState(state) {
   const known = state && HW_MODES[state.slot];
   const label = known ? `${HW_MODES[state.slot].name}${state.slot === 2 ? ' · ' + formatDegrees(state.target_deg) : ''}` : '模式待指定';
   document.getElementById('btnModeCycle').textContent = known ? `🔄 Mode ${state.slot}${state.slot === 2 ? ' · ' + formatDegrees(state.target_deg) : ''}` : '🔄 模式待指定';
-  document.getElementById('btnModeSidebar').textContent = `🔄 上位机: ${label} · 点击切换`;
-  document.getElementById('activeModeTag').textContent = known ? `已发 Mode ${state.slot}` : '尚未指定';
+  document.getElementById('btnModeSidebar').textContent = `🔄 板卡: ${label} · 点击切换`;
+  document.getElementById('activeModeTag').textContent = known ? `板卡 Mode ${state.slot}` : '尚未指定';
   document.getElementById('btnSw2').textContent = !known ? '📐 SW2 / Z · 依模式执行' : state.slot === 2 ? '📐 SW2 / Z · 目标 +5°' : '📐 SW2 / Z · 编码器归零';
   document.getElementById('btnMode2Step').disabled = !known || state.slot !== 2 || trajectoryBusy;
-  document.getElementById('mode2SentTarget').textContent = known && state.slot === 2 ? `上位机已发送：${formatDegrees(state.target_deg)}` : 'Mode 2 未激活 · 发送目标后切入';
+  document.getElementById('mode2SentTarget').textContent = known && state.slot === 2 ? `板卡当前目标：${formatDegrees(state.target_deg)}` : 'Mode 2 未激活 · 发送目标后切入';
   activeTraj = {
     mode: known ? state.mode_sel : null,
     targetDeg: known ? state.target_deg : 0,
+    effectiveTargetDeg: known ? state.effective_target_deg : NaN,
     startDeg: latestAlphaDeg,
     durationMs: known ? state.duration_ms : 1024,
     startTime: known ? state.start_time * 1000 : 0
   };
-  if (known) {
+  if (known && !boardPending && document.getElementById('trajModeSel').dataset.dirty !== '1') {
     document.getElementById('trajModeSel').value = String(state.slot === 2 ? 3 : state.mode_sel);
-    document.getElementById('trajTargetDeg').value = state.slot === 3 ? '25' : state.target_deg.toFixed(2);
+    const targetInput = document.getElementById('trajTargetDeg');
+    if (document.activeElement !== targetInput && targetInput.dataset.dirty !== '1') targetInput.value = state.slot === 3 ? '25' : state.target_deg.toFixed(2);
     document.getElementById('trajTargetDeg').disabled = state.slot !== 2;
-    if (state.slot === 2) document.getElementById('mode2TargetDeg').value = state.target_deg.toFixed(2);
   }
+  const mode2Input = document.getElementById('mode2TargetDeg');
+  if (known && !boardPending && state.slot === 2 && document.activeElement !== mode2Input && mode2Input.dataset.dirty !== '1') mode2Input.value = state.target_deg.toFixed(2);
   resizeCanvas();
+}
+
+function updateSyncBadge() {
+  const age = lastBoardAt ? Date.now() / 1000 - lastBoardAt : Infinity;
+  const el = document.getElementById('boardSyncBadge');
+  const fresh = isConnected && age < 1.2;
+  const commandTimeout = boardPending && lastCommandAt && Date.now() / 1000 - lastCommandAt > 1.2;
+  el.textContent = !isConnected ? '未连接' : !lastBoardAt ? '等待完整状态' : !fresh ? '回读超时' : commandTimeout ? '指令回读超时' : boardPending ? '等待指令回读' : '已同步';
+  el.className = `pill-badge ${fresh && !boardPending ? 'ok' : 'warn'}`;
+  document.getElementById('boardSyncTop').textContent = el.textContent;
+  document.getElementById('boardSyncTop').className = el.className;
+  document.getElementById('paramSourceLabel').textContent = paramsDirty ? '输入草稿 · 尚未下发' : boardPending ? '已发送 · 等待板卡回读' : fresh ? '板卡当前配置 · 实际增益见状态同步' : '等待板卡配置回读';
+  document.getElementById('btnMode2Step').disabled = currentModeSlot !== 2 || !fresh || trajectoryBusy;
+  if (!fresh && lastBoardAt) document.getElementById('activeModeTag').textContent = '状态已过期';
+}
+
+function onBoardState(message) {
+  const b = message.board;
+  if (!b) return;
+  const reset = boardSnapshot && (b.reboot_detected || b.zero_epoch !== boardSnapshot.zero_epoch);
+  boardSnapshot = b;
+  lastBoardAt = b.received_at;
+  boardPending = !!message.pending;
+  lastCommandAt = message.pending_since || 0;
+  if (reset) clearScope();
+  if (!paramsDirty) {
+    currentParams = Object.assign({}, message.params);
+    updateAllParamUI();
+  }
+  updateM1TrimUI(message.trim);
+  applyTrajectoryState(message.trajectory);
+  const flags = b.flags;
+  const onoff = bit => flags & (1 << bit) ? '开' : '关';
+  const mode2Input = document.getElementById('mode2TargetDeg');
+  if (!boardPending && b.mode === 2 && Math.abs(mode2Input.valueAsNumber - message.trajectory.target_deg) < 0.01) mode2Input.dataset.dirty = '0';
+  const calBox = document.getElementById('chkCalEn');
+  const calNumber = document.getElementById('num_CAL_BIAS');
+  const calRange = document.getElementById('rng_CAL_BIAS');
+  if (document.activeElement !== calBox) calBox.checked = !!(flags & 16);
+  if (document.activeElement !== calNumber && document.activeElement !== calRange) {
+    calNumber.value = b.cal_bias; calRange.value = b.cal_bias;
+  }
+  document.getElementById('boardStateSummary').textContent =
+    `Mode ${b.mode} · 目标 ${formatDegrees(message.trajectory.target_deg)} · ${flags & 1 ? '电机使能' : '电机停机'}\n` +
+    `板卡闭环参考 ${formatDegrees(message.trajectory.effective_target_deg)}\n` +
+    `配置零点 ${b.zero_config} / 有效零点 ${b.zero_effective}\n` +
+    `实际增益 K1 ${b.active_k1} / K2 ${b.active_k2} / K3 ${b.active_k3} / K4 ${b.active_k4}\n` +
+    `前馈 ${onoff(3)} · 标定覆盖 ${onoff(4)} · F ${onoff(5)} / G ${onoff(6)} / H ${onoff(7)}\n` +
+    `版本 ${b.version} · 序号 ${b.sequence} · 板卡运行 ${(b.uptime_ms / 1000).toFixed(1)} 秒`;
+  document.getElementById('boardStateSummary').style.whiteSpace = 'pre-line';
+  document.getElementById('boardStateDetails').textContent = JSON.stringify(b, null, 2);
+  updateSyncBadge();
 }
 
 async function cycleHardwareMode() {
@@ -1304,8 +1377,9 @@ async function submitTrajectory(modeSel, targetDeg, durationMs = 1024) {
       body: JSON.stringify({ target_deg: targetDeg, duration_ms: durationMs, mode_sel: modeSel, ff: modeSel !== 3 })
     });
     const data = await res.json();
-    if (data.ok) applyTrajectoryState(data.trajectory);
+    if (data.ok) { boardPending = true; lastCommandAt = Date.now() / 1000; updateSyncBadge(); }
     setStatus(data.msg || '目标发送失败');
+    return !!data.ok;
   } catch (err) {
     setStatus(`目标发送失败：${err.message}`);
   } finally {
@@ -1318,10 +1392,12 @@ async function submitTrajectory(modeSel, targetDeg, durationMs = 1024) {
 async function sendMode2Target(preset) {
   const input = document.getElementById('mode2TargetDeg');
   const value = preset === undefined ? input.valueAsNumber : preset;
-  await submitTrajectory(3, value);
+  const ok = await submitTrajectory(3, value);
+  if (ok) input.dataset.dirty = '0';
 }
 
 function onTrajModeChange() {
+  document.getElementById('trajModeSel').dataset.dirty = '1';
   const mode = Number(document.getElementById('trajModeSel').value);
   const input = document.getElementById('trajTargetDeg');
   input.disabled = mode !== 3;
@@ -1337,6 +1413,8 @@ window.addEventListener('DOMContentLoaded', () => {
   applyTrajectoryState(null);
   fetchInitialStatus();
   connectSSE();
+  ['mode2TargetDeg', 'trajTargetDeg'].forEach(id => document.getElementById(id).addEventListener('input', e => { e.target.dataset.dirty = '1'; }));
+  setInterval(updateSyncBadge, 250);
 
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
@@ -1383,7 +1461,7 @@ async function fetchInitialStatus() {
     const data = await res.json();
     populatePorts(data.ports || [], data.port || '');
     setConnState(data.connected, data.port);
-    applyTrajectoryState(data.trajectory);
+    if (data.board_state) onBoardState({board: data.board_state, trajectory: data.trajectory, params: data.params, trim: data.m1_trim, pending: data.pending, pending_since: data.pending_since});
     if (data.params) {
       currentParams = Object.assign(currentParams, data.params);
       updateAllParamUI();
@@ -1407,8 +1485,13 @@ function connectSSE() {
         onHardwareParamsEcho(msg.params, msg.raw);
       } else if (msg.type === 'm1trim_echo') {
         onM1TrimEcho(msg.trim, msg.raw);
-      } else if (msg.type === 'traj_state') {
-        applyTrajectoryState(msg.trajectory);
+      } else if (msg.type === 'board_state') {
+        onBoardState(msg);
+      } else if (msg.type === 'sync_error') {
+        setStatus(msg.msg);
+      } else if (msg.type === 'traj_state' && !msg.trajectory) {
+        boardSnapshot = null; lastBoardAt = 0;
+        applyTrajectoryState(null); updateSyncBadge();
       } else if (msg.type === 'conn_state') {
         setConnState(msg.connected, msg.port);
         if (msg.msg) setStatus(msg.msg);
@@ -1423,18 +1506,7 @@ function connectSSE() {
 // 5. 遥测帧消费与侧边栏按需更新
 // =============================================================================
 function computeCurrentRefDeg(nowSec) {
-  if (activeTraj.mode === null) return NaN;
-  if (activeTraj.mode === 0) return 0.0;
-  if (activeTraj.mode === 1 || activeTraj.mode === 3) {
-    return currentModeSlot === 1 ? 45 + mode1AppliedTrim * 0.09 : activeTraj.targetDeg;
-  }
-  if (activeTraj.mode === 2) {
-    const elSec = Math.max(0, nowSec - (activeTraj.startTime / 1000.0));
-    const leadIn = 2.052;
-    if (elSec < leadIn) return 0.0;
-    return 25 * Math.sin(2.0 * Math.PI * 0.2 * (elSec - leadIn));
-  }
-  return 0.0;
+  return activeTraj.mode === null ? NaN : activeTraj.effectiveTargetDeg;
 }
 
 function onTelemetryFrame(f, rawLine) {
@@ -1508,14 +1580,18 @@ function onTelemetryFrame(f, rawLine) {
 
 function onHardwareParamsEcho(p, rawLine) {
   if (rawLine) appendConsoleLine(rawLine);
-  currentParams = Object.assign(currentParams, p);
-  updateAllParamUI();
+  if (boardSnapshot) return; // legacy decimal formatting is not the state authority
+  if (!boardSnapshot && !paramsDirty) {
+    currentParams = Object.assign(currentParams, p);
+    updateAllParamUI();
+  }
   setStatus(`已同步板卡参数回显: K1=${p.K1} K2=${p.K2} K3=${p.K3} K4=${p.K4_min}/${p.K4_max} ZERO=${p.ZERO}`);
 }
 
 function onM1TrimEcho(t, rawLine) {
   if (rawLine) appendConsoleLine(rawLine);
-  updateM1TrimUI(t);
+  if (boardSnapshot) return;
+  if (!boardSnapshot) updateM1TrimUI(t);
   setStatus(`已同步 Mode 1 靶心微调: SET=${t.set >= 0 ? '+' : ''}${t.set} AP=${t.ap >= 0 ? '+' : ''}${t.ap} TGT=${t.tgt}`);
 }
 
@@ -1525,7 +1601,7 @@ function updateM1TrimUI(t) {
   const aStr = (t.ap >= 0 ? '+' : '') + t.ap;
   const tgtStr = String(t.tgt).padStart(4, '0');
   document.getElementById('m1TrimEchoLbl').textContent = `硬件回显: SET=${sStr} AP=${aStr} TGT=${tgtStr}`;
-  document.getElementById('rng_TRIM').value = t.set;
+  if (document.activeElement !== document.getElementById('rng_TRIM')) document.getElementById('rng_TRIM').value = t.set;
   document.getElementById('phys_TRIM').textContent = `${t.tgt} pls (${(t.tgt * 0.09).toFixed(2)}°)`;
 }
 
@@ -2035,6 +2111,8 @@ function populatePorts(ports, activePort) {
 
 function setConnState(connected, portName) {
   isConnected = !!connected;
+  if (!isConnected) { boardSnapshot = null; lastBoardAt = 0; applyTrajectoryState(null); }
+  updateSyncBadge();
   const led = document.getElementById('connLed');
   const btn = document.getElementById('btnConnect');
   if (isConnected) {
@@ -2082,7 +2160,7 @@ async function sendCharCmd(ch) {
       body: JSON.stringify({ cmd: ch })
     });
     const data = await res.json();
-    if (data.ok && ['Z', 'M'].includes(ch.toUpperCase())) applyTrajectoryState(data.trajectory);
+    if (data.ok) { boardPending = true; lastCommandAt = Date.now() / 1000; updateSyncBadge(); }
     if (data.msg) setStatus(data.msg);
     return data;
   } catch (err) {
@@ -2097,15 +2175,13 @@ async function sendCharCmd(ch) {
 }
 
 async function queryHardwareParams() {
-  await sendCharCmd('P');
-  setTimeout(() => sendCharCmd('U'), 120);
+  await sendCharCmd('V');
 }
 
 async function resetHardwareParams() {
   const result = await sendCharCmd('R');
   if (!result.ok) return;
-  currentParams = Object.assign({}, PRESETS.solidified);
-  updateAllParamUI();
+  paramsDirty = false;
   setTimeout(() => queryHardwareParams(), 150);
 }
 
@@ -2117,7 +2193,7 @@ function formatPhys(key, val) {
   } else if (key === 'KICK') {
     return `${(v / 65536.0).toFixed(2)} rad/s²`;
   } else if (key === 'ZERO') {
-    const deg = (v - 3196) * 0.3516;
+    const deg = (v - 3196) * (360 / 4096);
     return `${v} (${deg >= 0 ? '+' : ''}${deg.toFixed(2)}°)`;
   }
   return String(v);
@@ -2142,6 +2218,7 @@ function updateAllParamUI() {
 function onParamChange(key, val, immediate = false) {
   const v = parseInt(val, 10);
   if (isNaN(v)) return;
+  paramsDirty = true;
   currentParams[key] = v;
   document.getElementById(`rng_${key}`).value = v;
   document.getElementById(`num_${key}`).value = v;
@@ -2158,6 +2235,7 @@ function stepParam(key, delta) {
 
 function applyPreset(name) {
   if (!PRESETS[name]) return;
+  paramsDirty = true;
   currentParams = Object.assign({}, PRESETS[name]);
   updateAllParamUI();
   if (document.getElementById('chkLiveSync').checked) {
@@ -2183,11 +2261,13 @@ async function applyAllParams(silent = false) {
     body: JSON.stringify(currentParams)
   });
   const data = await res.json();
+  if (data.ok) { paramsDirty = false; boardPending = true; lastCommandAt = Date.now() / 1000; updateSyncBadge(); }
   if (!silent && data.msg) setStatus(data.msg);
 }
 
 async function onZeroInput(val, immediate = false) {
   const v = Math.max(0, Math.min(4095, parseInt(val, 10) || 3196));
+  paramsDirty = true;
   currentParams.ZERO = v;
   document.getElementById('rng_ZERO').value = v;
   document.getElementById('num_ZERO').value = v;
@@ -2200,6 +2280,7 @@ async function onZeroInput(val, immediate = false) {
       body: JSON.stringify({ zero: v })
     });
     const data = await res.json();
+    if (data.ok) { paramsDirty = false; boardPending = true; lastCommandAt = Date.now() / 1000; updateSyncBadge(); }
     if (data.msg) setStatus(data.msg);
   }
 }
@@ -2215,13 +2296,14 @@ function captureAdcAsZero() {
 async function sendCustomTraj() {
   const mode = Number(document.getElementById('trajModeSel').value);
   const target = mode === 1 ? 45 : mode === 2 ? 25 : mode === 0 ? 0 : document.getElementById('trajTargetDeg').valueAsNumber;
-  await submitTrajectory(mode, target, mode === 2 ? 5000 : 1024);
+  const ok = await submitTrajectory(mode, target, mode === 2 ? 5000 : 1024);
+  if (ok) { document.getElementById('trajModeSel').dataset.dirty = '0'; document.getElementById('trajTargetDeg').dataset.dirty = '0'; }
 }
 
 async function onTrimChange(val, sendNow) {
   const v = Math.max(-50, Math.min(50, parseInt(val, 10) || 0));
   const tgt = 500 + v;
-  document.getElementById('phys_TRIM').textContent = `${tgt} pls (${(tgt * 0.09).toFixed(2)}°)`;
+  // Applied target is updated exclusively by board readback.
   if (sendNow) {
     const res = await fetch('/api/m1_trim', {
       method: 'POST',

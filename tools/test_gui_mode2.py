@@ -1,5 +1,7 @@
 """Mode 2 GUI protocol checks using a serial sink; never opens a hardware port."""
 import json
+import binascii
+from pathlib import Path
 import math
 import struct
 import threading
@@ -9,6 +11,7 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 import gui_tuner
+from board_state_protocol import STATE_FIELDS, decode_state
 
 
 class SerialSink:
@@ -31,6 +34,16 @@ def decode_target(packet):
     return struct.unpack(">iHBB", packet[3:-1])
 
 
+def state_line(sequence=1, **updates):
+    # Real stopped-board capture supplies the reference field values.
+    capture = Path(__file__).resolve().parents[1] / "logs/board_state_initial_20261101.json"
+    base = dict(json.loads(capture.read_text())["states"][0])
+    base.update(updates)
+    values = [0x00010031, sequence] + [base[k] & 0xFFFFFFFF for k in STATE_FIELDS]
+    payload = struct.pack(">" + "I" * len(values), *values)
+    return f"[STATE] {payload.hex().upper()}*{binascii.crc_hqx(payload, 0xFFFF):04X}"
+
+
 class Mode2ProtocolTests(unittest.TestCase):
     def setUp(self):
         self.hub = gui_tuner.SerialWorkbenchHub()
@@ -38,83 +51,117 @@ class Mode2ProtocolTests(unittest.TestCase):
         self.hub.ser = self.sink
         self.hub.running = True
 
-    def test_arbitrary_angles_stay_in_mode2_including_plus45(self):
-        for target in (0, 5, 45, -45, 90, 360, -360, 12.3):
-            with self.subTest(target=target):
-                self.assertTrue(self.hub.send_traj_0x04(target, 1024, 3, False)[0])
-                q16, duration, mode, flags = decode_target(self.sink.packets[-1])
-                # Match the current top-level routing: only mode=1 AND +45
-                # selects Mode 1; mode=3 always selects arbitrary point Mode 2.
-                rtl_slot = 0 if mode == 0 else 3 if mode == 2 else 1 if mode == 1 and q16 == 51472 else 2
-                self.assertEqual(rtl_slot, 2)
-                self.assertEqual(self.hub.traj_state["slot"], rtl_slot)
-                self.assertAlmostEqual(q16 / 65536, math.radians(target), delta=1 / 65536)
-                self.assertEqual((duration, flags), (1024, 0))
+    def readback(self, sequence=1, **changes):
+        self.hub._parse_and_dispatch(state_line(sequence, **changes))
 
-    def test_other_modes_and_legacy_point_routing(self):
-        for mode, target, expected in ((0, 0, 0), (1, 45, 1), (2, 25, 3), (1, 90, 2), (1, -45, 2)):
-            self.hub.send_traj_0x04(target, 1024, mode, False)
-            self.assertEqual(self.hub.traj_state["slot"], expected)
+    def test_arbitrary_targets_use_mode2_but_never_optimistically_apply(self):
+        for target in (0, 45, -45, 90, 360, -360, 12.3):
+            self.assertTrue(self.hub.send_traj_0x04(target, 1024, 3, False)[0])
+            q16, duration, mode, flags = decode_target(self.sink.packets[-2])
+            self.assertEqual(self.sink.packets[-1], b"V")
+            self.assertEqual((mode, duration, flags), (3, 1024, 0))
+            self.assertAlmostEqual(q16 / 65536, math.radians(target), delta=1 / 65536)
+            self.assertIsNone(self.hub.traj_state)
 
-    def test_sw2_steps_and_uses_exact_rtl_wrap(self):
-        self.hub.send_traj_0x04(0, 1024, 3, False)
-        for i in range(1, 75):
-            previous = self.hub.traj_state["target_q16"]
-            self.assertTrue(self.hub.send_char_cmd("Z")[0])
-            self.assertEqual(self.sink.packets[-1], b"Z")
-            self.assertEqual(self.hub.traj_state["target_q16"], 0 if previous >= 411776 else previous + 5719)
+    def test_unsolicited_mode_and_sw2_target_changes_come_from_board(self):
+        self.readback(mode=2, mode2_target_q16=0)
+        self.assertEqual(self.hub.traj_state["slot"], 2)
+        self.readback(2, mode=2, mode2_target_q16=5719)
+        self.assertAlmostEqual(self.hub.traj_state["target_deg"], 5, places=3)
+        self.assertEqual(self.hub.traj_state["source"], "board")
+        self.assertEqual(self.sink.packets, [])
 
-    def test_zero_command_preserves_other_mode_target(self):
-        self.hub.send_traj_0x04(45, 1024, 1, False)
+    def test_command_waits_for_matching_query_reply(self):
+        self.readback(query_seq=10)
         self.hub.send_char_cmd("Z")
-        self.assertEqual(self.hub.traj_state["slot"], 1)
-        self.assertEqual(self.hub.traj_state["target_q16"], 51472)
+        self.assertEqual(self.hub.pending_query_seq, 11)
+        self.readback(2, query_seq=10)
+        self.assertIsNotNone(self.hub.pending_query_seq)
+        self.readback(3, query_seq=11)
+        self.assertIsNone(self.hub.pending_query_seq)
+        self.assertEqual(self.hub.command_sent_at, 0)
 
-    def test_mode_cycle_enters_mode2_at_zero_and_r_keeps_mode(self):
-        self.hub.send_traj_0x04(45, 1024, 1, False)
+    def test_overlapping_commands_wait_for_latest_query(self):
+        self.readback(query_seq=10)
         self.hub.send_char_cmd("M")
-        self.assertEqual(self.hub.traj_state["slot"], 2)
-        self.assertEqual(self.hub.traj_state["target_q16"], 0)
-        self.hub.send_char_cmd("R")
-        self.assertEqual(self.hub.traj_state["slot"], 2)
-        self.assertEqual(self.sink.packets[-1], b"R")
+        self.hub.send_char_cmd("Z")
+        self.assertEqual(self.hub.pending_query_seq, 12)
+        self.readback(2, query_seq=11)
+        self.assertIsNotNone(self.hub.pending_query_seq)
+        self.readback(3, query_seq=12)
+        self.assertIsNone(self.hub.pending_query_seq)
 
-    def test_failed_send_never_changes_display_state(self):
-        self.hub.send_traj_0x04(10, 1024, 3, False)
-        previous = dict(self.hub.traj_state)
-        self.hub.ser = None
-        self.assertFalse(self.hub.send_traj_0x04(90, 1024, 3, False)[0])
-        self.assertFalse(self.hub.send_char_cmd("Z")[0])
-        self.assertEqual(self.hub.traj_state, previous)
+    def test_unknown_protocol_version_is_rejected_even_with_valid_crc(self):
+        raw = state_line()
+        payload = bytearray.fromhex(raw.split()[1].split("*")[0])
+        payload[1] = 2
+        raw = f"[STATE] {payload.hex()}*{binascii.crc_hqx(payload, 0xFFFF):04X}"
+        with self.assertRaises(ValueError):
+            decode_state(raw)
+        with self.assertRaises(ValueError):
+            decode_state("[STATE] 0000*0000")
 
-    def test_invalid_values_emit_no_bytes(self):
+    def test_bad_crc_and_stale_frames_cannot_override_actual_state(self):
+        self.readback(10, mode=2, uptime_ms=5000)
+        corrupt = state_line(11, mode=3)
+        self.hub._parse_and_dispatch(corrupt[:-1] + ("0" if corrupt[-1] != "0" else "1"))
+        self.hub._parse_and_dispatch(state_line(9, mode=3, uptime_ms=4900))
+        self.assertEqual(self.hub.traj_state["slot"], 2)
+        self.assertEqual(self.hub.state_errors, 1)
+
+    def test_reset_and_zero_epoch_are_read_back(self):
+        self.readback(50, mode=2, uptime_ms=10000, zero_epoch=5)
+        self.readback(1, mode=0, uptime_ms=200, zero_epoch=0)
+        self.assertTrue(self.hub.board_state["reboot_detected"])
+        self.assertEqual(self.hub.traj_state["slot"], 0)
+        self.assertEqual(self.hub.board_state["zero_epoch"], 0)
+
+    def test_full_precision_and_configured_vs_active_values(self):
+        self.readback(k1=-38000, active_k1=-26000, zero_config=3196, zero_effective=3204)
+        self.assertEqual(self.hub.current_params["K1"], -38000)
+        self.assertEqual(self.hub.current_params["ZERO"], 3196)
+        self.assertEqual(self.hub.board_state["active_k1"], -26000)
+        before = dict(self.hub.current_params)
+        self.hub.send_zero_0x02(3200)
+        self.hub.send_params_0x01({"K1": -30000})
+        self.assertEqual(self.hub.current_params, before)
+
+    def test_invalid_values_and_failed_writes_do_not_change_state(self):
         for target in (float("nan"), float("inf"), -361, 361):
             self.assertFalse(self.hub.send_traj_0x04(target, 1024, 3, False)[0])
-        self.assertFalse(self.hub.send_traj_0x04(0, 1024, 4, False)[0])
         self.assertEqual(self.sink.packets, [])
-        self.assertIsNone(self.hub.traj_state)
+        self.readback(mode=2)
+        before = dict(self.hub.traj_state)
+        self.hub.ser = None
+        self.assertFalse(self.hub.send_traj_0x04(90, 1024, 3, False)[0])
+        self.assertEqual(self.hub.traj_state, before)
 
-    def test_refresh_retains_host_target_and_bad_http_input_is_reported(self):
+    def test_real_wire_capture_crc_and_rate(self):
+        path = Path(__file__).resolve().parents[1] / "logs/board_state_initial_20261101.json"
+        capture = json.loads(path.read_text())
+        self.assertEqual(len(capture["states"]), 15)
+        for raw, expected in zip(capture["raw"], capture["states"]):
+            self.assertEqual(decode_state(raw), expected)
+        self.assertEqual(binascii.crc_hqx(b"123456789", 0xFFFF), 0x29B1)
+
+    def test_status_endpoint_preserves_confirmed_board_values(self):
+        self.readback(mode=2, mode2_target_q16=51472)
         with patch.object(gui_tuner, "HUB", self.hub):
             server = ThreadingHTTPServer(("127.0.0.1", 0), gui_tuner.WorkbenchRequestHandler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             url = f"http://127.0.0.1:{server.server_port}"
             try:
-                def post(body):
-                    request = urllib.request.Request(url + "/api/traj", json.dumps(body).encode(), {"Content-Type": "application/json"})
-                    with urllib.request.urlopen(request) as response:
-                        return json.load(response)
-                self.assertTrue(post(dict(target_deg=45, mode_sel=3))["ok"])
+                request = urllib.request.Request(url + "/api/traj", b'{"target_deg":90,"mode_sel":3}', {"Content-Type": "application/json"})
+                with urllib.request.urlopen(request) as response:
+                    self.assertTrue(json.load(response)["ok"])
                 with urllib.request.urlopen(url + "/api/status") as response:
-                    self.assertEqual(json.load(response)["trajectory"]["slot"], 2)
-                self.assertFalse(post(dict(target_deg="bad", mode_sel=3))["ok"])
-                self.assertEqual(self.hub.traj_state["slot"], 2)
-                self.assertEqual(len(self.sink.packets), 1)
+                    status = json.load(response)
+                    self.assertAlmostEqual(status["trajectory"]["target_deg"], 45, places=3)
+                    self.assertTrue(status["pending"])
+                    self.assertEqual(status["board_state"]["mode"], 2)
             finally:
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=2)
+                server.shutdown(); server.server_close(); thread.join(timeout=2)
 
 
 if __name__ == "__main__":

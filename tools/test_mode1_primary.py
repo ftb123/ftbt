@@ -15,6 +15,8 @@ args.add_argument('--zero-hold-at',type=float,help='Diagnostic F toggle time; re
 args.add_argument('--zero-resume-at',type=float,help='Second diagnostic F toggle time')
 args.add_argument('--linear-at',type=float,help='G toggle to linear position feedback')
 args.add_argument('--shaped-at',type=float,help='G toggle back to baseline position shaping')
+args.add_argument('--position-default-profile',default='166_shaped',help='Label for diagnostic G=0')
+args.add_argument('--position-test-profile',default='linear_x1',help='Label for diagnostic G=1')
 opt=args.parse_args()
 if opt.zero_hold_at is not None and not (0<opt.zero_hold_at<opt.seconds):
     args.error('--zero-hold-at must be inside the trial')
@@ -93,10 +95,12 @@ try:
                     reason='diagnostic_toggle_not_acknowledged'; break
         if opt.linear_at is not None and not position_events and elapsed>=opt.linear_at:
             t.send_char('G'); position_events.append(dict(elapsed_s=elapsed,linear_position_requested=True))
-            print(f'PHASE linear position requested at {elapsed:.3f}s',flush=True)
+            position_events[-1]['profile']=opt.position_test_profile
+            print(f'PHASE {opt.position_test_profile} requested at {elapsed:.3f}s',flush=True)
         elif opt.shaped_at is not None and len(position_events)==1 and elapsed>=opt.shaped_at:
             t.send_char('G'); position_events.append(dict(elapsed_s=elapsed,linear_position_requested=False))
-            print(f'PHASE shaped position requested at {elapsed:.3f}s',flush=True)
+            position_events[-1]['profile']=opt.position_default_profile
+            print(f'PHASE {opt.position_default_profile} requested at {elapsed:.3f}s',flush=True)
         if position_events:
             event=position_events[-1]
             if 'ack_elapsed_s' not in event:
@@ -139,6 +143,7 @@ metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=t
              origin_before_zero=origin_before_zero,
              diagnostic_events=diagnostic_events,
              position_events=position_events,
+             position_profiles=dict(default=opt.position_default_profile,test=opt.position_test_profile),
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],
              last_second_range_deg=[min(f.alpha_deg_precise for f in tail),max(f.alpha_deg_precise for f in tail)],

@@ -1,0 +1,68 @@
+{
+  "rep": "184_uniform_position",
+  "stop_reason": "duration",
+  "sample_count": 400,
+  "elapsed_s": 19.98828959465027,
+  "port": "COM8",
+  "startup_mode": "Mode 0 selected explicitly before swing-up",
+  "origin_before_zero": {
+    "pulse_cnt": 765,
+    "arm_deg_from_swingup_start": 68.85,
+    "raw_adc": 3192,
+    "zero_offset": 3196,
+    "arm_velocity_deg_s": 1
+  },
+  "diagnostic_events": [
+    {
+      "elapsed_s": 4.038424730300903,
+      "zero_hold_requested": true,
+      "ack_elapsed_s": 4.088540315628052
+    }
+  ],
+  "position_events": [
+    {
+      "elapsed_s": 7.038322448730469,
+      "linear_position_requested": true,
+      "profile": "uniform_x2",
+      "ack_elapsed_s": 7.088639974594116
+    },
+    {
+      "elapsed_s": 13.038634777069092,
+      "linear_position_requested": false,
+      "profile": "uniform_x1",
+      "ack_elapsed_s": 13.088288068771362
+    }
+  ],
+  "position_profiles": {
+    "default": "uniform_x1",
+    "test": "uniform_x2"
+  },
+  "source_sha256": "6d9d07f1ec03182154da5c94475b744774013d946f5d935d9f91e7d30e7e495d",
+  "bitstream_sha256": "ae0030f1a72360d4fdf0d26fb5625a8fc825ba0cfcd5334264d1ad111a1ae1d0",
+  "final_deg": 43.11,
+  "max_deg": 45.089999999999996,
+  "min_deg": 0.44999999999999996,
+  "final_error_deg": 1.8900000000000006,
+  "last_second_range_deg": [
+    41.94,
+    43.83
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 7,
+  "startup_theta_max_deg": 7,
+  "convergence_start_s": 3.538517475128174,
+  "convergence_theta_max_deg": 5,
+  "convergence_theta_below_5_pass": false,
+  "theta_acceptance": "Recorded only; hardware balance-state and arm-limit protection retained",
+  "theta_rms_deg": 1.6054594358002323,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false,
+  "acceptance": "Position only: final 5 seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit",
+  "final_hold_requested_s": 5.0,
+  "final_hold_span_s": 4.95029878616333,
+  "final_hold_range_deg": [
+    41.85,
+    44.46
+  ],
+  "final_hold_max_error_deg": 3.1499999999999986
+}

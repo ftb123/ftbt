@@ -29,6 +29,8 @@ def load_runs():
                   and error <= .6 and all(p['state'] == 2 for p in points))
         runs.append(dict(name=meta['rep'], points=points, duration=points[-1]['t'], low=low, high=high,
                          error=error, passed=passed, reason=meta['stop_reason'], csv=csv_path.name,
+                         events=[dict(t=e['elapsed_s'],label='校零冻结' if e['zero_hold_requested'] else '校零恢复') for e in meta.get('diagnostic_events', [])] +
+                                [dict(t=e['elapsed_s'],label=e.get('profile', '线性位置' if e['linear_position_requested'] else '166整形')) for e in meta.get('position_events', [])],
                          origin=meta.get('origin_before_zero', {}).get('arm_deg_from_swingup_start'),
                          source=meta.get('source_sha256', ''), bitstream=meta.get('bitstream_sha256', '')))
     return runs
@@ -55,7 +57,9 @@ function chart(key,color,lo,hi){const c=$(key),dpr=window.devicePixelRatio||1,w=
  const left=50,right=w-12,top=12,bottom=h-30,X=t=>left+(t-lo)/(hi-lo)*(right-left),Y=v=>bottom-(v-ymin)/(ymax-ymin)*(bottom-top);
  x.strokeStyle='#e3e9f1';x.fillStyle='#66758b';for(let k=0;k<=4;k++){let v=ymin+(ymax-ymin)*k/4,y=Y(v);x.beginPath();x.moveTo(left,y);x.lineTo(right,y);x.stroke();x.fillText(v.toFixed(key==='p'||key==='th'?1:0),3,y+4);let t=lo+(hi-lo)*k/4;x.fillText(t.toFixed(1)+'s',X(t)-12,h-6)}
  if(key==='p'){x.fillStyle='rgba(41,146,95,.09)';x.fillRect(left,Y(45.6),right-left,Y(44.4)-Y(45.6));[[45,'#bd7413'],[44.4,'#6c9d80'],[45.6,'#6c9d80']].forEach(([v,col])=>{x.strokeStyle=col;x.setLineDash(v===45?[7,4]:[2,4]);x.beginPath();x.moveTo(left,Y(v));x.lineTo(right,Y(v));x.stroke()});x.setLineDash([])}
- x.strokeStyle=color;x.lineWidth=1.7;x.beginPath();pts.forEach((p,i)=>i?x.lineTo(X(p.t),Y(p[key])):x.moveTo(X(p.t),Y(p[key])));x.stroke();if(hover!==null){x.strokeStyle='#8391a4';x.lineWidth=1;x.beginPath();x.moveTo(X(hover),top);x.lineTo(X(hover),bottom);x.stroke()}
+ x.strokeStyle=color;x.lineWidth=1.7;x.beginPath();pts.forEach((p,i)=>i?x.lineTo(X(p.t),Y(p[key])):x.moveTo(X(p.t),Y(p[key])));x.stroke();
+ (runs[current].events||[]).filter(e=>e.t>=lo&&e.t<=hi).forEach(e=>{x.strokeStyle='#62748d';x.lineWidth=1;x.setLineDash([3,4]);x.beginPath();x.moveTo(X(e.t),top);x.lineTo(X(e.t),bottom);x.stroke();x.setLineDash([]);x.fillStyle='#334e71';x.fillText(e.label,Math.min(X(e.t)+4,w-100),top+12)});
+ if(hover!==null){x.strokeStyle='#8391a4';x.lineWidth=1;x.beginPath();x.moveTo(X(hover),top);x.lineTo(X(hover),bottom);x.stroke()}
  c.onpointermove=e=>{let t=lo+(e.clientX-c.getBoundingClientRect().left-left)/(right-left)*(hi-lo);let p=all.reduce((a,b)=>Math.abs(b.t-t)<Math.abs(a.t-t)?b:a);hover=p.t;$('hover').textContent=`t=${number(p.t)} s · 转臂=${number(p.p)}° · TH=${p.th}° · PWM=${p.pwm} · 零位估计=${p.z}`;draw()};c.onpointerleave=()=>{hover=null;draw()};
 }
 function draw(){let lo=Number($('lo').value),hi=Number($('hi').value);if(!Number.isFinite(lo)||!Number.isFinite(hi)||hi<=lo)return;[['p','#2463be'],['th','#c28019'],['pwm','#8562b0'],['z','#248774']].forEach(([k,c])=>chart(k,c,lo,hi))}

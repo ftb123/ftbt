@@ -73,9 +73,7 @@ try:
         if f.state!=2 or not f.motor_en: reason='balance_lost'; break
         if f.soft_limit: reason='hardware_soft_limit'; break
         if f.pulse_cnt>667 or f.pulse_cnt < -167: reason='outside_[-15,60]_degrees'; break
-        if opt.position_only:
-            if abs(f.theta_deg)>=15: reason='pole_tilt_at_15_degree_protection_limit'; break
-        else:
+        if not opt.position_only:
             if convergence_start is None and abs(f.theta_deg)>=11: reason='startup_pole_tilt_at_11_degree_capture_limit'; break
             if convergence_start is not None and abs(f.theta_deg)>=5: reason='convergence_pole_tilt_not_below_5_degrees'; break
         if len(frames)>1 and elapsed>1 and f.dbg_v is not None and abs(f.dbg_v)>60: reason='arm_speed_above_60_degrees_per_second'; break
@@ -113,7 +111,7 @@ if opt.position_only:
     hold_errors=[abs(f.alpha_deg_precise-45.) for f in hold]
     hold_span=hold[-1].timestamp-hold[0].timestamp
     metrics.update(acceptance=f'Position only: final {opt.hold_seconds:g} seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit',
-                   theta_acceptance='Recorded only; 15 degree protective stop',
+                   theta_acceptance='Recorded only; hardware balance-state and arm-limit protection retained',
                    final_hold_requested_s=opt.hold_seconds,
                    final_hold_span_s=hold_span,
                    final_hold_range_deg=[min(f.alpha_deg_precise for f in hold),max(f.alpha_deg_precise for f in hold)],

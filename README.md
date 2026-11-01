@@ -1,5 +1,7 @@
 # 基于高云 FPGA 的旋转倒立摆实时姿态控制系统 (Gowin Furuta Pendulum LQI Control System)
 
+> **2026-11-01 阶段状态：** Flash 已写入 primary166 并经编程器校验，Mode 1 尚未稳定收敛到 45°；本次 Flash 冷启动待验证。下方既有指标为历史记录，最新结果和 RTL 位置见 [阶段交接](doc/agent/Mode1_primary166阶段收尾与交接_2026-11-01.md)。
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![FPGA](https://img.shields.io/badge/FPGA-Gowin%20GW2A--55C-orange.svg)](http://www.gowinsemi.com.cn/)
 [![Language](https://img.shields.io/badge/Language-Verilog--2001%20%7C%20Python-green.svg)]()

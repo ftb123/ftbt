@@ -1,0 +1,34 @@
+{
+  "rep": "159_precision_p",
+  "stop_reason": "duration",
+  "sample_count": 201,
+  "elapsed_s": 10.038425922393799,
+  "source_sha256": "a8d94c172a34331c5acc8cacb479afffd0f933f5aacf7779990d9a9abde70d7d",
+  "bitstream_sha256": "649d69fdf4f4d0675e9c1b1bc4b29626a0e0747b5fed355f7f6efb3272b60c81",
+  "final_deg": 43.019999999999996,
+  "max_deg": 43.11,
+  "min_deg": -0.54,
+  "final_error_deg": 1.980000000000004,
+  "last_second_range_deg": [
+    41.22,
+    43.11
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 5,
+  "startup_theta_max_deg": 5,
+  "convergence_start_s": 3.6384270191192627,
+  "convergence_theta_max_deg": 4,
+  "convergence_theta_below_5_pass": true,
+  "theta_acceptance": "Recorded only; 15 degree protective stop",
+  "theta_rms_deg": 1.6928294780606359,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false,
+  "acceptance": "Position only: final 2 seconds continuously within +/-0.6 degrees; no settling-time or tilt acceptance limit",
+  "final_hold_requested_s": 2.0,
+  "final_hold_span_s": 1.9989726543426514,
+  "final_hold_range_deg": [
+    41.129999999999995,
+    43.11
+  ],
+  "final_hold_max_error_deg": 3.8700000000000045
+}

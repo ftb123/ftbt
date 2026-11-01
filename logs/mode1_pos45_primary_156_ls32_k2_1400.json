@@ -1,0 +1,33 @@
+{
+  "rep": "156_ls32_k2_1400",
+  "stop_reason": "duration",
+  "sample_count": 901,
+  "elapsed_s": 45.03815722465515,
+  "source_sha256": "4982bd234425ba31c5b39fb811d02706954a541ce5137620e32a370e5656298e",
+  "bitstream_sha256": "88d0a91f7138c61757145c9417eb0563f5ebce525eed4188c9c856bd0af8a07d",
+  "final_deg": 43.379999999999995,
+  "max_deg": 47.43,
+  "min_deg": -1.71,
+  "final_error_deg": 1.6200000000000045,
+  "last_second_range_deg": [
+    43.11,
+    44.82
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 5,
+  "startup_theta_max_deg": 5,
+  "convergence_start_s": 3.2398860454559326,
+  "convergence_theta_max_deg": 4,
+  "convergence_theta_below_5_pass": true,
+  "theta_acceptance": "Recorded only; 15 degree protective stop",
+  "theta_rms_deg": 1.3852721437752384,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false,
+  "acceptance": "Position only: final 5 seconds continuously within +/-0.6 degrees; no settling-time or tilt acceptance limit",
+  "final_hold_span_s": 4.999517202377319,
+  "final_hold_range_deg": [
+    42.12,
+    47.25
+  ],
+  "final_hold_max_error_deg": 2.8800000000000026
+}

@@ -1,0 +1,35 @@
+{
+  "rep": "170_quiet80",
+  "stop_reason": "duration",
+  "sample_count": 240,
+  "elapsed_s": 11.988670587539673,
+  "startup_mode": "Mode 0 selected explicitly before swing-up",
+  "source_sha256": "3e4573243887c26135d3908cf3cb53284040681326dda4c553baa21ffca3733c",
+  "bitstream_sha256": "badd4e526f46e5a46eab6410adb62204d51462ae4439414d823bea0b847bb894",
+  "final_deg": 46.8,
+  "max_deg": 47.61,
+  "min_deg": -0.09,
+  "final_error_deg": 1.7999999999999972,
+  "last_second_range_deg": [
+    43.199999999999996,
+    47.61
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 7,
+  "startup_theta_max_deg": 3,
+  "convergence_start_s": 3.089223623275757,
+  "convergence_theta_max_deg": 7,
+  "convergence_theta_below_5_pass": false,
+  "theta_acceptance": "Recorded only; 15 degree protective stop",
+  "theta_rms_deg": 2.496664441476534,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false,
+  "acceptance": "Position only: final 3 seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit",
+  "final_hold_requested_s": 3.0,
+  "final_hold_span_s": 2.9497053623199463,
+  "final_hold_range_deg": [
+    39.96,
+    47.61
+  ],
+  "final_hold_max_error_deg": 5.039999999999999
+}

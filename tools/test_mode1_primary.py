@@ -3,7 +3,7 @@ from pathlib import Path
 
 repo=Path(r'C:\Users\28399\Desktop\Gowin\Gowin')
 sys.path.insert(0,str(repo/'tools'))
-from test_extension import ExtensionTester, TelemetryParser, ExtensionProtocol, MODE_POINT_SERVO, save_csv_log
+from test_extension import ExtensionTester, TelemetryParser, ExtensionProtocol, MODE_POINT_SERVO, MODE_SELF_BALANCE, save_csv_log
 
 args=argparse.ArgumentParser()
 args.add_argument('--rep',required=True)
@@ -25,6 +25,12 @@ start=None
 convergence_start=None
 if not t.connect(): raise SystemExit(1)
 try:
+    # A stopped previous trial can retain Mode 1 in the top-level mode latch.
+    # Select the frozen self-balance mode before startup, without changing its gains.
+    t.send_char('0')
+    t.send_raw(ExtensionProtocol.pack_traj_target(0.,1024,MODE_SELF_BALANCE,feedforward=False))
+    time.sleep(.15)
+    t.ser.reset_input_buffer()
     if not t.ensure_balance(): raise RuntimeError('No balance capture; no trajectory sent')
     # Confirm valid balance telemetry; never continue after a startup timeout.
     f=TelemetryParser.parse_line(t.read_line())
@@ -84,6 +90,7 @@ conv_frames=[f for f in frames if convergence_start is not None and f.timestamp>
 startup_frames=[f for f in frames if convergence_start is None or f.timestamp<convergence_start]
 conv_theta_max=max((abs(f.theta_deg) for f in conv_frames),default=None)
 metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=ts[-1],
+             startup_mode='Mode 0 selected explicitly before swing-up',
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],
              last_second_range_deg=[min(f.alpha_deg_precise for f in tail),max(f.alpha_deg_precise for f in tail)],

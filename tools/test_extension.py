@@ -776,6 +776,20 @@ class ExtensionTester:
                 print(f"[FIX] 检测到垂直零位偏离固化基准 (ZO={frame.zero_offset} != 3196)，发送 'R' 恢复 3196...")
                 self.send_char("R")
                 time.sleep(1.0)
+            print("[WAIT] 等待摆杆动态自然收敛至真垂直平衡点 (|TH|<=1°)...")
+            settle_deadline = time.time() + 3.5
+            quiet_cnt = 0
+            while time.time() < settle_deadline:
+                s_line = self.read_line()
+                sf = TelemetryParser.parse_line(s_line)
+                if sf and sf.state == 2:
+                    if abs(sf.theta_deg) <= 1 and abs(sf.raw_adc - sf.zero_offset) <= 15:
+                        quiet_cnt += 1
+                        if quiet_cnt >= 6:
+                            break
+                    else:
+                        quiet_cnt = 0
+                time.sleep(0.02)
             print("[OK] 平衡稳定，对准起始基准清零转臂编码器 ('Z')...")
             self.send_char("Z")
             time.sleep(0.3)
@@ -805,22 +819,22 @@ class ExtensionTester:
             if f and f.state == 2:
                 entered = True
                 print("[OK] 倒立自平衡捕获成功！等待起摆瞬态收敛至静态平衡...")
-                settle_deadline = time.time() + 4.5
+                settle_deadline = time.time() + 6.0
                 quiet_cnt = 0
                 while time.time() < settle_deadline:
                     s_line = self.read_line()
                     sf = TelemetryParser.parse_line(s_line)
                     if sf and sf.state == 2:
-                        if abs(sf.theta_deg) <= 1 and abs(sf.pk4) <= 35:
+                        if abs(sf.theta_deg) <= 1 and abs(sf.pk4) <= 25:
                             quiet_cnt += 1
-                            if quiet_cnt >= 6:
+                            if quiet_cnt >= 20:
                                 break
                         else:
                             quiet_cnt = 0
                     time.sleep(0.02)
                 print("[OK] 平衡稳定，对准起始位置清零转臂编码器 ('Z')...")
                 self.send_char("Z")
-                time.sleep(0.25)
+                time.sleep(0.50)
                 if self.ser and self.ser.is_open:
                     self.ser.reset_input_buffer()
                 break
@@ -876,6 +890,26 @@ class ExtensionTester:
         print(f"   评估时长:   {eval_sec:.1f} s (起摆排除: 0~{startup_sec:.1f}s, 验收考核: {startup_sec:.1f}~{eval_sec:.1f}s)")
         print(f"   发送指令帧: [{hex_str}] (12 字节)")
         print("=" * 70)
+
+        # 1.5. 启动相位精准对齐: 捕捉转臂自平衡顺向微动相位，零延时对齐出发基准
+        if not self.mock_mode and self.ser and self.ser.is_open:
+            print("[SYNC] 正在捕捉转臂自平衡顺向微动相位，零延时对齐出发基准...")
+            sync_deadline = time.time() + 2.5
+            synced_zero = False
+            while time.time() < sync_deadline:
+                s_line = self.read_line()
+                sf = TelemetryParser.parse_line(s_line)
+                if sf and sf.state == 2:
+                    # 当转臂处于顺向前进相位 (速度 >= 0) 且摆杆在位直立不后倾时，贴面归零并立即发令！
+                    if sf.dbg_v is not None and sf.dbg_v >= 0 and abs(sf.theta_deg) <= 1 and sf.raw_adc >= 3194:
+                        self.send_char("Z")
+                        synced_zero = True
+                        time.sleep(0.01)
+                        break
+                time.sleep(0.01)
+            if not synced_zero:
+                self.send_char("Z")
+                time.sleep(0.01)
 
         # 2. 发送指令帧并记录时刻 (先清空输入缓冲区积存的历史遥测)
         if self.ser and hasattr(self.ser, "reset_input_buffer"):
@@ -1100,36 +1134,73 @@ def save_json_report(path: str, metrics: Dict[str, Any], extra_config: Optional[
     print(f"[OK] 评测报告 JSON 已保存至: {os.path.abspath(path)}")
 
 
+def calc_gradient_1d(y: List[float], t: List[float]) -> List[float]:
+    """数值差分计算 1D 导数（中心差分，边界采用一阶前向/后向差分）"""
+    n = len(y)
+    if n == 0:
+        return []
+    if n == 1:
+        return [0.0]
+    grad = [0.0] * n
+    dt0 = t[1] - t[0]
+    grad[0] = (y[1] - y[0]) / dt0 if abs(dt0) > 1e-6 else 0.0
+    for i in range(1, n - 1):
+        dt = t[i + 1] - t[i - 1]
+        grad[i] = (y[i + 1] - y[i - 1]) / dt if abs(dt) > 1e-6 else 0.0
+    dtn = t[-1] - t[-2]
+    grad[-1] = (y[-1] - y[-2]) / dtn if abs(dtn) > 1e-6 else 0.0
+    return grad
+
+
 def save_csv_log(path: str, frames: List[TelemetryFrame]):
-    """保存采集到的遥测数据至 CSV 文件，带文件占用自动重试与 fallback 机制"""
+    """保存采集到的遥测数据至 CSV 文件，自动将角速度与角加速度算出加在后面，带文件占用重试与 fallback 机制"""
     if not frames:
         return
     abs_path = os.path.abspath(path)
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+
+    # 提取时间与高精度物理量序列
+    times = [f.timestamp for f in frames]
+    alphas = [f.alpha_deg_precise for f in frames]
+    thetas = [(f.raw_adc - f.zero_offset) * (360.0 / 4096.0) for f in frames]
+
+    # 数值差分计算转臂角速度、角加速度与摆杆角速度、角加速度
+    arm_vels = calc_gradient_1d(alphas, times)
+    arm_accels = calc_gradient_1d(arm_vels, times)
+    pole_vels = calc_gradient_1d(thetas, times)
+    pole_accels = calc_gradient_1d(pole_vels, times)
+
     fields = [
         "timestamp", "state", "motor_en", "calib_done", "soft_limit", "key_mask",
         "raw_adc", "zero_offset", "theta_deg", "alpha_deg", "alpha_deg_precise",
         "pulse_cnt", "pwm_duty", "pk1", "pk2", "pk3", "pk4",
-        "dbg_fl", "dbg_dz", "dbg_tp", "dbg_v"
+        "dbg_fl", "dbg_dz", "dbg_tp", "dbg_v",
+        "arm_vel_deg_s", "arm_accel_deg_s2", "pole_vel_deg_s", "pole_accel_deg_s2"
     ]
     target_path = abs_path
+
+    def write_content(f_handle):
+        writer = csv.DictWriter(f_handle, fieldnames=fields)
+        writer.writeheader()
+        for idx, f_item in enumerate(frames):
+            row = f_item.to_dict()
+            row["arm_vel_deg_s"] = f"{arm_vels[idx]:.2f}"
+            row["arm_accel_deg_s2"] = f"{arm_accels[idx]:.2f}"
+            row["pole_vel_deg_s"] = f"{pole_vels[idx]:.2f}"
+            row["pole_accel_deg_s2"] = f"{pole_accels[idx]:.2f}"
+            writer.writerow(row)
+
     try:
         with open(target_path, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fields)
-            writer.writeheader()
-            for f_item in frames:
-                writer.writerow(f_item.to_dict())
-        print(f"[OK] 遥测原始数据 CSV 已保存至: {target_path}")
+            write_content(f)
+        print(f"[OK] 遥测原始数据与自动计算加速度 CSV 已保存至: {target_path}")
     except PermissionError:
         # 文件被 Excel 等程序独占锁死时的容错备份
         base, ext = os.path.splitext(abs_path)
         fallback_path = f"{base}_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
         try:
             with open(fallback_path, "w", encoding="utf-8", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=fields)
-                writer.writeheader()
-                for f_item in frames:
-                    writer.writerow(f_item.to_dict())
+                write_content(f)
             print(f"[WARN] 目标 CSV 被外部程序独占占用，已自动写入备份文件: {fallback_path}")
         except Exception as e:
             print(f"[ERROR] 保存遥测 CSV 失败: {e}")

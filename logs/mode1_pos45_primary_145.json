@@ -1,0 +1,26 @@
+{
+  "rep": "145",
+  "stop_reason": "convergence_pole_tilt_not_below_5_degrees",
+  "sample_count": 105,
+  "elapsed_s": 5.239670038223267,
+  "source_sha256": "20e9758f6c83f6a4eff3d9457e8d4425ed5cd2dbb84dfab7f23bb5c5fc0ed584",
+  "bitstream_sha256": "d0c851b6aa6d70bc5600fbf88e0682a7729d08350d2ca50d5440ce2d080d5d60",
+  "final_deg": 38.25,
+  "max_deg": 41.04,
+  "min_deg": -2.25,
+  "final_error_deg": 6.75,
+  "last_second_range_deg": [
+    36.269999999999996,
+    41.04
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 6,
+  "startup_theta_max_deg": 6,
+  "convergence_start_s": 4.6892688274383545,
+  "convergence_theta_max_deg": 6,
+  "convergence_theta_below_5_pass": false,
+  "theta_acceptance": "Startup peak recorded; after first p>=445, require abs(TH)<5 degrees",
+  "theta_rms_deg": 1.7484687178050562,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false
+}

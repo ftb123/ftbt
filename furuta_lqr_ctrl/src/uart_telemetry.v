@@ -43,6 +43,12 @@ module uart_telemetry #(
     input  wire signed [15:0]     pwm_k3,           // 转臂位置回拉分量
     input  wire signed [15:0]     pwm_k4,           // 转臂速度刹车分量
 
+    // 伺服调试扩展信号 (Mode 1/2 白盒监控)
+    input  wire [7:0]             dbg_flags,        // [5]=traj_s_active, [4]=srv_allow_pos_fric, [3]=srv_gliding_to_tgt, [2]=stall_dalpha_mute, [1]=srv_locked, [0]=srv_arrived
+    input  wire signed [12:0]     dbg_dz_body,      // 目标期望偏置 (例如 -32 ~ +31)
+    input  wire signed [12:0]     dbg_dz_taper,     // 渐变限幅 (0 ~ 15)
+    input  wire signed [31:0]     dbg_arm_vel,      // 转臂角速度 Q16 rad/s
+
     // 参数查询与即时回显交互接口
     input  wire                   query_params_trigger, // 来自 uart_cmd_rx 的单拍查询脉冲 ('P'/'?')
     input  wire signed [17:0]     param_k1,
@@ -151,6 +157,114 @@ module uart_telemetry #(
     wire [19:0] kick_abs       = (param_kick_acc[31]) ? (-param_kick_acc[19:0]) : param_kick_acc[19:0];
 
     // -------------------------------------------------------------------------
+    // 2b. 调试扩展数据换算与辅助函数 (两级流水切断长组合路径，保障 50MHz 时序收敛)
+    // -------------------------------------------------------------------------
+    function [7:0] hex2ascii(input [3:0] nibble);
+        begin
+            hex2ascii = (nibble < 4'd10) ? (8'h30 + {4'd0, nibble}) : (8'h41 + {4'd0, nibble} - 8'd10);
+        end
+    endfunction
+
+    function [15:0] dec2ascii(input [7:0] val);
+        reg [7:0] tens, ones;
+        begin
+            tens = (val >= 8'd90) ? 8'd9 :
+                   (val >= 8'd80) ? 8'd8 :
+                   (val >= 8'd70) ? 8'd7 :
+                   (val >= 8'd60) ? 8'd6 :
+                   (val >= 8'd50) ? 8'd5 :
+                   (val >= 8'd40) ? 8'd4 :
+                   (val >= 8'd30) ? 8'd3 :
+                   (val >= 8'd20) ? 8'd2 :
+                   (val >= 8'd10) ? 8'd1 : 8'd0;
+            ones = val - (tens * 8'd10);
+            dec2ascii = {8'h30 + tens, 8'h30 + ones};
+        end
+    endfunction
+
+    // 流水级 1: 源信号隔离打拍
+    reg signed [12:0] dbg_dz_body_r;
+    reg signed [12:0] dbg_dz_taper_r;
+    reg [7:0]         dbg_flags_r;
+    reg signed [31:0] dbg_arm_vel_r;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dbg_dz_body_r  <= 13'sd0;
+            dbg_dz_taper_r <= 13'sd0;
+            dbg_flags_r    <= 8'd0;
+            dbg_arm_vel_r  <= 32'sd0;
+        end else begin
+            dbg_dz_body_r  <= dbg_dz_body;
+            dbg_dz_taper_r <= dbg_dz_taper;
+            dbg_flags_r    <= dbg_flags;
+            dbg_arm_vel_r  <= dbg_arm_vel;
+        end
+    end
+
+    // 流水级 1b: 移位乘法器换算打拍 (Q16 rad/s -> deg/s 0~99)
+// 流水线 1b: 移位乘法器 (打拍断链, 消除 20.25ns 路径违例)
+    wire        dbg_v_neg = dbg_arm_vel_r[31];
+    wire [31:0] dbg_v_abs = dbg_v_neg ? (-dbg_arm_vel_r) : dbg_arm_vel_r;
+    wire [35:0] dbg_v_x   = {18'd0, dbg_v_abs[17:0]};
+    reg  [35:0] dbg_v_prod_r;
+    reg         dbg_v_neg_p1;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dbg_v_prod_r <= 36'd0;
+            dbg_v_neg_p1 <= 1'b0;
+        end else begin
+            dbg_v_prod_r <= (dbg_v_x << 13) + (dbg_v_x << 12) + (dbg_v_x << 11) + (dbg_v_x << 8) + (dbg_v_x << 6) + (dbg_v_x << 3) + (dbg_v_x << 2);
+            dbg_v_neg_p1 <= dbg_v_neg;
+        end
+    end
+    wire [7:0]  dbg_v_deg  = (dbg_v_prod_r[35:24] > 8'd99) ? 8'd99 : dbg_v_prod_r[31:24];
+
+    reg [7:0] dbg_v_deg_reg;
+    reg       dbg_v_neg_reg;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dbg_v_deg_reg <= 8'd0;
+            dbg_v_neg_reg <= 1'b0;
+        end else begin
+            dbg_v_deg_reg <= dbg_v_deg;
+            dbg_v_neg_reg <= dbg_v_neg_p1;
+        end
+    end
+
+    // 流水级 2: ASCII 换算打拍 (输入源全部来自已锁存的上一级寄存器)
+    wire [12:0] abs_dz_wire = dbg_dz_body_r[12] ? (-dbg_dz_body_r) : dbg_dz_body_r;
+    wire [7:0]  dz_val_wire = (abs_dz_wire > 13'd99) ? 8'd99 : abs_dz_wire[7:0];
+
+    wire [12:0] abs_tp_wire = dbg_dz_taper_r[12] ? (-dbg_dz_taper_r) : dbg_dz_taper_r;
+    wire [7:0]  tp_val_wire = (abs_tp_wire > 13'd99) ? 8'd99 : abs_tp_wire[7:0];
+
+    reg [7:0]  dbg_flags_reg;
+    reg [15:0] dbg_dz_asc_reg;
+    reg        dbg_dz_neg_reg;
+    reg [15:0] dbg_tp_asc_reg;
+    reg [15:0] dbg_v_asc_reg;
+    reg        dbg_v_sign_reg;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dbg_flags_reg  <= 8'd0;
+            dbg_dz_asc_reg <= 16'd0;
+            dbg_dz_neg_reg <= 1'b0;
+            dbg_tp_asc_reg <= 16'd0;
+            dbg_v_asc_reg  <= 16'd0;
+            dbg_v_sign_reg <= 1'b0;
+        end else begin
+            dbg_flags_reg  <= dbg_flags_r;
+            dbg_dz_asc_reg <= dec2ascii(dz_val_wire);
+            dbg_dz_neg_reg <= dbg_dz_body_r[12];
+            dbg_tp_asc_reg <= dec2ascii(tp_val_wire);
+            dbg_v_asc_reg  <= dec2ascii(dbg_v_deg_reg);
+            dbg_v_sign_reg <= dbg_v_neg_reg;
+        end
+    end
+
+    // -------------------------------------------------------------------------
     // 3. 二进制转 BCD 函数 (Double-Dabble, 两级流水)
     // -------------------------------------------------------------------------
     // 原实现把 16 轮迭代塞进单拍，Gowin 实测组合深度 20.36 ns，
@@ -219,7 +333,7 @@ module uart_telemetry #(
     // -------------------------------------------------------------------------
     // 4. 字符串帧缓冲区装载与打拍
     // -------------------------------------------------------------------------
-    localparam FRAME_LEN = 128; // 周期遥测帧长 128 字节; 参数查询帧长 85 字节 (K4_MIN 4 位)
+    localparam FRAME_LEN = 160; // 周期遥测帧长 128 字节; 参数查询帧长 85 字节 (K4_MIN 4 位)
     reg [7:0] frame_buf [0:FRAME_LEN-1];
 
     reg [19:0] bcd_adc;
@@ -487,10 +601,43 @@ module uart_telemetry #(
                     frame_buf[123] <= 8'h30 + bcd_pk4[11:8];
                     frame_buf[124] <= 8'h30 + bcd_pk4[7:4];
                     frame_buf[125] <= 8'h30 + bcd_pk4[3:0];
-                    frame_buf[126] <= 8'h0D; // \r
-                    frame_buf[127] <= 8'h0A; // \n
+                    // 扩展调试字段: | DBG:FL=xx DZ=±xx TP=xx V=±xx (纯寄存器赋值，时序违例彻底归零)
+                    frame_buf[126] <= " ";
+                    frame_buf[127] <= "|";
+                    frame_buf[128] <= " ";
+                    frame_buf[129] <= "D";
+                    frame_buf[130] <= "B";
+                    frame_buf[131] <= "G";
+                    frame_buf[132] <= ":";
+                    frame_buf[133] <= "F";
+                    frame_buf[134] <= "L";
+                    frame_buf[135] <= "=";
+                    frame_buf[136] <= hex2ascii(dbg_flags_reg[7:4]);
+                    frame_buf[137] <= hex2ascii(dbg_flags_reg[3:0]);
+                    frame_buf[138] <= " ";
+                    frame_buf[139] <= "D";
+                    frame_buf[140] <= "Z";
+                    frame_buf[141] <= "=";
+                    frame_buf[142] <= dbg_dz_neg_reg ? "-" : "+";
+                    frame_buf[143] <= dbg_dz_asc_reg[15:8];
+                    frame_buf[144] <= dbg_dz_asc_reg[7:0];
+                    frame_buf[145] <= " ";
+                    frame_buf[146] <= "T";
+                    frame_buf[147] <= "P";
+                    frame_buf[148] <= "=";
+                    frame_buf[149] <= dbg_tp_asc_reg[15:8];
+                    frame_buf[150] <= dbg_tp_asc_reg[7:0];
+                    frame_buf[151] <= " ";
+                    frame_buf[152] <= "V";
+                    frame_buf[153] <= "=";
+                    frame_buf[154] <= dbg_v_sign_reg ? "-" : "+";
+                    frame_buf[155] <= dbg_v_asc_reg[15:8];
+                    frame_buf[156] <= dbg_v_asc_reg[7:0];
+                    frame_buf[157] <= " ";
+                    frame_buf[158] <= 8'h0D; // \r
+                    frame_buf[159] <= 8'h0A; // \n
 
-                    tx_frame_len   <= 8'd128;
+                    tx_frame_len   <= 8'd160;
                     byte_idx       <= 8'd0;
                     tx_busy        <= 1'b1;
                     state          <= ST_SEND;

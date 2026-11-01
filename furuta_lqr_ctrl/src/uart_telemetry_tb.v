@@ -69,6 +69,10 @@ module uart_telemetry_tb;
         .pwm_k2               (pwm_k2),
         .pwm_k3               (pwm_k3),
         .pwm_k4               (pwm_k4),
+        .dbg_flags            (8'h00),
+        .dbg_dz_body          (13'sd0),
+        .dbg_dz_taper         (13'sd0),
+        .dbg_arm_vel          (32'sd0),
         .query_params_trigger (query_trigger),
         .param_k1             (param_k1),
         .param_k2             (param_k2),
@@ -190,11 +194,11 @@ module uart_telemetry_tb;
         uart_rx_line(line_buf, line_len);
         $display("  [UART 接收] 收到扩展周期遥测帧 (长度=%0d):\n  %0s", line_len, line_buf);
 
-        if (line_len == 128) begin
-            $display("  [PASS] 周期遥测帧长度精准等于 128 字节!");
+        if (line_len == 160) begin
+            $display("  [PASS] 周期遥测帧长度精准等于 160 字节!");
             pass_count = pass_count + 1;
         end else begin
-            $display("  [ERROR] 周期遥测帧长度异常! 实际: %0d, 预期: 128", line_len);
+            $display("  [ERROR] 周期遥测帧长度异常! 实际: %0d, 预期: 160", line_len);
             fail_count = fail_count + 1;
         end
 

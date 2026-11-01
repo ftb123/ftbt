@@ -13,11 +13,17 @@ args.add_argument('--position-only',action='store_true',help='Evaluate final hol
 args.add_argument('--hold-seconds',type=float,default=5.,help='Final position hold observation window (at least 1 second)')
 args.add_argument('--zero-hold-at',type=float,help='Diagnostic F toggle time; requires the diagnostic bitstream')
 args.add_argument('--zero-resume-at',type=float,help='Second diagnostic F toggle time')
+args.add_argument('--linear-at',type=float,help='G toggle to linear position feedback')
+args.add_argument('--shaped-at',type=float,help='G toggle back to baseline position shaping')
 opt=args.parse_args()
 if opt.zero_hold_at is not None and not (0<opt.zero_hold_at<opt.seconds):
     args.error('--zero-hold-at must be inside the trial')
 if opt.zero_resume_at is not None and (opt.zero_hold_at is None or not(opt.zero_hold_at<opt.zero_resume_at<opt.seconds)):
     args.error('--zero-resume-at must follow --zero-hold-at inside the trial')
+if opt.linear_at is not None and not(0<opt.linear_at<opt.seconds):
+    args.error('--linear-at must be inside the trial')
+if opt.shaped_at is not None and (opt.linear_at is None or not(opt.linear_at<opt.shaped_at<opt.seconds)):
+    args.error('--shaped-at must follow --linear-at inside the trial')
 if opt.position_only and (opt.hold_seconds<1 or opt.hold_seconds>opt.seconds):
     args.error('--hold-seconds must be between 1 and --seconds')
 source_path=repo/'furuta_lqr_ctrl/src/j280_hw_top.v'
@@ -31,6 +37,7 @@ reason='duration'
 start=None
 convergence_start=None
 diagnostic_events=[]
+position_events=[]
 if not t.connect(): raise SystemExit(1)
 try:
     # A stopped previous trial can retain Mode 1 in the top-level mode latch.
@@ -84,6 +91,20 @@ try:
                     event['ack_elapsed_s']=elapsed
                 elif elapsed-event['elapsed_s']>.5:
                     reason='diagnostic_toggle_not_acknowledged'; break
+        if opt.linear_at is not None and not position_events and elapsed>=opt.linear_at:
+            t.send_char('G'); position_events.append(dict(elapsed_s=elapsed,linear_position_requested=True))
+            print(f'PHASE linear position requested at {elapsed:.3f}s',flush=True)
+        elif opt.shaped_at is not None and len(position_events)==1 and elapsed>=opt.shaped_at:
+            t.send_char('G'); position_events.append(dict(elapsed_s=elapsed,linear_position_requested=False))
+            print(f'PHASE shaped position requested at {elapsed:.3f}s',flush=True)
+        if position_events:
+            event=position_events[-1]
+            if 'ack_elapsed_s' not in event:
+                reported_linear=bool(int(f.dbg_fl or '0',16)&64)
+                if reported_linear==event['linear_position_requested']:
+                    event['ack_elapsed_s']=elapsed
+                elif elapsed-event['elapsed_s']>.5:
+                    reason='position_toggle_not_acknowledged'; break
         if convergence_start is None and f.pulse_cnt>=445:
             convergence_start=f.timestamp
             print(f'CONVERGENCE phase begins at {elapsed:.3f}s / {f.alpha_deg_precise:.2f} degrees',flush=True)
@@ -117,6 +138,7 @@ metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=t
              startup_mode='Mode 0 selected explicitly before swing-up',
              origin_before_zero=origin_before_zero,
              diagnostic_events=diagnostic_events,
+             position_events=position_events,
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],
              last_second_range_deg=[min(f.alpha_deg_precise for f in tail),max(f.alpha_deg_precise for f in tail)],

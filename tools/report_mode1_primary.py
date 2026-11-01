@@ -29,6 +29,7 @@ def load_runs():
                   and error <= .6 and all(p['state'] == 2 for p in points))
         runs.append(dict(name=meta['rep'], points=points, duration=points[-1]['t'], low=low, high=high,
                          error=error, passed=passed, reason=meta['stop_reason'], csv=csv_path.name,
+                         origin=meta.get('origin_before_zero', {}).get('arm_deg_from_swingup_start'),
                          source=meta.get('source_sha256', ''), bitstream=meta.get('bitstream_sha256', '')))
     return runs
 
@@ -38,7 +39,7 @@ HTML = r'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#172a43;font:15px/1.6 "Microsoft YaHei",sans-serif}main{max-width:1280px;margin:auto;padding:28px}h1{margin:0;font-size:28px}h2{font-size:17px;margin:0 0 8px}.muted{color:#617089}.card{background:white;border:1px solid #dfe5ed;border-radius:12px;padding:18px;margin-top:18px}.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center}select,input,button{font:inherit;padding:6px 10px;border:1px solid #c5d0df;border-radius:6px;background:white;color:inherit}input{width:85px}button{cursor:pointer}button:hover{background:#eaf2ff}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}canvas{width:100%;height:230px;display:block}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}th,td{text-align:left;border-bottom:1px solid #e5eaf0;padding:8px}tr[data-index]{cursor:pointer}tr[data-index]:hover,tr.selected{background:#edf4ff}.ok{color:#187548}.fail{color:#a54935}.scroll{overflow:auto;max-height:460px}code{font-size:12px;word-break:break-all}a{color:#195db3}@media(max-width:800px){.grid{grid-template-columns:1fr}main{padding:14px}}
 </style><main><h1>Mode 1 · 45° 实测对比</h1>
-<p class="muted">2026-11-01 · 目标参考固定为45°。观察带为±0.6°；TH和调节时间仅记录。本页“通过”仅表示末2秒所有遥测采样在观察带内，并非长期稳定验证。早期测试包含旧保护门槛，各轮机械起始方位也可能不同。</p>
+<p class="muted">2026-11-01 · 目标参考固定为立稳清零后的相对45°。观察带为±0.6°；TH和调节时间仅记录。本页“通过”仅表示末2秒所有遥测采样在观察带内，并非长期稳定验证。手动复位不能统一起摆后的机械方位；清零前位移仅相对该轮起摆初始位置，各轮数据不能视为相同工况的严格对照。</p>
 <section class="card controls"><label>试验 <select id="run"></select></label><label>起点 <input id="lo" type="number" step="0.1" min="0"> s</label><label>终点 <input id="hi" type="number" step="0.1" min="0.1"> s</label><button id="full">全程</button><button id="tail">末2秒</button><a id="csv">原始CSV</a></section>
 <section class="card"><strong id="summary"></strong><p id="hover" class="muted">移动鼠标可查看同一采样时刻的数据。</p><div class="grid"><div><h2>转臂角度（°）</h2><canvas id="p"></canvas></div><div><h2>TH遥测（°，采样值）</h2><canvas id="th"></canvas></div><div><h2>电机PWM</h2><canvas id="pwm"></canvas></div><div><h2>控制零位估计（ADC码）</h2><canvas id="z"></canvas></div></div><p id="hash" class="muted"></p></section>
 <section class="card"><h2>所有试验 · 统一末2秒位置观察</h2><div class="scroll"><table><thead><tr><th>试验</th><th>时长/s</th><th>末2秒范围/°</th><th>最大误差/°</th><th>位置观察</th><th>停止原因</th></tr></thead><tbody id="rows"></tbody></table></div></section></main>
@@ -58,7 +59,7 @@ function chart(key,color,lo,hi){const c=$(key),dpr=window.devicePixelRatio||1,w=
  c.onpointermove=e=>{let t=lo+(e.clientX-c.getBoundingClientRect().left-left)/(right-left)*(hi-lo);let p=all.reduce((a,b)=>Math.abs(b.t-t)<Math.abs(a.t-t)?b:a);hover=p.t;$('hover').textContent=`t=${number(p.t)} s · 转臂=${number(p.p)}° · TH=${p.th}° · PWM=${p.pwm} · 零位估计=${p.z}`;draw()};c.onpointerleave=()=>{hover=null;draw()};
 }
 function draw(){let lo=Number($('lo').value),hi=Number($('hi').value);if(!Number.isFinite(lo)||!Number.isFinite(hi)||hi<=lo)return;[['p','#2463be'],['th','#c28019'],['pwm','#8562b0'],['z','#248774']].forEach(([k,c])=>chart(k,c,lo,hi))}
-function render(){let r=runs[current];$('summary').textContent=`${r.name} · ${number(r.duration)}秒 · 末2秒 ${number(r.low)}°～${number(r.high)}° · 最大误差 ${number(r.error)}°`;$('csv').href=r.csv;$('csv').download=r.csv;$('hash').textContent=`源码SHA-256：${r.source} ｜ 位流SHA-256：${r.bitstream}`;document.querySelectorAll('tr[data-index]').forEach(tr=>tr.classList.toggle('selected',Number(tr.dataset.index)===current));draw()}
+function render(){let r=runs[current];$('summary').textContent=`${r.name} · ${number(r.duration)}秒 · 末2秒 ${number(r.low)}°～${number(r.high)}° · 最大误差 ${number(r.error)}°`;$('csv').href=r.csv;$('csv').download=r.csv;$('hash').textContent=`清零前位移（相对起摆初始位置）：${r.origin===null?'未记录':number(r.origin)+'°'} ｜ 源码SHA-256：${r.source} ｜ 位流SHA-256：${r.bitstream}`;document.querySelectorAll('tr[data-index]').forEach(tr=>tr.classList.toggle('selected',Number(tr.dataset.index)===current));draw()}
 $('run').onchange=e=>choose(e.target.value);$('lo').oninput=draw;$('hi').oninput=draw;$('full').onclick=()=>choose(current);$('tail').onclick=()=>{$('lo').value=Math.max(0,runs[current].duration-2).toFixed(2);$('hi').value=runs[current].duration.toFixed(2);draw()};window.onresize=draw;
 if(runs.length)choose(current);else $('summary').textContent='暂无有效试验数据。';
 </script></html>'''

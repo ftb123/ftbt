@@ -752,7 +752,7 @@ class ExtensionTester:
     def send_char(self, c: str):
         self.send_raw(c.encode("ascii"))
 
-    def ensure_balance(self, max_wait_sec: float = 12.0) -> bool:
+    def ensure_balance(self, max_wait_sec: float = 12.0, *, zero_after_balance: bool = True) -> bool:
         """检查并确保系统处于 state==2 (BALANCE) 状态；若未启动则自动启动起摆"""
         if self.mock_mode:
             return True
@@ -790,8 +790,9 @@ class ExtensionTester:
                     else:
                         quiet_cnt = 0
                 time.sleep(0.02)
-            print("[OK] 平衡稳定，对准起始基准清零转臂编码器 ('Z')...")
-            self.send_char("Z")
+            if zero_after_balance:
+                print("[OK] 平衡稳定，对准起始基准清零转臂编码器 ('Z')...")
+                self.send_char("Z")
             time.sleep(0.3)
             if self.ser and self.ser.is_open:
                 self.ser.reset_input_buffer()
@@ -832,8 +833,9 @@ class ExtensionTester:
                         else:
                             quiet_cnt = 0
                     time.sleep(0.02)
-                print("[OK] 平衡稳定，对准起始位置清零转臂编码器 ('Z')...")
-                self.send_char("Z")
+                if zero_after_balance:
+                    print("[OK] 平衡稳定，对准起始位置清零转臂编码器 ('Z')...")
+                    self.send_char("Z")
                 time.sleep(0.50)
                 if self.ser and self.ser.is_open:
                     self.ser.reset_input_buffer()

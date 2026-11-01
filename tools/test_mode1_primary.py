@@ -31,7 +31,7 @@ try:
     t.send_raw(ExtensionProtocol.pack_traj_target(0.,1024,MODE_SELF_BALANCE,feedforward=False))
     time.sleep(.15)
     t.ser.reset_input_buffer()
-    if not t.ensure_balance(): raise RuntimeError('No balance capture; no trajectory sent')
+    if not t.ensure_balance(zero_after_balance=False): raise RuntimeError('No balance capture; no trajectory sent')
     # Confirm valid balance telemetry; never continue after a startup timeout.
     f=TelemetryParser.parse_line(t.read_line())
     if not f or f.state!=2: raise RuntimeError('Balance not confirmed')
@@ -44,6 +44,9 @@ try:
             print(f'SYNC adc={f.raw_adc} zr={f.zero_offset} pk2={f.pk2} arm_v={f.dbg_v}',flush=True)
             break
     if not synced: raise RuntimeError('No safe upward pole / low arm-speed phase; trajectory withheld')
+    origin_before_zero=dict(pulse_cnt=f.pulse_cnt,arm_deg_from_swingup_start=f.alpha_deg_precise,
+                            raw_adc=f.raw_adc,zero_offset=f.zero_offset,arm_velocity_deg_s=f.dbg_v)
+    print(f'ORIGIN before final Z: p={f.pulse_cnt}, angle_from_swingup_start={f.alpha_deg_precise:.2f} degrees',flush=True)
     t.send_char('Z'); time.sleep(.01)
     t.ser.reset_input_buffer()
     start=time.time(); limit=time.monotonic()+opt.seconds
@@ -91,6 +94,7 @@ startup_frames=[f for f in frames if convergence_start is None or f.timestamp<co
 conv_theta_max=max((abs(f.theta_deg) for f in conv_frames),default=None)
 metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=ts[-1],
              startup_mode='Mode 0 selected explicitly before swing-up',
+             origin_before_zero=origin_before_zero,
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],
              last_second_range_deg=[min(f.alpha_deg_precise for f in tail),max(f.alpha_deg_precise for f in tail)],

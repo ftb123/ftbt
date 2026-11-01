@@ -8,7 +8,11 @@ from test_extension import ExtensionTester, TelemetryParser, ExtensionProtocol, 
 args=argparse.ArgumentParser()
 args.add_argument('--rep',required=True)
 args.add_argument('--seconds',type=float,default=8.)
+args.add_argument('--position-only',action='store_true',help='Evaluate final hold within +/-0.6 deg; record tilt and settling time without acceptance limits')
+args.add_argument('--hold-seconds',type=float,default=5.,help='Final position hold observation window (at least 1 second)')
 opt=args.parse_args()
+if opt.position_only and (opt.hold_seconds<1 or opt.hold_seconds>opt.seconds):
+    args.error('--hold-seconds must be between 1 and --seconds')
 source_path=repo/'furuta_lqr_ctrl/src/j280_hw_top.v'
 source_sha=hashlib.sha256(source_path.read_bytes()).hexdigest()
 bitstream_path=repo/'furuta_lqr_ctrl/impl/pnr/furuta_lqr_ctrl.fs'
@@ -29,7 +33,7 @@ try:
     synced=False
     while time.monotonic()<deadline:
         f=TelemetryParser.parse_line(t.read_line())
-        if f and f.state==2 and abs(f.theta_deg)<=1 and f.raw_adc>=f.zero_offset-2 and f.pk2>=0 and f.dbg_v is not None and abs(f.dbg_v)<=10:
+        if f and f.state==2 and f.motor_en==1 and abs(f.theta_deg)<=1 and abs(f.raw_adc-f.zero_offset)<=12 and f.pk2>=0 and f.dbg_v is not None and abs(f.dbg_v)<=6:
             synced=True
             print(f'SYNC adc={f.raw_adc} zr={f.zero_offset} pk2={f.pk2} arm_v={f.dbg_v}',flush=True)
             break
@@ -39,9 +43,14 @@ try:
     start=time.time(); limit=time.monotonic()+opt.seconds
     t.send_raw(ExtensionProtocol.pack_traj_target(45.,1024,MODE_POINT_SERVO,feedforward=True))
     last_print=0
+    last_frame=time.monotonic()
     while time.monotonic()<limit:
         f=TelemetryParser.parse_line(t.read_line())
-        if not f: continue
+        if not f:
+            if time.monotonic()-last_frame>.75:
+                reason='telemetry_timeout'; break
+            continue
+        last_frame=time.monotonic()
         frames.append(f)
         elapsed=f.timestamp-start
         if convergence_start is None and f.pulse_cnt>=445:
@@ -55,8 +64,11 @@ try:
         if f.state!=2 or not f.motor_en: reason='balance_lost'; break
         if f.soft_limit: reason='hardware_soft_limit'; break
         if f.pulse_cnt>667 or f.pulse_cnt < -167: reason='outside_[-15,60]_degrees'; break
-        if convergence_start is None and abs(f.theta_deg)>=11: reason='startup_pole_tilt_at_11_degree_capture_limit'; break
-        if convergence_start is not None and abs(f.theta_deg)>=5: reason='convergence_pole_tilt_not_below_5_degrees'; break
+        if opt.position_only:
+            if abs(f.theta_deg)>=15: reason='pole_tilt_at_15_degree_protection_limit'; break
+        else:
+            if convergence_start is None and abs(f.theta_deg)>=11: reason='startup_pole_tilt_at_11_degree_capture_limit'; break
+            if convergence_start is not None and abs(f.theta_deg)>=5: reason='convergence_pole_tilt_not_below_5_degrees'; break
         if len(frames)>1 and elapsed>1 and f.dbg_v is not None and abs(f.dbg_v)>60: reason='arm_speed_above_60_degrees_per_second'; break
 finally:
     t.close()
@@ -85,6 +97,17 @@ metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=t
              theta_rms_deg=math.sqrt(sum(f.theta_deg**2 for f in frames)/len(frames)),
              balance_ratio_pct=100*sum(f.state==2 for f in frames)/len(frames),
              overall_pass=reason=='duration' and settled is not None and settled<=3 and conv_theta_max is not None and conv_theta_max<5)
+if opt.position_only:
+    hold=[f for f in frames if f.timestamp>=frames[-1].timestamp-opt.hold_seconds]
+    hold_errors=[abs(f.alpha_deg_precise-45.) for f in hold]
+    hold_span=hold[-1].timestamp-hold[0].timestamp
+    metrics.update(acceptance=f'Position only: final {opt.hold_seconds:g} seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit',
+                   theta_acceptance='Recorded only; 15 degree protective stop',
+                   final_hold_requested_s=opt.hold_seconds,
+                   final_hold_span_s=hold_span,
+                   final_hold_range_deg=[min(f.alpha_deg_precise for f in hold),max(f.alpha_deg_precise for f in hold)],
+                   final_hold_max_error_deg=max(hold_errors),
+                   overall_pass=reason=='duration' and hold_span>=opt.hold_seconds-.1 and max(hold_errors)<=.6)
 path=repo/'logs'/f'mode1_pos45_primary_{opt.rep}.json'
 path.write_text(json.dumps(metrics,indent=2,ensure_ascii=False),encoding='utf-8')
 print(json.dumps(metrics,indent=2,ensure_ascii=False),flush=True)

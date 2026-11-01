@@ -33,6 +33,7 @@ def load_runs():
                          error=error, passed=passed, reason=meta['stop_reason'], csv=csv_path.name,
                          events=[dict(t=e['elapsed_s'],label='校零冻结' if e['zero_hold_requested'] else '校零恢复') for e in meta.get('diagnostic_events', [])] +
                                 [dict(t=e['elapsed_s'],label=e.get('profile', '线性位置' if e['linear_position_requested'] else '166整形')) for e in meta.get('position_events', [])],
+                         gain_events=[dict(t=e['elapsed_s'],label=e['profile']) for e in meta.get('gain_events', [])],
                          bias_events=[dict(t=e['elapsed_s'],label=f"参考偏置 {e['bias_codes']:+d}码")
                                       for i,e in enumerate(meta.get('bias_events', []))
                                       if i==len(meta['bias_events'])-1 or meta['bias_events'][i+1]['elapsed_s']-e['elapsed_s']>.5],
@@ -65,7 +66,7 @@ function chart(key,color,lo,hi){const c=$(key),dpr=window.devicePixelRatio||1,w=
  if(key==='p'){x.fillStyle='rgba(41,146,95,.09)';x.fillRect(left,Y(45.6),right-left,Y(44.4)-Y(45.6));[[45,'#bd7413'],[44.4,'#6c9d80'],[45.6,'#6c9d80']].forEach(([v,col])=>{x.strokeStyle=col;x.setLineDash(v===45?[7,4]:[2,4]);x.beginPath();x.moveTo(left,Y(v));x.lineTo(right,Y(v));x.stroke()});x.setLineDash([])}
  x.strokeStyle=color;x.lineWidth=1.7;x.beginPath();pts.forEach((p,i)=>i?x.lineTo(X(p.t),Y(p[key])):x.moveTo(X(p.t),Y(p[key])));x.stroke();
  if(key==='th'){x.strokeStyle='#9b5870';x.lineWidth=1;x.setLineDash([3,3]);x.beginPath();pts.forEach((p,i)=>i?x.lineTo(X(p.t),Y(p.raw_tilt)):x.moveTo(X(p.t),Y(p.raw_tilt)));x.stroke();x.setLineDash([])}
- [...(runs[current].events||[]),...(runs[current].bias_events||[])].filter(e=>e.t>=lo&&e.t<=hi).forEach(e=>{x.strokeStyle='#62748d';x.lineWidth=1;x.setLineDash([3,4]);x.beginPath();x.moveTo(X(e.t),top);x.lineTo(X(e.t),bottom);x.stroke();x.setLineDash([]);x.fillStyle='#334e71';x.fillText(e.label,Math.min(X(e.t)+4,w-100),top+12)});
+ [...(runs[current].events||[]),...(runs[current].bias_events||[]),...(runs[current].gain_events||[])].filter(e=>e.t>=lo&&e.t<=hi).forEach(e=>{x.strokeStyle='#62748d';x.lineWidth=1;x.setLineDash([3,4]);x.beginPath();x.moveTo(X(e.t),top);x.lineTo(X(e.t),bottom);x.stroke();x.setLineDash([]);x.fillStyle='#334e71';x.fillText(e.label,Math.min(X(e.t)+4,w-100),top+12)});
  if(hover!==null){x.strokeStyle='#8391a4';x.lineWidth=1;x.beginPath();x.moveTo(X(hover),top);x.lineTo(X(hover),bottom);x.stroke()}
  c.onpointermove=e=>{let t=lo+(e.clientX-c.getBoundingClientRect().left-left)/(right-left)*(hi-lo);let p=all.reduce((a,b)=>Math.abs(b.t-t)<Math.abs(a.t-t)?b:a);hover=p.t;$('hover').textContent=`t=${number(p.t)} s · 转臂=${number(p.p)}° · TH=${p.th}° · ADC角=${number(p.raw_tilt)}° · PWM=${p.pwm} · 零位估计=${p.z} · 保持态=${p.locked?'是':'否'}`;draw()};c.onpointerleave=()=>{hover=null;draw()};
 }

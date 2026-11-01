@@ -1,0 +1,77 @@
+{
+  "rep": "192_stiffness_isolation",
+  "stop_reason": "duration",
+  "sample_count": 501,
+  "elapsed_s": 25.038795948028564,
+  "port": "COM8",
+  "startup_mode": "Mode 0 selected explicitly before swing-up",
+  "origin_before_zero": {
+    "pulse_cnt": 278,
+    "arm_deg_from_swingup_start": 25.02,
+    "raw_adc": 3200,
+    "zero_offset": 3196,
+    "arm_velocity_deg_s": -4
+  },
+  "diagnostic_events": [
+    {
+      "elapsed_s": 14.038926839828491,
+      "zero_hold_requested": true,
+      "ack_elapsed_s": 14.08812665939331
+    }
+  ],
+  "position_events": [
+    {
+      "elapsed_s": 4.039178133010864,
+      "linear_position_requested": true,
+      "profile": "matched_window_zero_TP_gate_mask",
+      "ack_elapsed_s": 4.088365793228149
+    }
+  ],
+  "bias_events": [],
+  "gain_events": [
+    {
+      "elapsed_s": 15.038501739501953,
+      "low_gain_requested": true,
+      "profile": "uniform_x1",
+      "ack_elapsed_s": 15.089002132415771
+    },
+    {
+      "elapsed_s": 20.03814196586609,
+      "low_gain_requested": false,
+      "profile": "uniform_x2",
+      "ack_elapsed_s": 20.088640928268433
+    }
+  ],
+  "position_profiles": {
+    "default": "uniform_x2_original_zero",
+    "test": "matched_window_zero_TP_gate_mask"
+  },
+  "source_sha256": "89ada2bcb54551c292bcb8f8530c1cbec738014f070b4a45028460a7b47a597f",
+  "bitstream_sha256": "e8b0ceb622b50b4e7b16813f10e854ad0eb5a9b0d5c1f8222fe373fd80ce2a2c",
+  "final_deg": 42.3,
+  "max_deg": 45.18,
+  "min_deg": 0.27,
+  "final_error_deg": 2.700000000000003,
+  "last_second_range_deg": [
+    40.68,
+    45.18
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 9,
+  "startup_theta_max_deg": 4,
+  "convergence_start_s": 3.089405059814453,
+  "convergence_theta_max_deg": 9,
+  "convergence_theta_below_5_pass": false,
+  "theta_acceptance": "Recorded only; hardware balance-state and arm-limit protection retained",
+  "theta_rms_deg": 2.5253208724797798,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false,
+  "acceptance": "Position only: final 5 seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit",
+  "final_hold_requested_s": 5.0,
+  "final_hold_span_s": 4.950155019760132,
+  "final_hold_range_deg": [
+    40.32,
+    45.18
+  ],
+  "final_hold_max_error_deg": 4.68
+}

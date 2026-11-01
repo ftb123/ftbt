@@ -21,6 +21,8 @@ args.add_argument('--position-test-profile',default='linear_x1',help='Label for 
 args.add_argument('--bias-at',type=float,help='Begin a Mode 1-only calibration-reference ramp')
 args.add_argument('--bias-codes',type=int,default=8,help='Calibration reference change, limited to +/-12 ADC codes')
 args.add_argument('--bias-return-at',type=float,help='Ramp the calibration reference back to zero')
+args.add_argument('--gain-at',type=float,help='H toggle to uniform x1 position feedback')
+args.add_argument('--gain-return-at',type=float,help='H toggle back to uniform x2 position feedback')
 opt=args.parse_args()
 if opt.zero_hold_at is not None and not (0<opt.zero_hold_at<opt.seconds):
     args.error('--zero-hold-at must be inside the trial')
@@ -43,6 +45,10 @@ if opt.bias_at is not None:
         args.error('Keep zero adaptation frozen throughout the bias comparison')
 elif opt.bias_return_at is not None:
     args.error('--bias-return-at requires --bias-at')
+if opt.gain_at is not None and not(0<opt.gain_at<opt.seconds):
+    args.error('--gain-at must be inside the trial')
+if opt.gain_return_at is not None and (opt.gain_at is None or not(opt.gain_at<opt.gain_return_at<opt.seconds)):
+    args.error('--gain-return-at must follow --gain-at inside the trial')
 source_path=repo/'furuta_lqr_ctrl/src/j280_hw_top.v'
 source_sha=hashlib.sha256(source_path.read_bytes()).hexdigest()
 bitstream_path=repo/'furuta_lqr_ctrl/impl/pnr/furuta_lqr_ctrl.fs'
@@ -59,6 +65,7 @@ bias_events=[]
 bias_current=0
 bias_base_zero=None
 bias_next_tick=0
+gain_events=[]
 if not t.connect(): raise SystemExit(1)
 try:
     # A stopped previous trial can retain Mode 1 in the top-level mode latch.
@@ -145,6 +152,18 @@ try:
                                         expected_zero_offset=bias_base_zero+bias_current))
                 bias_next_tick=elapsed+.064
                 print(f'BIAS reference {bias_current:+d} ADC codes at {elapsed:.3f}s',flush=True)
+        if opt.gain_at is not None and not gain_events and elapsed>=opt.gain_at:
+            t.send_char('H'); gain_events.append(dict(elapsed_s=elapsed,low_gain_requested=True,profile='uniform_x1'))
+            print(f'GAIN uniform x1 requested at {elapsed:.3f}s',flush=True)
+        elif opt.gain_return_at is not None and len(gain_events)==1 and elapsed>=opt.gain_return_at:
+            t.send_char('H'); gain_events.append(dict(elapsed_s=elapsed,low_gain_requested=False,profile='uniform_x2'))
+            print(f'GAIN uniform x2 requested at {elapsed:.3f}s',flush=True)
+        if gain_events and 'ack_elapsed_s' not in gain_events[-1]:
+            event=gain_events[-1]
+            if bool(int(f.dbg_fl or '0',16)&32)==event['low_gain_requested']:
+                event['ack_elapsed_s']=elapsed
+            elif elapsed-event['elapsed_s']>.5:
+                reason='gain_toggle_not_acknowledged'; break
         if convergence_start is None and f.pulse_cnt>=445:
             convergence_start=f.timestamp
             print(f'CONVERGENCE phase begins at {elapsed:.3f}s / {f.alpha_deg_precise:.2f} degrees',flush=True)
@@ -180,6 +199,7 @@ metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=t
              diagnostic_events=diagnostic_events,
              position_events=position_events,
              bias_events=bias_events,
+             gain_events=gain_events,
              position_profiles=dict(default=opt.position_default_profile,test=opt.position_test_profile),
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],

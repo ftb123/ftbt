@@ -1,0 +1,178 @@
+{
+  "selected": "200_friction24_final",
+  "rtl_commit": "577651c029eb50b5c173af0dd98d1e8e897a4bcb",
+  "hashes": {
+    "furuta_lqr_ctrl\\src\\j280_hw_top.v": "e6f2c220c9e0f9095c7a14f4061eb659e0f0d1c278215c3c808bf71c48afcf38",
+    "furuta_lqr_ctrl\\src\\traj_gen.v": "7361582db974e21f1763eb7be98a6b8f2b3055faf00b497b74fddcce28e455fd",
+    "furuta_lqr_ctrl\\impl\\pnr\\furuta_lqr_ctrl.fs": "8012e401fe792b0e66c437fffd1ce76a507e3d8d0b43ebce8d166567259cdd72"
+  },
+  "build": {
+    "fmax_mhz": 52.358,
+    "warnings": 0,
+    "setup_violations": 0,
+    "hold_violations": 0,
+    "dsp": 20
+  },
+  "programming": {
+    "target": "SRAM",
+    "user_code": "0x0000446C",
+    "flash": "Primary166 unchanged"
+  },
+  "configuration": {
+    "phase_lead_steps": 4,
+    "internal_amplitude_q16": 15375,
+    "continuous_friction_pwm": 24,
+    "one_time_startup_envelope": true
+  },
+  "trials": {
+    "baseline": [
+      "196_baseline"
+    ],
+    "envelope_only": [
+      "197_once_envelope"
+    ],
+    "friction24": [
+      "198_friction24",
+      "198_friction24_repeat",
+      "200_friction24_final"
+    ],
+    "friction36": [
+      "199_friction36",
+      "199_friction36_repeat"
+    ]
+  },
+  "final_metrics": {
+    "rep": "200_friction24_final",
+    "analysis_window_s": [
+      7.088937997817993,
+      22.03823733329773
+    ],
+    "full_sine_window_s": [
+      2.089345932006836,
+      22.03823733329773
+    ],
+    "full_sine_rms_error_deg": 4.530591199143773,
+    "full_sine_max_error_deg": 11.593484904207873,
+    "theta_max_entire_capture_deg": 11.0,
+    "samples": 300,
+    "rms_error_deg": 3.485503434306539,
+    "max_error_deg": 8.307536111481488,
+    "mean_error_deg": -1.4331413638933148,
+    "fitted_center_deg": -1.4330405552989773,
+    "center_drift_deg_s": 0.1377801902233129,
+    "fitted_amplitude_deg": 24.451936926039377,
+    "fitted_lag_s": -0.12188882975874588,
+    "fitted_phase_deg": 8.775995742629703,
+    "non_sine_residual_rms_deg": 1.4959356268389106,
+    "theta_max_deg": 11.0,
+    "balance_ratio_pct": 100.0,
+    "stop_reason": "duration",
+    "cycles": [
+      {
+        "cycle": 1,
+        "mean_deg": -5.152736489731611,
+        "amplitude_deg": 20.201441485435737,
+        "lag_s": -0.07650358398099176,
+        "rms_error_deg": 6.757131335363255
+      },
+      {
+        "cycle": 2,
+        "mean_deg": -1.9078994468993913,
+        "amplitude_deg": 24.242258543859563,
+        "lag_s": -0.12691426829106453,
+        "rms_error_deg": 3.694129940407333
+      },
+      {
+        "cycle": 3,
+        "mean_deg": -1.6843347349500843,
+        "amplitude_deg": 24.52124489913344,
+        "lag_s": -0.12098979205427215,
+        "rms_error_deg": 3.509392951315172
+      },
+      {
+        "cycle": 4,
+        "mean_deg": -0.7068856411728179,
+        "amplitude_deg": 23.94406776491974,
+        "lag_s": -0.12137229629716126,
+        "rms_error_deg": 3.237864677273209
+      }
+    ],
+    "reversals": [
+      {
+        "direction": "positive_peak",
+        "reference_time_s": 3.302,
+        "actual_time_s": 3.4877216598346426,
+        "delay_s": 0.1857216598346425,
+        "actual_deg": 17.049168724172922,
+        "bounded_search": false
+      },
+      {
+        "direction": "negative_peak",
+        "reference_time_s": 5.802,
+        "actual_time_s": 5.843874542293498,
+        "delay_s": 0.041874542293498074,
+        "actual_deg": -27.053661442706492,
+        "bounded_search": false
+      },
+      {
+        "direction": "positive_peak",
+        "reference_time_s": 8.302,
+        "actual_time_s": 8.329127183790334,
+        "delay_s": 0.027127183790334186,
+        "actual_deg": 24.352074183245474,
+        "bounded_search": false
+      },
+      {
+        "direction": "negative_peak",
+        "reference_time_s": 10.802,
+        "actual_time_s": 10.85737971320002,
+        "delay_s": 0.05537971320002022,
+        "actual_deg": -26.408663571320492,
+        "bounded_search": false
+      },
+      {
+        "direction": "positive_peak",
+        "reference_time_s": 13.302,
+        "actual_time_s": 13.400857362218167,
+        "delay_s": 0.09885736221816721,
+        "actual_deg": 25.071951861751106,
+        "bounded_search": false
+      },
+      {
+        "direction": "negative_peak",
+        "reference_time_s": 15.802,
+        "actual_time_s": 15.904420228388096,
+        "delay_s": 0.10242022838809639,
+        "actual_deg": -26.529004161962895,
+        "bounded_search": false
+      },
+      {
+        "direction": "positive_peak",
+        "reference_time_s": 18.302,
+        "actual_time_s": 18.395504860804042,
+        "delay_s": 0.09350486080404252,
+        "actual_deg": 25.262576461981155,
+        "bounded_search": false
+      },
+      {
+        "direction": "negative_peak",
+        "reference_time_s": 20.802,
+        "actual_time_s": 20.750288561798087,
+        "delay_s": -0.05171143820191304,
+        "actual_deg": -25.209316657969367,
+        "bounded_search": false
+      }
+    ],
+    "reversal_median_delay_s": 0.07444228700203137,
+    "reversal_median_abs_timing_error_s": 0.07444228700203137,
+    "reversal_max_delay_s": 0.10242022838809639,
+    "timing_note": "Command-clock reference; RTL lead-in 2.052 s; host telemetry at 20 Hz, no fitted phase removal from error"
+  },
+  "limitations": [
+    "Each capture lasts 23 seconds at 20 Hz; no continuous-time or long-duration claim",
+    "Different swing-up origins can imply different absolute mechanical headings",
+    "Startup cycle, center bias, and occasional delayed reversals remain",
+    "Reported pole maximum 11 degrees exceeds the historical 8-degree target; no overall Mode 3 pass asserted"
+  ],
+  "mode1": "Accepted by user; Mode 1 control and serial trim unchanged in this task"
+}

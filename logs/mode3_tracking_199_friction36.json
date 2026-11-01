@@ -1,0 +1,43 @@
+{
+  "rep": "199_friction36",
+  "command_time": 1793536976.4132817,
+  "stop_reason": "duration",
+  "requested_duration_s": 23.0,
+  "lead_in_s": 2.052,
+  "frequency_hz": 0.2,
+  "theoretical_amplitude_deg": 25.0,
+  "internal_amplitude_deg": 13.4416,
+  "internal_phase_steps": 4,
+  "origin_before_zero": {
+    "timestamp": 1793536976.402879,
+    "state": 2,
+    "motor_en": 1,
+    "calib_done": 1,
+    "soft_limit": 0,
+    "key_mask": "1111",
+    "raw_adc": 3196,
+    "zero_offset": 3196,
+    "theta_deg": 0,
+    "alpha_deg": 66,
+    "alpha_deg_precise": 66.33,
+    "pulse_cnt": 737,
+    "pwm_duty": -109,
+    "pk1": -23,
+    "pk2": -41,
+    "pk3": 0,
+    "pk4": 0,
+    "dbg_fl": "00",
+    "dbg_dz": 0,
+    "dbg_tp": 0,
+    "dbg_v": 0
+  },
+  "hashes": {
+    "furuta_lqr_ctrl\\src\\j280_hw_top.v": "b3b55ee0157424d1f6ee25534163d6d20c484cceba3a4a3a98c4ecfedab113dd",
+    "furuta_lqr_ctrl\\src\\traj_gen.v": "7361582db974e21f1763eb7be98a6b8f2b3055faf00b497b74fddcce28e455fd",
+    "furuta_lqr_ctrl\\impl\\pnr\\furuta_lqr_ctrl.fs": "e314a3243b7ef7941d800f5f80cf80b974b07e480df941a9c36ebc26be9a304b"
+  },
+  "sample_count": 461,
+  "elapsed_s": 23.038970232009888,
+  "balance_ratio_pct": 100.0,
+  "theta_max_deg": 10
+}

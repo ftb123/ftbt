@@ -1,0 +1,127 @@
+{
+  "rep": "198_friction24_repeat",
+  "analysis_window_s": [
+    7.089395761489868,
+    22.039136171340942
+  ],
+  "full_sine_window_s": [
+    2.0893630981445312,
+    22.039136171340942
+  ],
+  "full_sine_rms_error_deg": 5.3879968919976475,
+  "full_sine_max_error_deg": 17.956432609546493,
+  "theta_max_entire_capture_deg": 11.0,
+  "samples": 300,
+  "rms_error_deg": 3.384945589006249,
+  "max_error_deg": 8.766385385617717,
+  "mean_error_deg": -2.4323572801277553,
+  "fitted_center_deg": -2.4322963940037505,
+  "center_drift_deg_s": -0.07035833116858248,
+  "fitted_amplitude_deg": 23.998634159101794,
+  "fitted_lag_s": -0.07015576244125384,
+  "fitted_phase_deg": 5.0512148957702765,
+  "non_sine_residual_rms_deg": 1.6563770962894142,
+  "theta_max_deg": 11.0,
+  "balance_ratio_pct": 100.0,
+  "stop_reason": "duration",
+  "cycles": [
+    {
+      "cycle": 1,
+      "mean_deg": -7.487653719881625,
+      "amplitude_deg": 19.08371677176812,
+      "lag_s": -0.033952645059563635,
+      "rms_error_deg": 9.041486167168904
+    },
+    {
+      "cycle": 2,
+      "mean_deg": -1.6634669665294095,
+      "amplitude_deg": 24.43993660529158,
+      "lag_s": -0.023410014505891114,
+      "rms_error_deg": 2.2753358001469697
+    },
+    {
+      "cycle": 3,
+      "mean_deg": -3.109567251757793,
+      "amplitude_deg": 23.68564954863319,
+      "lag_s": -0.10370002136671,
+      "rms_error_deg": 4.136370972218179
+    },
+    {
+      "cycle": 4,
+      "mean_deg": -2.5238927118653205,
+      "amplitude_deg": 24.271114899995855,
+      "lag_s": -0.0833387954458078,
+      "rms_error_deg": 3.4766150345356013
+    }
+  ],
+  "reversals": [
+    {
+      "direction": "positive_peak",
+      "reference_time_s": 3.302,
+      "actual_time_s": 3.631710124598361,
+      "delay_s": 0.3297101245983609,
+      "actual_deg": 13.302447877793913,
+      "bounded_search": false
+    },
+    {
+      "direction": "negative_peak",
+      "reference_time_s": 5.802,
+      "actual_time_s": 5.891921285011069,
+      "delay_s": 0.08992128501106933,
+      "actual_deg": -28.51754164806939,
+      "bounded_search": false
+    },
+    {
+      "direction": "positive_peak",
+      "reference_time_s": 8.302,
+      "actual_time_s": 8.599888024478082,
+      "delay_s": 0.29788802447808216,
+      "actual_deg": 24.4593202535297,
+      "bounded_search": false
+    },
+    {
+      "direction": "negative_peak",
+      "reference_time_s": 10.802,
+      "actual_time_s": 10.980936235303592,
+      "delay_s": 0.17893623530359193,
+      "actual_deg": -26.39917174433674,
+      "bounded_search": false
+    },
+    {
+      "direction": "positive_peak",
+      "reference_time_s": 13.302,
+      "actual_time_s": 13.372669974317366,
+      "delay_s": 0.07066997431736688,
+      "actual_deg": 22.42789136231951,
+      "bounded_search": false
+    },
+    {
+      "direction": "negative_peak",
+      "reference_time_s": 15.802,
+      "actual_time_s": 15.89164578678175,
+      "delay_s": 0.08964578678174995,
+      "actual_deg": -27.446284962259462,
+      "bounded_search": false
+    },
+    {
+      "direction": "positive_peak",
+      "reference_time_s": 18.302,
+      "actual_time_s": 18.340376462362848,
+      "delay_s": 0.038376462362847974,
+      "actual_deg": 22.906996329751504,
+      "bounded_search": false
+    },
+    {
+      "direction": "negative_peak",
+      "reference_time_s": 20.802,
+      "actual_time_s": 21.037916635484983,
+      "delay_s": 0.23591663548498332,
+      "actual_deg": -27.223211019552295,
+      "bounded_search": false
+    }
+  ],
+  "reversal_median_delay_s": 0.13429101104267094,
+  "reversal_median_abs_timing_error_s": 0.13429101104267094,
+  "reversal_max_delay_s": 0.29788802447808216,
+  "timing_note": "Command-clock reference; RTL lead-in 2.052 s; host telemetry at 20 Hz, no fitted phase removal from error"
+}

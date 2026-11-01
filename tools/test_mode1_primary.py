@@ -6,11 +6,18 @@ sys.path.insert(0,str(repo/'tools'))
 from test_extension import ExtensionTester, TelemetryParser, ExtensionProtocol, MODE_POINT_SERVO, MODE_SELF_BALANCE, save_csv_log
 
 args=argparse.ArgumentParser()
+args.add_argument('--port',default=None,help='Serial port; auto-detect when omitted')
 args.add_argument('--rep',required=True)
 args.add_argument('--seconds',type=float,default=8.)
 args.add_argument('--position-only',action='store_true',help='Evaluate final hold within +/-0.6 deg; record tilt and settling time without acceptance limits')
 args.add_argument('--hold-seconds',type=float,default=5.,help='Final position hold observation window (at least 1 second)')
+args.add_argument('--zero-hold-at',type=float,help='Diagnostic F toggle time; requires the diagnostic bitstream')
+args.add_argument('--zero-resume-at',type=float,help='Second diagnostic F toggle time')
 opt=args.parse_args()
+if opt.zero_hold_at is not None and not (0<opt.zero_hold_at<opt.seconds):
+    args.error('--zero-hold-at must be inside the trial')
+if opt.zero_resume_at is not None and (opt.zero_hold_at is None or not(opt.zero_hold_at<opt.zero_resume_at<opt.seconds)):
+    args.error('--zero-resume-at must follow --zero-hold-at inside the trial')
 if opt.position_only and (opt.hold_seconds<1 or opt.hold_seconds>opt.seconds):
     args.error('--hold-seconds must be between 1 and --seconds')
 source_path=repo/'furuta_lqr_ctrl/src/j280_hw_top.v'
@@ -18,11 +25,12 @@ source_sha=hashlib.sha256(source_path.read_bytes()).hexdigest()
 bitstream_path=repo/'furuta_lqr_ctrl/impl/pnr/furuta_lqr_ctrl.fs'
 bitstream_sha=hashlib.sha256(bitstream_path.read_bytes()).hexdigest()
 print(f'PRIMARY TRIAL {opt.rep}: source_sha256={source_sha}, bitstream_sha256={bitstream_sha}',flush=True)
-t=ExtensionTester(port='COM9')
+t=ExtensionTester(port=opt.port)
 frames=[]
 reason='duration'
 start=None
 convergence_start=None
+diagnostic_events=[]
 if not t.connect(): raise SystemExit(1)
 try:
     # A stopped previous trial can retain Mode 1 in the top-level mode latch.
@@ -62,6 +70,20 @@ try:
         last_frame=time.monotonic()
         frames.append(f)
         elapsed=f.timestamp-start
+        if opt.zero_hold_at is not None and not diagnostic_events and elapsed>=opt.zero_hold_at:
+            t.send_char('F'); diagnostic_events.append(dict(elapsed_s=elapsed,zero_hold_requested=True))
+            print(f'PHASE zero hold requested at {elapsed:.3f}s',flush=True)
+        elif opt.zero_resume_at is not None and len(diagnostic_events)==1 and elapsed>=opt.zero_resume_at:
+            t.send_char('F'); diagnostic_events.append(dict(elapsed_s=elapsed,zero_hold_requested=False))
+            print(f'PHASE zero resume requested at {elapsed:.3f}s',flush=True)
+        if diagnostic_events:
+            event=diagnostic_events[-1]
+            if 'ack_elapsed_s' not in event:
+                reported_hold=bool(int(f.dbg_fl or '0',16)&128)
+                if reported_hold==event['zero_hold_requested']:
+                    event['ack_elapsed_s']=elapsed
+                elif elapsed-event['elapsed_s']>.5:
+                    reason='diagnostic_toggle_not_acknowledged'; break
         if convergence_start is None and f.pulse_cnt>=445:
             convergence_start=f.timestamp
             print(f'CONVERGENCE phase begins at {elapsed:.3f}s / {f.alpha_deg_precise:.2f} degrees',flush=True)
@@ -91,8 +113,10 @@ conv_frames=[f for f in frames if convergence_start is not None and f.timestamp>
 startup_frames=[f for f in frames if convergence_start is None or f.timestamp<convergence_start]
 conv_theta_max=max((abs(f.theta_deg) for f in conv_frames),default=None)
 metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=ts[-1],
+             port=t.port,
              startup_mode='Mode 0 selected explicitly before swing-up',
              origin_before_zero=origin_before_zero,
+             diagnostic_events=diagnostic_events,
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],
              last_second_range_deg=[min(f.alpha_deg_precise for f in tail),max(f.alpha_deg_precise for f in tail)],

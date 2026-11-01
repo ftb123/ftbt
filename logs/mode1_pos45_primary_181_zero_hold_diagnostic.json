@@ -1,0 +1,55 @@
+{
+  "rep": "181_zero_hold_diagnostic",
+  "stop_reason": "duration",
+  "sample_count": 360,
+  "elapsed_s": 17.98726773262024,
+  "port": "COM8",
+  "startup_mode": "Mode 0 selected explicitly before swing-up",
+  "origin_before_zero": {
+    "pulse_cnt": 311,
+    "arm_deg_from_swingup_start": 27.99,
+    "raw_adc": 3200,
+    "zero_offset": 3196,
+    "arm_velocity_deg_s": 1
+  },
+  "diagnostic_events": [
+    {
+      "elapsed_s": 6.037249326705933,
+      "zero_hold_requested": true,
+      "ack_elapsed_s": 6.088180065155029
+    },
+    {
+      "elapsed_s": 12.037569284439087,
+      "zero_hold_requested": false,
+      "ack_elapsed_s": 12.087559223175049
+    }
+  ],
+  "source_sha256": "62ae710f152cdb7450f879e2aa9d6e45e2d351b7f6bf361981d8e8fee4570311",
+  "bitstream_sha256": "5af5fccf17f330b70a6f219140610b3e38cd0f890822469de4b69b77d53d2101",
+  "final_deg": 44.37,
+  "max_deg": 46.26,
+  "min_deg": -0.27,
+  "final_error_deg": 0.6300000000000026,
+  "last_second_range_deg": [
+    41.04,
+    46.08
+  ],
+  "settling_time_within_0_6_deg_s": null,
+  "theta_max_deg": 8,
+  "startup_theta_max_deg": 4,
+  "convergence_start_s": 3.537982702255249,
+  "convergence_theta_max_deg": 8,
+  "convergence_theta_below_5_pass": false,
+  "theta_acceptance": "Recorded only; hardware balance-state and arm-limit protection retained",
+  "theta_rms_deg": 2.8151376520518494,
+  "balance_ratio_pct": 100.0,
+  "overall_pass": false,
+  "acceptance": "Position only: final 5 seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit",
+  "final_hold_requested_s": 5.0,
+  "final_hold_span_s": 4.949506521224976,
+  "final_hold_range_deg": [
+    41.04,
+    46.26
+  ],
+  "final_hold_max_error_deg": 3.960000000000001
+}

@@ -24,6 +24,14 @@ def load_runs():
                        state=int(r['state']), locked=bool(int(r.get('dbg_fl') or '0',16)&2),
                        raw_tilt=((int(r['raw_adc'])-int(r['zero_offset'])+2048)%4096-2048)*360/4096)
                   for r in rows]
+        reference=meta.get('internal_reference_deg',45.)
+        reference_updates=iter(meta.get('trim_status_events', []))
+        update=next(reference_updates,None)
+        for point in points:
+            while update is not None and update['elapsed_s']<=point['t']:
+                reference=update['target_pulses']*.09
+                update=next(reference_updates,None)
+            point['ref']=reference
         tail = [p for p in points if p['t'] >= points[-1]['t']-2]
         low, high = min(p['p'] for p in tail), max(p['p'] for p in tail)
         error = max(abs(low-45), abs(high-45))
@@ -35,6 +43,7 @@ def load_runs():
                          events=[dict(t=e['elapsed_s'],label='校零冻结' if e['zero_hold_requested'] else '校零恢复') for e in meta.get('diagnostic_events', [])] +
                                 [dict(t=e['elapsed_s'],label=e.get('profile', '线性位置' if e['linear_position_requested'] else '166整形')) for e in meta.get('position_events', [])],
                          gain_events=[dict(t=e['elapsed_s'],label=e['profile']) for e in meta.get('gain_events', [])],
+                         trim_events=[dict(t=e['elapsed_s'],label=f"目标微调 {e['pulses']:+d}脉冲") for e in meta.get('trim_events', [])],
                          bias_events=[dict(t=e['elapsed_s'],label=f"参考偏置 {e['bias_codes']:+d}码")
                                       for i,e in enumerate(meta.get('bias_events', []))
                                       if i==len(meta['bias_events'])-1 or meta['bias_events'][i+1]['elapsed_s']-e['elapsed_s']>.5],
@@ -60,20 +69,20 @@ runs.forEach((r,i)=>{let o=new Option(r.name,i);$('run').add(o);let tr=document.
  [r.name,number(r.duration),number(r.low)+' ～ '+number(r.high),number(r.error),r.passed?'采样通过':'未通过',r.reason].forEach((v,k)=>{let td=document.createElement('td');td.textContent=v;if(k===4)td.className=r.passed?'ok':'fail';tr.append(td)});tr.onclick=()=>choose(i);$('rows').append(tr)});
 function choose(i){current=Number(i);hover=null;$('run').value=current;$('lo').value=0;$('hi').value=runs[current].duration.toFixed(2);render()}
 function chart(key,color,lo,hi){const c=$(key),dpr=window.devicePixelRatio||1,w=c.clientWidth,h=230;c.width=w*dpr;c.height=h*dpr;let x=c.getContext('2d');x.scale(dpr,dpr);x.font='12px sans-serif';
- let all=runs[current].points,pts=all.filter(p=>p.t>=lo&&p.t<=hi);if(!pts.length)return;let values=pts.map(p=>p[key]);if(key==='th')values.push(...pts.map(p=>p.raw_tilt));if(key==='p')values.push(44.4,45.6,runs[current].reference);let ymin=Math.min(...values),ymax=Math.max(...values),pad=Math.max((ymax-ymin)*.12,key==='p'?.15:key==='z'?1:2);ymin-=pad;ymax+=pad;
+ let all=runs[current].points,pts=all.filter(p=>p.t>=lo&&p.t<=hi);if(!pts.length)return;let values=pts.map(p=>p[key]);if(key==='th')values.push(...pts.map(p=>p.raw_tilt));if(key==='p')values.push(44.4,45.6,...pts.map(p=>p.ref));let ymin=Math.min(...values),ymax=Math.max(...values),pad=Math.max((ymax-ymin)*.12,key==='p'?.15:key==='z'?1:2);ymin-=pad;ymax+=pad;
  const left=50,right=w-12,top=12,bottom=h-30,X=t=>left+(t-lo)/(hi-lo)*(right-left),Y=v=>bottom-(v-ymin)/(ymax-ymin)*(bottom-top);
  x.fillStyle='rgba(70,120,210,.12)';pts.filter(p=>p.locked).forEach(p=>{let a=Math.max(lo,p.t-.025),b=Math.min(hi,p.t+.025);x.fillRect(X(a),top,Math.max(1,X(b)-X(a)),bottom-top)});
  x.strokeStyle='#e3e9f1';x.fillStyle='#66758b';for(let k=0;k<=4;k++){let v=ymin+(ymax-ymin)*k/4,y=Y(v);x.beginPath();x.moveTo(left,y);x.lineTo(right,y);x.stroke();x.fillText(v.toFixed(key==='p'||key==='th'?1:0),3,y+4);let t=lo+(hi-lo)*k/4;x.fillText(t.toFixed(1)+'s',X(t)-12,h-6)}
  if(key==='p'){x.fillStyle='rgba(41,146,95,.09)';x.fillRect(left,Y(45.6),right-left,Y(44.4)-Y(45.6));[[45,'#bd7413'],[44.4,'#6c9d80'],[45.6,'#6c9d80']].forEach(([v,col])=>{x.strokeStyle=col;x.setLineDash(v===45?[7,4]:[2,4]);x.beginPath();x.moveTo(left,Y(v));x.lineTo(right,Y(v));x.stroke()});x.setLineDash([])}
  x.strokeStyle=color;x.lineWidth=1.7;x.beginPath();pts.forEach((p,i)=>i?x.lineTo(X(p.t),Y(p[key])):x.moveTo(X(p.t),Y(p[key])));x.stroke();
- if(key==='p'&&runs[current].reference!==45){x.strokeStyle='#a0539b';x.setLineDash([5,4]);x.beginPath();x.moveTo(left,Y(runs[current].reference));x.lineTo(right,Y(runs[current].reference));x.stroke();x.setLineDash([]);x.fillStyle='#a0539b';x.fillText('内部参考 '+runs[current].reference+'°',left+5,Y(runs[current].reference)-4)}
+ if(key==='p'&&pts.some(p=>p.ref!==45)){x.strokeStyle='#a0539b';x.setLineDash([5,4]);x.beginPath();pts.forEach((p,i)=>i?x.lineTo(X(p.t),Y(p.ref)):x.moveTo(X(p.t),Y(p.ref)));x.stroke();x.setLineDash([]);x.fillStyle='#a0539b';x.fillText('内部参考',left+5,Y(pts[0].ref)-4)}
  if(key==='th'){x.strokeStyle='#9b5870';x.lineWidth=1;x.setLineDash([3,3]);x.beginPath();pts.forEach((p,i)=>i?x.lineTo(X(p.t),Y(p.raw_tilt)):x.moveTo(X(p.t),Y(p.raw_tilt)));x.stroke();x.setLineDash([])}
- [...(runs[current].events||[]),...(runs[current].bias_events||[]),...(runs[current].gain_events||[])].filter(e=>e.t>=lo&&e.t<=hi).forEach(e=>{x.strokeStyle='#62748d';x.lineWidth=1;x.setLineDash([3,4]);x.beginPath();x.moveTo(X(e.t),top);x.lineTo(X(e.t),bottom);x.stroke();x.setLineDash([]);x.fillStyle='#334e71';x.fillText(e.label,Math.min(X(e.t)+4,w-100),top+12)});
+ [...(runs[current].events||[]),...(runs[current].bias_events||[]),...(runs[current].gain_events||[]),...(runs[current].trim_events||[])].filter(e=>e.t>=lo&&e.t<=hi).forEach(e=>{x.strokeStyle='#62748d';x.lineWidth=1;x.setLineDash([3,4]);x.beginPath();x.moveTo(X(e.t),top);x.lineTo(X(e.t),bottom);x.stroke();x.setLineDash([]);x.fillStyle='#334e71';x.fillText(e.label,Math.min(X(e.t)+4,w-100),top+12)});
  if(hover!==null){x.strokeStyle='#8391a4';x.lineWidth=1;x.beginPath();x.moveTo(X(hover),top);x.lineTo(X(hover),bottom);x.stroke()}
  c.onpointermove=e=>{let t=lo+(e.clientX-c.getBoundingClientRect().left-left)/(right-left)*(hi-lo);let p=all.reduce((a,b)=>Math.abs(b.t-t)<Math.abs(a.t-t)?b:a);hover=p.t;$('hover').textContent=`t=${number(p.t)} s · 转臂=${number(p.p)}° · TH=${p.th}° · ADC角=${number(p.raw_tilt)}° · PWM=${p.pwm} · 零位估计=${p.z} · 保持态=${p.locked?'是':'否'}`;draw()};c.onpointerleave=()=>{hover=null;draw()};
 }
 function draw(){let lo=Number($('lo').value),hi=Number($('hi').value);if(!Number.isFinite(lo)||!Number.isFinite(hi)||hi<=lo)return;[['p','#2463be'],['th','#c28019'],['pwm','#8562b0'],['z','#248774']].forEach(([k,c])=>chart(k,c,lo,hi))}
-function render(){let r=runs[current];$('summary').textContent=`${r.name} · 内部参考${r.reference}° / 实际验收45° · ${number(r.duration)}秒 · 末2秒 ${number(r.low)}°～${number(r.high)}° · 最大误差 ${number(r.error)}°`;$('csv').href=r.csv;$('csv').download=r.csv;$('hash').textContent=`清零前位移（相对起摆初始位置）：${r.origin===null?'未记录':number(r.origin)+'°'} ｜ 源码SHA-256：${r.source} ｜ 位流SHA-256：${r.bitstream}`;document.querySelectorAll('tr[data-index]').forEach(tr=>tr.classList.toggle('selected',Number(tr.dataset.index)===current));draw()}
+function render(){let r=runs[current];$('summary').textContent=`${r.name} · 初始内部参考${r.reference}° / 实际验收45° · ${number(r.duration)}秒 · 末2秒 ${number(r.low)}°～${number(r.high)}° · 最大误差 ${number(r.error)}°`;$('csv').href=r.csv;$('csv').download=r.csv;$('hash').textContent=`清零前位移（相对起摆初始位置）：${r.origin===null?'未记录':number(r.origin)+'°'} ｜ 源码SHA-256：${r.source} ｜ 位流SHA-256：${r.bitstream}`;document.querySelectorAll('tr[data-index]').forEach(tr=>tr.classList.toggle('selected',Number(tr.dataset.index)===current));draw()}
 $('run').onchange=e=>choose(e.target.value);$('lo').oninput=draw;$('hi').oninput=draw;$('full').onclick=()=>choose(current);$('tail').onclick=()=>{$('lo').value=Math.max(0,runs[current].duration-2).toFixed(2);$('hi').value=runs[current].duration.toFixed(2);draw()};window.onresize=draw;
 if(runs.length)choose(current);else $('summary').textContent='暂无有效试验数据。';
 </script></html>'''

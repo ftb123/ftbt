@@ -5,6 +5,7 @@ repo=Path(r'C:\Users\28399\Desktop\Gowin\Gowin')
 sys.path.insert(0,str(repo/'tools'))
 from test_extension import ExtensionTester, TelemetryParser, ExtensionProtocol, MODE_POINT_SERVO, MODE_SELF_BALANCE, save_csv_log
 from calib_zero_bias import pack_cal_bias
+from mode1_trim import pack_trim, parse_trim_status, wait_applied
 
 args=argparse.ArgumentParser()
 args.add_argument('--port',default=None,help='Serial port; auto-detect when omitted')
@@ -24,6 +25,10 @@ args.add_argument('--bias-codes',type=int,default=8,help='Calibration reference 
 args.add_argument('--bias-return-at',type=float,help='Ramp the calibration reference back to zero')
 args.add_argument('--gain-at',type=float,help='H toggle to uniform x1 position feedback')
 args.add_argument('--gain-return-at',type=float,help='H toggle back to uniform x2 position feedback')
+args.add_argument('--trim-initial',type=int,help='Set/read back the initial Mode 1 trim before starting the trajectory')
+args.add_argument('--trim-at',type=float,help='Time for an absolute target-trim change')
+args.add_argument('--trim-pulses',type=int,help='Absolute trim at --trim-at, in encoder pulses')
+args.add_argument('--trim-return-at',type=float,help='Restore --trim-initial during the trial')
 opt=args.parse_args()
 if opt.zero_hold_at is not None and not (0<opt.zero_hold_at<opt.seconds):
     args.error('--zero-hold-at must be inside the trial')
@@ -50,6 +55,12 @@ if opt.gain_at is not None and not(0<opt.gain_at<opt.seconds):
     args.error('--gain-at must be inside the trial')
 if opt.gain_return_at is not None and (opt.gain_at is None or not(opt.gain_at<opt.gain_return_at<opt.seconds)):
     args.error('--gain-return-at must follow --gain-at inside the trial')
+if any(v is not None and not -50<=v<=50 for v in [opt.trim_initial,opt.trim_pulses]):
+    args.error('Target trim must be within -50..50 pulses')
+if opt.trim_at is not None and (opt.trim_initial is None or opt.trim_pulses is None or not 0<opt.trim_at<opt.seconds):
+    args.error('--trim-at needs --trim-initial, --trim-pulses and a time inside the trial')
+if opt.trim_return_at is not None and (opt.trim_at is None or not opt.trim_at<opt.trim_return_at<opt.seconds):
+    args.error('--trim-return-at must follow --trim-at inside the trial')
 source_path=repo/'furuta_lqr_ctrl/src/j280_hw_top.v'
 source_sha=hashlib.sha256(source_path.read_bytes()).hexdigest()
 bitstream_path=repo/'furuta_lqr_ctrl/impl/pnr/furuta_lqr_ctrl.fs'
@@ -67,6 +78,10 @@ bias_current=0
 bias_base_zero=None
 bias_next_tick=0
 gain_events=[]
+trim_events=[]
+trim_status_events=[]
+trim_initial_status=None
+trim_next_query=0
 if not t.connect(): raise SystemExit(1)
 try:
     # A stopped previous trial can retain Mode 1 in the top-level mode latch.
@@ -79,6 +94,10 @@ try:
     # Confirm valid balance telemetry; never continue after a startup timeout.
     f=TelemetryParser.parse_line(t.read_line())
     if not f or f.state!=2: raise RuntimeError('Balance not confirmed')
+    if opt.trim_initial is not None:
+        t.send_raw(pack_trim(opt.trim_initial))
+        trim_initial_status=wait_applied(t.ser,opt.trim_initial)
+        print(f'INITIAL TRIM {trim_initial_status}',flush=True)
     deadline=time.monotonic()+6.0
     synced=False
     while time.monotonic()<deadline:
@@ -98,7 +117,19 @@ try:
     last_print=0
     last_frame=time.monotonic()
     while time.monotonic()<limit:
-        f=TelemetryParser.parse_line(t.read_line())
+        line=t.read_line()
+        trim_status=parse_trim_status(line or '')
+        if trim_status is not None:
+            elapsed=time.time()-start
+            trim_status_events.append(dict(elapsed_s=elapsed,requested=trim_status.requested,
+                                           applied=trim_status.applied,target_pulses=trim_status.target))
+            print(f'TRIM {trim_status} at {elapsed:.3f}s',flush=True)
+            if trim_events and 'ack_elapsed_s' not in trim_events[-1]:
+                event=trim_events[-1]
+                if trim_status.requested==trim_status.applied==event['pulses'] and trim_status.target==500+event['pulses']:
+                    event['ack_elapsed_s']=elapsed
+            continue
+        f=TelemetryParser.parse_line(line)
         if not f:
             if time.monotonic()-last_frame>.75:
                 reason='telemetry_timeout'; break
@@ -165,6 +196,17 @@ try:
                 event['ack_elapsed_s']=elapsed
             elif elapsed-event['elapsed_s']>.5:
                 reason='gain_toggle_not_acknowledged'; break
+        if opt.trim_at is not None and not trim_events and elapsed>=opt.trim_at:
+            t.send_raw(pack_trim(opt.trim_pulses))
+            trim_events.append(dict(elapsed_s=elapsed,pulses=opt.trim_pulses))
+        elif opt.trim_return_at is not None and len(trim_events)==1 and elapsed>=opt.trim_return_at:
+            t.send_raw(pack_trim(opt.trim_initial))
+            trim_events.append(dict(elapsed_s=elapsed,pulses=opt.trim_initial))
+        if trim_events and 'ack_elapsed_s' not in trim_events[-1]:
+            if elapsed-trim_events[-1]['elapsed_s']>4:
+                reason='trim_not_applied'; break
+            if elapsed>=trim_next_query:
+                t.send_char('U'); trim_next_query=elapsed+.15
         if convergence_start is None and f.pulse_cnt>=445:
             convergence_start=f.timestamp
             print(f'CONVERGENCE phase begins at {elapsed:.3f}s / {f.alpha_deg_precise:.2f} degrees',flush=True)
@@ -194,7 +236,8 @@ conv_frames=[f for f in frames if convergence_start is not None and f.timestamp>
 startup_frames=[f for f in frames if convergence_start is None or f.timestamp<convergence_start]
 conv_theta_max=max((abs(f.theta_deg) for f in conv_frames),default=None)
 metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=ts[-1],
-             internal_reference_deg=opt.command_deg,evaluation_target_deg=45.,
+             internal_reference_deg=45.+.09*opt.trim_initial if opt.trim_initial is not None else opt.command_deg,
+             commanded_nominal_deg=opt.command_deg,evaluation_target_deg=45.,
              port=t.port,
              startup_mode='Mode 0 selected explicitly before swing-up',
              origin_before_zero=origin_before_zero,
@@ -202,6 +245,8 @@ metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=t
              position_events=position_events,
              bias_events=bias_events,
              gain_events=gain_events,
+             trim_initial_pulses=opt.trim_initial,trim_events=trim_events,trim_status_events=trim_status_events,
+             trim_communication_pass=None if not trim_events else all('ack_elapsed_s' in e for e in trim_events),
              position_profiles=dict(default=opt.position_default_profile,test=opt.position_test_profile),
              source_sha256=source_sha,bitstream_sha256=bitstream_sha,
              final_deg=pos[-1],max_deg=max(pos),min_deg=min(pos),final_error_deg=err[-1],

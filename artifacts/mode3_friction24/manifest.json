@@ -14,9 +14,20 @@
     "dsp": 20
   },
   "programming": {
-    "target": "SRAM",
+    "target": "External SPI Flash",
     "user_code": "0x0000446C",
-    "flash": "Primary166 unchanged"
+    "flash": "200_friction24_final programmed and independently verified 2026-11-01",
+    "erase_program_operation": 8,
+    "verify_operation": 11,
+    "verify_result": "SPI verify success!",
+    "reload_operation": 1,
+    "reload_user_code": "0x0000446C",
+    "stopped_telemetry_frames": 5,
+    "cold_power_cycle_verified": false,
+    "verification_log": "logs/mode3_friction24_flash_verify_20261101.log",
+    "reload_log": "logs/mode3_friction24_flash_reload_20261101.log",
+    "user_code_log": "logs/mode3_friction24_flash_usercode_20261101.log",
+    "telemetry_log": "logs/mode3_friction24_flash_stopped_20261101.json"
   },
   "configuration": {
     "phase_lead_steps": 4,

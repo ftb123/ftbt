@@ -10,6 +10,7 @@ args=argparse.ArgumentParser()
 args.add_argument('--port',default=None,help='Serial port; auto-detect when omitted')
 args.add_argument('--rep',required=True)
 args.add_argument('--seconds',type=float,default=8.)
+args.add_argument('--command-deg',type=float,default=45.,help='Internal reference sent to FPGA; must match the built RTL target. Position evaluation remains +45 degrees.')
 args.add_argument('--position-only',action='store_true',help='Evaluate final hold within +/-0.6 deg; record tilt and settling time without acceptance limits')
 args.add_argument('--hold-seconds',type=float,default=5.,help='Final position hold observation window (at least 1 second)')
 args.add_argument('--zero-hold-at',type=float,help='Diagnostic F toggle time; requires the diagnostic bitstream')
@@ -93,7 +94,7 @@ try:
     t.send_char('Z'); time.sleep(.01)
     t.ser.reset_input_buffer()
     start=time.time(); limit=time.monotonic()+opt.seconds
-    t.send_raw(ExtensionProtocol.pack_traj_target(45.,1024,MODE_POINT_SERVO,feedforward=True))
+    t.send_raw(ExtensionProtocol.pack_traj_target(opt.command_deg,1024,MODE_POINT_SERVO,feedforward=True))
     last_print=0
     last_frame=time.monotonic()
     while time.monotonic()<limit:
@@ -193,6 +194,7 @@ conv_frames=[f for f in frames if convergence_start is not None and f.timestamp>
 startup_frames=[f for f in frames if convergence_start is None or f.timestamp<convergence_start]
 conv_theta_max=max((abs(f.theta_deg) for f in conv_frames),default=None)
 metrics=dict(rep=opt.rep,stop_reason=reason,sample_count=len(frames),elapsed_s=ts[-1],
+             internal_reference_deg=opt.command_deg,evaluation_target_deg=45.,
              port=t.port,
              startup_mode='Mode 0 selected explicitly before swing-up',
              origin_before_zero=origin_before_zero,
@@ -218,10 +220,13 @@ if opt.position_only:
     hold=[f for f in frames if f.timestamp>=frames[-1].timestamp-opt.hold_seconds]
     hold_errors=[abs(f.alpha_deg_precise-45.) for f in hold]
     hold_span=hold[-1].timestamp-hold[0].timestamp
+    hold_mean=sum(f.alpha_deg_precise for f in hold)/len(hold)
     metrics.update(acceptance=f'Position only: final {opt.hold_seconds:g} seconds: all telemetry samples within +/-0.6 degrees; no settling-time or tilt acceptance limit',
                    theta_acceptance='Recorded only; hardware balance-state and arm-limit protection retained',
                    final_hold_requested_s=opt.hold_seconds,
                    final_hold_span_s=hold_span,
+                   final_hold_mean_deg=hold_mean,
+                   final_hold_std_deg=math.sqrt(sum((f.alpha_deg_precise-hold_mean)**2 for f in hold)/len(hold)),
                    final_hold_range_deg=[min(f.alpha_deg_precise for f in hold),max(f.alpha_deg_precise for f in hold)],
                    final_hold_max_error_deg=max(hold_errors),
                    overall_pass=reason=='duration' and hold_span>=opt.hold_seconds-.1 and max(hold_errors)<=.6)

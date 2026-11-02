@@ -71,6 +71,33 @@ class Mode2ProtocolTests(unittest.TestCase):
         self.assertEqual(self.hub.traj_state["source"], "board")
         self.assertEqual(self.sink.packets, [])
 
+    def test_mode1_selection_does_not_depend_on_angle_payload(self):
+        for angle in (0, 45, 120, 45 * 4000 / 1040):
+            self.assertTrue(self.hub.send_traj_0x04(angle, 1024, 1)[0])
+            q16, duration, mode, flags = decode_target(self.sink.packets[-2])
+            self.assertEqual((mode, q16), (1, 137258))
+        self.readback(mode=1, target_q16=35721, effective_target_q16=35721,
+                      trim_set=0, trim_applied=0)
+        self.assertEqual(self.hub.traj_state['target_deg'], 120)
+        self.assertAlmostEqual(self.hub.traj_state['effective_target_deg'], 347 * 360 / 1040)
+        self.assertEqual(self.hub.m1_trim['tgt'], 347)
+
+    def test_mode3_amplitude_uses_physical_units_without_double_scaling(self):
+        for angle in (0, 12.5, 25, 360, -25):
+            self.assertTrue(self.hub.send_traj_0x04(angle, 5000, 2)[0])
+            q16, duration, mode, flags = decode_target(self.sink.packets[-2])
+            self.assertEqual((mode, duration), (2, 5000))
+            self.assertAlmostEqual(q16 / 65536, math.radians(abs(angle)), delta=1 / 65536)
+
+    def test_mode3_sw2_amplitude_readback_retains_physical_units(self):
+        self.readback(mode=3, target_q16=28595, effective_target_q16=7435)
+        self.assertAlmostEqual(self.hub.traj_state['target_deg'], 25, places=2)
+        self.assertAlmostEqual(self.hub.traj_state['effective_target_deg'], 25, places=2)
+        self.readback(2, mode=3, target_q16=34314, effective_target_q16=8921)
+        self.assertAlmostEqual(self.hub.traj_state['target_deg'], 30, places=2)
+        self.assertAlmostEqual(self.hub.traj_state['effective_target_deg'], 30, places=2)
+        self.assertEqual(self.hub.traj_state['slot'], 3)
+
     def test_command_waits_for_matching_query_reply(self):
         self.readback(query_seq=10)
         self.hub.send_char_cmd("Z")

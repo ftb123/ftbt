@@ -88,6 +88,8 @@ CMD_M1_TRIM    = 0x06  # 2字节载荷 (int16 trim_pulses [-50, +50])
 ENCODER_CPR = 1040  # 13线霍尔编码器 x 20减速比 x 4倍频 = 1040 CPR
 DEG_PER_PULSE = 360.0 / ENCODER_CPR  # ~0.3461538° / pulse (真实物理分辨率)
 SCALE_4000_1040 = 4000.0 / 1040.0  # FPGA标称值恢复至真实角度比例系数 (50/13)
+MODE1_TARGET_DEG = 120.0
+MODE1_BASE_PULSES = 347  # nearest encoder count to physical +120 degrees
 
 # 固化基准参数 (对齐 uart_cmd_rx.v 与 AGENTS.md)
 SOLIDIFIED_DEFAULT_PARAMS: Dict[str, int] = {
@@ -122,7 +124,7 @@ PARAMS_ECHO_REGEX = re.compile(
     r"ZERO=(?P<ZERO>[+-]?\d+)"
 )
 
-# 3. Mode 1 靶心微调回显帧正则: [M1TRIM] SET=+11 AP=+11 TGT=0511
+# 3. Mode 1 靶心微调回显帧正则: [M1TRIM] SET=+00 AP=+00 TGT=0347
 M1TRIM_ECHO_REGEX = re.compile(
     r"\[M1TRIM\]\s*SET=(?P<SET>[+-]?\d+)\s+AP=(?P<AP>[+-]?\d+)\s+TGT=(?P<TGT>\d+)"
 )
@@ -142,7 +144,7 @@ class SerialWorkbenchHub:
 
         self.history: deque = deque(maxlen=8000)
         self.current_params: Dict[str, int] = self._load_config()
-        self.m1_trim: Dict[str, int] = {"set": 11, "ap": 11, "tgt": 511}
+        self.m1_trim: Dict[str, int] = {"set": 0, "ap": 0, "tgt": MODE1_BASE_PULSES}
         # RX-owned board truth. A successful write never changes confirmed state.
         self.traj_state: Optional[Dict[str, Any]] = None
         self.command_lock = threading.RLock()
@@ -369,7 +371,22 @@ class SerialWorkbenchHub:
             return False, "目标角度须为 -360°～360° 之间的有限数值"
         if mode_sel not in (0, 1, 2, 3):
             return False, "无效的模式选择"
-        target_q16 = int(round(float(target_deg) * math.pi / 180.0 * 65536.0))
+        if mode_sel == 0:
+            target_q16 = 0
+            log_target_deg = 0.0
+        elif mode_sel == 1:
+            # Explicit mode_sel=1 selects the fixed physical +120-degree servo.
+            # The FPGA chooses 347 encoder counts; target value does not select modes.
+            target_q16 = int(round(math.radians(MODE1_TARGET_DEG) * 65536.0))
+            log_target_deg = MODE1_TARGET_DEG
+        elif mode_sel == 2:
+            # Mode 3 (mode_sel=2): 0.2Hz 正弦动态跟踪 (接收真实物理振幅 Q16)
+            target_q16 = int(round(abs(float(target_deg)) * math.pi / 180.0 * 65536.0))
+            log_target_deg = abs(float(target_deg))
+        else:
+            # Mode 2 (mode_sel=3): 自定义定点伺服 (接收标称度数 Q16)
+            target_q16 = int(round(float(target_deg) * math.pi / 180.0 * 65536.0))
+            log_target_deg = float(target_deg)
         dur = max(100, min(65535, int(duration_ms)))
         mode = max(0, min(3, int(mode_sel)))
         flags = 0x01 if ff else 0x00
@@ -378,7 +395,7 @@ class SerialWorkbenchHub:
         pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_TRAJ_CTRL) + payload + struct.pack(">B", chk)
         ok, msg = self._write_bytes(
             pkt,
-            f"CMD=0x04 TRAJ mode={mode} target={target_deg:+.1f}° (Q16={target_q16}) dur={dur}ms ff={int(ff)}"
+            f"CMD=0x04 TRAJ mode={mode} target={log_target_deg:+.1f}° (Q16={target_q16}) dur={dur}ms ff={int(ff)}"
         )
         return ok, ("轨迹指令已发送，等待板卡回读") if ok else msg
 
@@ -395,7 +412,7 @@ class SerialWorkbenchHub:
         payload = struct.pack(">h", t)
         chk = (CMD_M1_TRIM + sum(payload)) & 0xFF
         pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_M1_TRIM) + payload + struct.pack(">B", chk)
-        return self._write_bytes(pkt, f"CMD=0x06 M1_TRIM={t:+d} pulses (target={500 + t})")
+        return self._write_bytes(pkt, f"CMD=0x06 M1_TRIM={t:+d} pulses (target={MODE1_BASE_PULSES + t})")
 
     # -------------------------------------------------------------------------
     # 后台串口接收与协议解析主循环
@@ -462,11 +479,23 @@ class SerialWorkbenchHub:
                 self.current_params = {"K1": state["k1"], "K2": state["k2"], "K3": state["k3"],
                                        "K4_min": state["k4_min"], "K4_max": state["k4_max"],
                                        "KICK": state["kick"], "ZERO": state["zero_config"]}
-                self.m1_trim = {"set": state["trim_set"], "ap": state["trim_applied"], "tgt": 500 + state["trim_applied"]}
+                self.m1_trim = {"set": state["trim_set"], "ap": state["trim_applied"], "tgt": MODE1_BASE_PULSES + state["trim_applied"]}
                 target = state["mode2_target_q16"] if state["mode"] == 2 else state["target_q16"]
+                if state["mode"] == 3:
+                    target_deg = target * 180.0 / (math.pi * 65536.0)
+                    eff_deg = state["effective_target_q16"] * 180.0 / (math.pi * 65536.0) * SCALE_4000_1040
+                elif state["mode"] == 1:
+                    target_deg = MODE1_TARGET_DEG
+                    eff_deg = (MODE1_BASE_PULSES + state["trim_applied"]) * DEG_PER_PULSE
+                elif state["mode"] == 0:
+                    target_deg = 0.0
+                    eff_deg = 0.0
+                else:
+                    target_deg = (target * 180.0 / (math.pi * 65536.0)) * SCALE_4000_1040
+                    eff_deg = target_deg
                 self.traj_state = {"slot": state["mode"], "mode_sel": [0, 1, 3, 2][state["mode"]],
-                                   "target_q16": target, "target_deg": (target * 180 / (math.pi * 65536)) * SCALE_4000_1040,
-                                   "effective_target_deg": (45.0 * SCALE_4000_1040) if state["mode"] == 1 else (state["effective_target_q16"] * 180 / (math.pi * 65536)) * SCALE_4000_1040,
+                                   "target_q16": target, "target_deg": target_deg,
+                                   "effective_target_deg": eff_deg,
                                    "duration_ms": state["duration_ms"], "start_time": now, "source": "board"}
             self.broadcast({"type": "board_state", "board": state, "trajectory": self.traj_state,
                             "params": self.current_params, "trim": self.m1_trim,

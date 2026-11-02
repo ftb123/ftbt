@@ -98,6 +98,17 @@ class Mode2ProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(self.hub.traj_state['effective_target_deg'], 30, places=2)
         self.assertEqual(self.hub.traj_state['slot'], 3)
 
+    def test_compensated_sine_keeps_requested_target_and_raw_measurement(self):
+        self.readback(mode=3, flags=(1 << 13), target_q16=28595,
+                      effective_target_q16=2323)
+        self.assertAlmostEqual(self.hub.traj_state['target_deg'], 25, places=2)
+        self.assertAlmostEqual(self.hub.traj_state['effective_target_deg'], 25, places=2)
+        self.assertAlmostEqual(self.hub.traj_state['drive_amplitude_deg'], 7.8125, delta=.01)
+        line = ('S=2 EN=1 CA=1 LM=0 K=1111 | ADC=3196 ZR=3196 | '
+                'TH=+000 AL=+020 | PLS=+0231 PWM=+0000')
+        self.hub._parse_and_dispatch(line)
+        self.assertAlmostEqual(self.hub.history[-1]['alpha_deg_precise'], 79.962, places=3)
+
     def test_command_waits_for_matching_query_reply(self):
         self.readback(query_seq=10)
         self.hub.send_char_cmd("Z")

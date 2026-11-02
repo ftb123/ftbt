@@ -483,7 +483,8 @@ class SerialWorkbenchHub:
                 target = state["mode2_target_q16"] if state["mode"] == 2 else state["target_q16"]
                 if state["mode"] == 3:
                     target_deg = target * 180.0 / (math.pi * 65536.0)
-                    eff_deg = state["effective_target_q16"] * 180.0 / (math.pi * 65536.0) * SCALE_4000_1040
+                    drive_amp_deg = state["effective_target_q16"] * 180.0 / (math.pi * 65536.0) * SCALE_4000_1040
+                    eff_deg = target_deg if state["flags"] & (1 << 13) else drive_amp_deg
                 elif state["mode"] == 1:
                     target_deg = MODE1_TARGET_DEG
                     eff_deg = (MODE1_BASE_PULSES + state["trim_applied"]) * DEG_PER_PULSE
@@ -496,6 +497,7 @@ class SerialWorkbenchHub:
                 self.traj_state = {"slot": state["mode"], "mode_sel": [0, 1, 3, 2][state["mode"]],
                                    "target_q16": target, "target_deg": target_deg,
                                    "effective_target_deg": eff_deg,
+                                   "drive_amplitude_deg": drive_amp_deg if state["mode"] == 3 else None,
                                    "duration_ms": state["duration_ms"], "start_time": now, "source": "board"}
             self.broadcast({"type": "board_state", "board": state, "trajectory": self.traj_state,
                             "params": self.current_params, "trim": self.m1_trim,

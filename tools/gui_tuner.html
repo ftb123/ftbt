@@ -1566,7 +1566,10 @@ function connectSSE() {
 function computeCurrentRefDeg(nowSec) {
   if (activeTraj.mode === null) return NaN;
   if (currentModeSlot === 3 && boardSnapshot) {
-    const toPhysical = 180.0 / (Math.PI * 65536.0) * (4000.0 / 1040.0);
+    // Recover the requested sine reference from the compensated drive only
+    // while the sine is active. Measured PLS/angles are never rescaled here.
+    const referenceGain = (boardSnapshot.flags & (1 << 13)) && (boardSnapshot.flags & (1 << 11)) ? 16 / 5 : 1;
+    const toPhysical = 180.0 / (Math.PI * 65536.0) * (4000.0 / 1040.0) * referenceGain;
     const position = boardSnapshot.alpha_ref_q16 * toPhysical;
     const velocity = boardSnapshot.dalpha_ref_q16 * toPhysical;
     const elapsed = Math.max(0, nowSec - lastBoardAt);

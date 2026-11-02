@@ -74,7 +74,7 @@ def load_csv(path: str) -> List[Dict[str, Any]]:
             row["motor_en"] = int(row.get("motor_en", 0))
             row["calib_done"] = int(row.get("calib_done", 0))
             if "pulse_cnt" in row and row["pulse_cnt"] is not None:
-                row["alpha_deg"] = row["pulse_cnt"] * 0.09
+                row["alpha_deg"] = row["pulse_cnt"] * (360.0 / 1040.0)
             row["soft_limit"] = int(row.get("soft_limit", 0))
             rows.append(row)
     rows.sort(key=lambda r: r["timestamp"])

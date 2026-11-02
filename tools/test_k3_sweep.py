@@ -32,7 +32,7 @@ def read_frame(ser):
         "raw_adc": int(m.group("ADC")),
         "zero_offset": int(m.group("ZR")),
         "theta_deg": float(m.group("TH")),
-        "alpha_deg": float(pls) * 0.09,
+        "alpha_deg": float(pls) * (360.0 / 1040.0),
         "pulse_cnt": pls,
         "pwm_duty": int(m.group("PWM")),
         "pk1": int(m.group("PK1")) if m.group("PK1") else 0,

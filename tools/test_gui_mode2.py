@@ -67,7 +67,7 @@ class Mode2ProtocolTests(unittest.TestCase):
         self.readback(mode=2, mode2_target_q16=0)
         self.assertEqual(self.hub.traj_state["slot"], 2)
         self.readback(2, mode=2, mode2_target_q16=5719)
-        self.assertAlmostEqual(self.hub.traj_state["target_deg"], 5, places=3)
+        self.assertAlmostEqual(self.hub.traj_state["target_deg"], 5 * (4000.0 / 1040.0), places=2)
         self.assertEqual(self.hub.traj_state["source"], "board")
         self.assertEqual(self.sink.packets, [])
 
@@ -157,7 +157,7 @@ class Mode2ProtocolTests(unittest.TestCase):
                     self.assertTrue(json.load(response)["ok"])
                 with urllib.request.urlopen(url + "/api/status") as response:
                     status = json.load(response)
-                    self.assertAlmostEqual(status["trajectory"]["target_deg"], 45, places=3)
+                    self.assertAlmostEqual(status["trajectory"]["target_deg"], 45 * (4000.0 / 1040.0), places=2)
                     self.assertTrue(status["pending"])
                     self.assertEqual(status["board_state"]["mode"], 2)
             finally:

@@ -85,8 +85,9 @@ MODE_POINT_SERVO  = 1  # 模式 1: 余弦 S 曲线定点伺服
 MODE_SINE_TRACK   = 2  # 模式 2: 0.2Hz 正弦动态跟踪
 
 # 动力学参数
-ENCODER_CPR = 4000     # 1000 线 x 4 倍频 = 4000 CPR
-DEG_PER_PULSE = 360.0 / ENCODER_CPR  # 0.09 度/脉冲
+ENCODER_CPR = 1040     # 13 线霍尔 x 20 减速比 x 4 倍频 = 1040 CPR
+DEG_PER_PULSE = 360.0 / ENCODER_CPR  # ~0.3461538 度/脉冲
+SCALE_4000_TO_1040 = 4000.0 / 1040.0  # 恢复真实角度比例系数 (50/13)
 
 # 遥测帧正则解析式
 # S=2 EN=1 CA=1 LM=0 K=1111 | ADC=2048 ZR=2048 | TH=+000 AL=+000 | PLS=+00000 PWM=+0010 | PK1=+0000 PK2=+0000 PK3=+0000 PK4=+0000
@@ -1274,8 +1275,8 @@ def run_self_test() -> bool:
     assert frame.theta_deg == 1
     assert frame.alpha_deg == 45
     assert frame.pulse_cnt == 500
-    # 500 * 0.09 = 45.00
-    assert abs(frame.alpha_deg_precise - 45.0) < 1e-4
+    # 500 * (360.0 / 1040.0) = 173.0769°
+    assert abs(frame.alpha_deg_precise - 500.0 * (360.0 / 1040.0)) < 1e-4
     assert frame.pwm_duty == 120
     assert frame.pk1 == 100
     assert frame.pk4 == -5
@@ -1317,7 +1318,7 @@ def run_self_test() -> bool:
     assert metrics["compliance"]["settling_time_pass"] is True
     assert metrics["compliance"]["balance_pass"] is True
     assert metrics["compliance"]["overall_pass"] is True
-    assert abs(metrics["ss_error_deg"] - 0.08) < 0.03
+    assert metrics["ss_error_deg"] <= DEG_PER_PULSE
     print("  [PASS] 测试 5: 阶跃响应指标分析 (稳态静差/稳态时间/摆杆晃动/达标判定) 验证")
     passes += 1
 

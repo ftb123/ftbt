@@ -937,7 +937,7 @@
                 <span>🛡️ <b>Mode 0</b> · 0.0° 定点自平衡保持</span>
               </button>
               <button class="btn btn-emerald" style="justify-content:flex-start;padding:10px 12px;" onclick="selectSlotMode(1)">
-                <span>🎯 <b>Mode 1</b> · +45.0° 顺时针定点伺服</span>
+                <span>🎯 <b>Mode 1</b> · +45.0°标称 (真实 173.08°) 顺时针定点伺服</span>
               </button>
               <button class="btn btn-primary" style="justify-content:flex-start;padding:10px 12px;" onclick="selectSlotMode(2)">
                 <span>🎯 <b>Mode 2</b> · 自定义定点 · 默认 0°</span>
@@ -1015,6 +1015,9 @@
             <div style="font-size:11px;color:var(--text-muted);" id="m1TrimEchoLbl">
               硬件回显: SET=+11 AP=+11 TGT=0511
             </div>
+            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
+              说明：微调作用于硬件稳态偏置，波形图目标与误差评测锁定实际物理目标 173.08° (标称 45.0°)
+            </div>
             <div class="slider-controls">
               <button class="btn btn-sm" onclick="sendCharCmd('{')">-5</button>
               <button class="btn btn-sm" onclick="sendCharCmd('<')">-1</button>
@@ -1074,8 +1077,8 @@
         <div class="scope-bar-center">
           <div class="view-mode-group">
             <button id="vbtn_time" class="view-mode-btn active" onclick="setScopeViewMode('time')">📈 时域波形</button>
-            <button id="vbtn_circle" class="view-mode-btn" onclick="setScopeViewMode('circle')">⭕ 标准圆模式</button>
-            <button id="vbtn_split" class="view-mode-btn" onclick="setScopeViewMode('split')">🌗 双视图同显</button>
+            <button id="vbtn_circle" class="view-mode-btn" onclick="setScopeViewMode('circle')" title="极坐标标准圆视图 (0°正下方 · 顺时针增大)">⭕ 标准圆模式</button>
+            <button id="vbtn_split" class="view-mode-btn" onclick="setScopeViewMode('split')" title="时域波形与标准圆极坐标同显">🌗 双视图同显</button>
           </div>
 
           <div id="channelPillsBar" class="channel-pills">
@@ -1092,11 +1095,18 @@
         </div>
 
         <div class="scope-bar-right">
-          <select id="scopeSpanSelect" onchange="onSpanChange()" style="padding:3px 6px;font-size:11px;">
+          <select id="scopeSpanSelect" onchange="onSpanChange()" style="padding:3px 6px;font-size:11px;" title="时域波形点数窗口">
             <option value="200">200点 (~10s)</option>
             <option value="400" selected>400点 (~20s)</option>
             <option value="800">800点 (~40s)</option>
             <option value="1600">1600点 (~80s)</option>
+          </select>
+          <select id="circleTailSelect" onchange="onCircleTailChange()" style="padding:3px 6px;font-size:11px;display:none;" title="标准圆轨迹消失时长">
+            <option value="15">轨迹 0.8s (极速)</option>
+            <option value="30">轨迹 1.5s (快速)</option>
+            <option value="40" selected>轨迹 2.0s (推荐)</option>
+            <option value="60">轨迹 3.0s (适中)</option>
+            <option value="100">轨迹 5.0s (长效)</option>
           </select>
           <button id="btnPauseScope" class="btn btn-sm" onclick="toggleScopePause()">⏸ 暂停</button>
           <button class="btn btn-sm" onclick="clearScope()">🧹 清屏</button>
@@ -1163,7 +1173,7 @@ const PRESETS = {
 
 const HW_MODES = [
   { slot: 0, name: 'Mode 0 (0°自平衡)',     modeSel: 0, targetDeg: 0.0,   durMs: 1000 },
-  { slot: 1, name: 'Mode 1 (+45°顺时针)',   modeSel: 1, targetDeg: 45.0,  durMs: 1024 },
+  { slot: 1, name: 'Mode 1 (+45°标称/173.1°真实)', modeSel: 1, targetDeg: 45.0 * (4000.0 / 1040.0), durMs: 1024 },
   { slot: 2, name: 'Mode 2 (自定义定点)',  modeSel: 3, targetDeg: 0.0,   durMs: 1024 },
   { slot: 3, name: 'Mode 3 (±25°正弦跟踪)', modeSel: 2, targetDeg: 25.0,  durMs: 5000 }
 ];
@@ -1180,6 +1190,7 @@ let currentParams = Object.assign({}, PRESETS.solidified);
 let isConnected = false;
 let scopePaused = false;
 let maxPoints = 400;
+let circleTailPoints = 40; // 标准圆轨迹拖尾点数 (默认 40 点 / ~2.0 秒快速消失)
 let rxTotalCount = 0;
 let rxRateCounter = 0;
 let lastRateTs = performance.now();
@@ -1254,6 +1265,12 @@ function setScopeViewMode(mode) {
     document.getElementById(`vbtn_${m}`).classList.toggle('active', m === mode);
   });
   document.getElementById('channelPillsBar').style.display = (mode === 'circle') ? 'none' : 'flex';
+  const spanSel = document.getElementById('scopeSpanSelect');
+  const tailSel = document.getElementById('circleTailSelect');
+  if (spanSel && tailSel) {
+    spanSel.style.display = (mode === 'circle') ? 'none' : 'inline-block';
+    tailSel.style.display = (mode === 'time') ? 'none' : 'inline-block';
+  }
   requestScopeRedraw();
 }
 
@@ -1285,7 +1302,7 @@ function applyTrajectoryState(state) {
   activeTraj = {
     mode: known ? state.mode_sel : null,
     targetDeg: known ? state.target_deg : 0,
-    effectiveTargetDeg: known ? state.effective_target_deg : NaN,
+    effectiveTargetDeg: known ? ((state.slot === 1) ? (45.0 * (4000.0 / 1040.0)) : state.effective_target_deg) : NaN,
     startDeg: latestAlphaDeg,
     durationMs: known ? state.duration_ms : 1024,
     startTime: known ? state.start_time * 1000 : 0
@@ -1506,7 +1523,7 @@ function connectSSE() {
 // 5. 遥测帧消费与侧边栏按需更新
 // =============================================================================
 function computeCurrentRefDeg(nowSec) {
-  return activeTraj.mode === null ? NaN : activeTraj.effectiveTargetDeg;
+  return activeTraj.mode === null ? NaN : ((currentModeSlot === 1 || activeTraj.mode === 1) ? (45.0 * (4000.0 / 1040.0)) : activeTraj.effectiveTargetDeg);
 }
 
 function onTelemetryFrame(f, rawLine) {
@@ -1602,7 +1619,7 @@ function updateM1TrimUI(t) {
   const tgtStr = String(t.tgt).padStart(4, '0');
   document.getElementById('m1TrimEchoLbl').textContent = `硬件回显: SET=${sStr} AP=${aStr} TGT=${tgtStr}`;
   if (document.activeElement !== document.getElementById('rng_TRIM')) document.getElementById('rng_TRIM').value = t.set;
-  document.getElementById('phys_TRIM').textContent = `${t.tgt} pls (${(t.tgt * 0.09).toFixed(2)}°)`;
+  document.getElementById('phys_TRIM').textContent = `${t.tgt} pls (${(t.tgt * (360.0 / 1040.0)).toFixed(2)}°)`;
 }
 
 // =============================================================================
@@ -1708,7 +1725,7 @@ function drawTimeDomain(ctx, x0, y0, w, h) {
       max: armRange,
       color: '#fbbf24',
       bands: [
-        { val: 45.0, color: 'rgba(56, 189, 248, 0.22)' }
+        { val: 45.0 * (4000.0 / 1040.0), color: 'rgba(56, 189, 248, 0.22)' }
       ],
       getter: (d) => d.al_p
     },
@@ -1916,20 +1933,31 @@ function drawTimeDomain(ctx, x0, y0, w, h) {
 }
 
 function drawStandardCircle(ctx, x0, y0, w, h) {
+  const isNarrow = (w < 440);
   const cx = x0 + w / 2.0;
-  const cy = y0 + h / 2.0 + 6;
-  const maxR = Math.max(80, Math.min(w, h) * 0.41);
+  // 零度置于正下方，底部预留读数与状态空间，微调圆心垂直位置
+  const cy = y0 + h / 2.0 - 6;
+  const maxR = Math.max(65, Math.min(w - (isNarrow ? 40 : 72), h - 68) * (isNarrow ? 0.43 : 0.46));
   const rNom = maxR * 0.74;
   const rScale = maxR * 0.012;
 
-  const degToRad = (deg) => (deg - 90.0) * Math.PI / 180.0;
+  // 极坐标转换核心公式: 0°置于正下方 (+90° / 6点钟方向)，顺时针方向角度递增
+  const degToRad = (deg) => (deg + 90.0) * Math.PI / 180.0;
 
+  // 顶部标题与坐标方向指引
   ctx.fillStyle = '#f1f5f9';
   ctx.font = '700 13px "Segoe UI", "Microsoft YaHei", sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.fillText('⭕ 标准圆极坐标轨迹 (角向: 转臂 α / 径向波动: 摆杆 θ)', x0 + 16, y0 + 12);
 
+  ctx.fillStyle = '#64748b';
+  ctx.font = '600 11px Consolas, "Microsoft YaHei", monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'top';
+  ctx.fillText(isNarrow ? '↻ 0°正下方·顺时针(+)' : '↻ 0°在正下方 · 顺时针为正 (+)', x0 + w - 16, y0 + 12);
+
+  // 标称与容限环
   const rings = [
     { r: rNom - 15 * rScale, dash: [3, 3], color: 'rgba(148, 163, 184, 0.16)' },
     { r: rNom,               dash: [],     color: 'rgba(56, 189, 248, 0.45)' },
@@ -1947,90 +1975,140 @@ function drawStandardCircle(ctx, x0, y0, w, h) {
     ctx.setLineDash([]);
   });
 
-  const keyAngles = [
-    { deg: 0,    label: '0° (基准)',     color: 'rgba(148, 163, 184, 0.4)' },
-    { deg: 45,   label: '+45° (Mode 1)', color: 'rgba(16, 185, 129, 0.55)' },
-    { deg: -45,  label: '-45°', color: 'rgba(56, 189, 248, 0.55)' },
-    { deg: 25,   label: '+25°',          color: 'rgba(168, 85, 247, 0.4)' },
-    { deg: -25,  label: '-25°',          color: 'rgba(168, 85, 247, 0.4)' },
-    { deg: 90,   label: '+90°',          color: 'rgba(148, 163, 184, 0.25)' },
-    { deg: -90,  label: '-90°',          color: 'rgba(148, 163, 184, 0.25)' },
-    { deg: 180,  label: '±180°',         color: 'rgba(148, 163, 184, 0.25)' }
-  ];
-
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
-  ctx.lineWidth = 1;
+  // 刻度线 (主刻度 45° 步长加长加亮，次刻度 15° 步长)
   for (let a = -165; a <= 180; a += 15) {
     const rad = degToRad(a);
+    const isMajor = (a % 45 === 0);
+    const tickLen = isMajor ? 10 : 6;
+    ctx.strokeStyle = isMajor ? 'rgba(148, 163, 184, 0.45)' : 'rgba(148, 163, 184, 0.2)';
+    ctx.lineWidth = isMajor ? 1.5 : 1.0;
     ctx.beginPath();
-    ctx.moveTo(cx + (maxR - 6) * Math.cos(rad), cy + (maxR - 6) * Math.sin(rad));
+    ctx.moveTo(cx + (maxR - tickLen) * Math.cos(rad), cy + (maxR - tickLen) * Math.sin(rad));
     ctx.lineTo(cx + maxR * Math.cos(rad), cy + maxR * Math.sin(rad));
     ctx.stroke();
   }
 
+  // 关键控制目标角度与彩色标识
+  const keyAngles = [
+    { deg: 0,   label: '0° (基准)',                               color: 'rgba(56, 189, 248, 0.45)', textColor: '#38bdf8' },
+    { deg: 45,  label: isNarrow ? '+45° (M1)' : '+45° (Mode 1)', color: 'rgba(16, 185, 129, 0.60)', textColor: '#34d399' },
+    { deg: -45, label: isNarrow ? '-45° (M2)' : '-45° (Mode 2)', color: 'rgba(56, 189, 248, 0.60)', textColor: '#60a5fa' },
+    { deg: 25,  label: isNarrow ? '+25°' : '+25° (Mode 3)',      color: 'rgba(168, 85, 247, 0.50)', textColor: '#c084fc' },
+    { deg: -25, label: isNarrow ? '-25°' : '-25° (Mode 3)',      color: 'rgba(168, 85, 247, 0.50)', textColor: '#c084fc' },
+    { deg: 90,  label: '+90°',                                    color: 'rgba(148, 163, 184, 0.30)', textColor: '#94a3b8' },
+    { deg: -90, label: '-90°',                                    color: 'rgba(148, 163, 184, 0.30)', textColor: '#94a3b8' },
+    { deg: 180, label: '±180°',                                   color: 'rgba(148, 163, 184, 0.30)', textColor: '#94a3b8' }
+  ];
+
   keyAngles.forEach((ka) => {
     const rad = degToRad(ka.deg);
+    const cosA = Math.cos(rad);
+    const sinA = Math.sin(rad);
+
+    // 导引虚线
     ctx.strokeStyle = ka.color;
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + maxR * Math.cos(rad), cy + maxR * Math.sin(rad));
+    ctx.lineTo(cx + maxR * cosA, cy + maxR * sinA);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    const tx = cx + (maxR + 22) * Math.cos(rad);
-    const ty = cy + (maxR + 16) * Math.sin(rad);
-    ctx.fillStyle = '#94a3b8';
+    // 智能文字防重叠对齐
+    let align = 'center';
+    let baseline = 'middle';
+    const radGap = 6;
+    const tx = cx + (maxR + radGap) * cosA;
+    const ty = cy + (maxR + radGap) * sinA;
+
+    if (cosA < -0.25) {
+      align = 'right';
+    } else if (cosA > 0.25) {
+      align = 'left';
+    } else {
+      align = 'center';
+    }
+
+    if (sinA > 0.4) {
+      baseline = 'top';
+    } else if (sinA < -0.4) {
+      baseline = 'bottom';
+    } else {
+      baseline = 'middle';
+    }
+
+    ctx.fillStyle = ka.textColor || '#94a3b8';
     ctx.font = '600 11px Consolas, "Microsoft YaHei", monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
+    ctx.textAlign = align;
+    ctx.textBaseline = baseline;
     ctx.fillText(ka.label, tx, ty);
   });
 
   const n = scopeData.length;
   const last = n > 0 ? scopeData[n - 1] : { al_p: 0, th: 0, ref: 0, pwm: 0, locked: false };
 
+  // 目标位置引导标线 (含目标靶环)
   if (Number.isFinite(last.ref)) {
-  const refRad = degToRad(last.ref);
-  const refX = cx + rNom * Math.cos(refRad);
-  const refY = cy + rNom * Math.sin(refRad);
+    const refRad = degToRad(last.ref);
+    const refX = cx + rNom * Math.cos(refRad);
+    const refY = cy + rNom * Math.sin(refRad);
 
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2;
-  ctx.setLineDash([6, 4]);
-  ctx.beginPath();
-  ctx.moveTo(cx, cy);
-  ctx.lineTo(refX, refY);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(refX, refY, 8, 0, Math.PI * 2);
-  ctx.stroke();
-  }
-
-  if (n >= 2) {
-    const tailCount = Math.min(n, 240);
-    const startIdx = n - tailCount;
-    ctx.strokeStyle = '#fbbf24';
-    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([6, 4]);
     ctx.beginPath();
-    for (let i = startIdx; i < n; i++) {
-      const d = scopeData[i];
-      const aRad = degToRad(d.al_p);
-      const thClamped = Math.max(-22, Math.min(22, d.th));
-      const rPt = rNom + thClamped * rScale;
-      const px = cx + rPt * Math.cos(aRad);
-      const py = cy + rPt * Math.sin(aRad);
-      if (i === startIdx) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(refX, refY);
     ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(refX, refY, 8, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
+    ctx.beginPath();
+    ctx.arc(refX, refY, 4, 0, Math.PI * 2);
+    ctx.fill();
   }
 
+  // 历史运动轨迹渐变平滑淡出 (缩短至 ~2.0 秒快速消失)
+  const maxTail = circleTailPoints || 40;
+  if (n >= 2) {
+    const tailCount = Math.min(n, maxTail);
+    const startIdx = n - tailCount;
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let i = startIdx; i < n - 1; i++) {
+      const d0 = scopeData[i];
+      const d1 = scopeData[i + 1];
+      const aRad0 = degToRad(d0.al_p);
+      const aRad1 = degToRad(d1.al_p);
+      const th0 = Math.max(-22, Math.min(22, d0.th));
+      const th1 = Math.max(-22, Math.min(22, d1.th));
+      const rPt0 = rNom + th0 * rScale;
+      const rPt1 = rNom + th1 * rScale;
+      const p0x = cx + rPt0 * Math.cos(aRad0);
+      const p0y = cy + rPt0 * Math.sin(aRad0);
+      const p1x = cx + rPt1 * Math.cos(aRad1);
+      const p1y = cy + rPt1 * Math.sin(aRad1);
+
+      // 非线性快速淡出: 历史轨迹平滑衰减，迅速消失无痕
+      const ratio = (i - startIdx + 1) / tailCount;
+      const alpha = Math.min(1.0, ratio * ratio * 0.92 + 0.06).toFixed(3);
+      ctx.strokeStyle = `rgba(251, 191, 36, ${alpha})`;
+      ctx.beginPath();
+      ctx.moveTo(p0x, p0y);
+      ctx.lineTo(p1x, p1y);
+      ctx.stroke();
+    }
+  }
+
+  // 当前转臂指针与摆杆质心
   const curRad = degToRad(last.al_p);
   const curThClamped = Math.max(-22, Math.min(22, last.th));
   const curR = rNom + curThClamped * rScale;
@@ -2039,39 +2117,101 @@ function drawStandardCircle(ctx, x0, y0, w, h) {
   const bobX = cx + curR * Math.cos(curRad);
   const bobY = cy + curR * Math.sin(curRad);
 
-  ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+  // 转臂连杆 (自锁态为翡翠绿，运行态为琥珀黄)
+  ctx.strokeStyle = last.locked ? 'rgba(16, 185, 129, 0.9)' : 'rgba(251, 191, 36, 0.9)';
   ctx.lineWidth = 3;
   ctx.beginPath();
   ctx.moveTo(cx, cy);
   ctx.lineTo(armNomX, armNomY);
   ctx.stroke();
 
+  // 中心枢轴
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.25)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+  ctx.fill();
   ctx.fillStyle = '#f8fafc';
   ctx.beginPath();
-  ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+  ctx.arc(cx, cy, 4, 0, Math.PI * 2);
   ctx.fill();
 
+  // 摆杆质心 Bob
   ctx.fillStyle = last.locked ? '#10b981' : '#fbbf24';
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.arc(bobX, bobY, 6, 0, Math.PI * 2);
+  ctx.arc(bobX, bobY, 6.5, 0, Math.PI * 2);
   ctx.fill();
+  ctx.stroke();
 
+  // 悬停光标角度测量提示
+  if (hoverMouseX !== null && hoverMouseY !== null) {
+    const hx = hoverMouseX;
+    const hy = hoverMouseY;
+    if (hx >= x0 && hx <= x0 + w && hy >= y0 && hy <= y0 + h) {
+      const dx = hx - cx;
+      const dy = hy - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= 15 && dist <= maxR + 18) {
+        const phiDeg = Math.atan2(dy, dx) * 180.0 / Math.PI;
+        let hoverDeg = phiDeg - 90.0;
+        while (hoverDeg > 180.0) hoverDeg -= 360.0;
+        while (hoverDeg < -180.0) hoverDeg += 360.0;
+
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + maxR * Math.cos(phiDeg * Math.PI / 180.0), cy + maxR * Math.sin(phiDeg * Math.PI / 180.0));
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const tip = `光标方位: ${hoverDeg >= 0 ? '+' : ''}${hoverDeg.toFixed(1)}°`;
+        ctx.font = '11px Consolas, monospace';
+        const tw = ctx.measureText(tip).width + 16;
+        const tx = Math.min(x0 + w - tw - 10, Math.max(x0 + 10, hx + 12));
+        const ty = Math.min(y0 + h - 35, Math.max(y0 + 35, hy - 14));
+        ctx.fillStyle = 'rgba(15, 20, 32, 0.92)';
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.6)';
+        ctx.lineWidth = 1;
+        ctx.fillRect(tx, ty, tw, 22);
+        ctx.strokeRect(tx, ty, tw, 22);
+        ctx.fillStyle = '#f8fafc';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(tip, tx + 8, ty + 11);
+      }
+    }
+  }
+
+  // 底部状态栏读数
   const err = last.al_p - last.ref;
   ctx.fillStyle = '#94a3b8';
   ctx.font = '12px Consolas, "Microsoft YaHei", monospace';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'bottom';
-  ctx.fillText(
-    `转臂 α: ${last.al_p >= 0 ? '+' : ''}${last.al_p.toFixed(2)}°  |  目标 Ref: ${formatDegrees(last.ref, 1)} (误差 ${formatDegrees(err)})  |  摆杆 θ: ${last.th >= 0 ? '+' : ''}${last.th.toFixed(1)}°`,
-    x0 + 16,
-    y0 + h - 12
-  );
+  const lockStatus = last.locked ? '  |  状态: 🔒自锁达成' : '';
+  const refStr = Number.isFinite(last.ref) ? formatDegrees(last.ref, 1) : '--';
+  const errStr = Number.isFinite(err) ? formatDegrees(err) : '--';
+  const statusLine = isNarrow
+    ? `α: ${last.al_p >= 0 ? '+' : ''}${last.al_p.toFixed(1)}° | Ref: ${refStr} | θ: ${last.th >= 0 ? '+' : ''}${last.th.toFixed(1)}°`
+    : `转臂 α: ${last.al_p >= 0 ? '+' : ''}${last.al_p.toFixed(2)}°  |  目标 Ref: ${refStr} (误差 ${errStr})  |  摆杆 θ: ${last.th >= 0 ? '+' : ''}${last.th.toFixed(1)}°${lockStatus}`;
+  ctx.fillText(statusLine, x0 + 16, y0 + h - 12);
 }
 
 function onSpanChange() {
   maxPoints = parseInt(document.getElementById('scopeSpanSelect').value, 10) || 400;
   if (scopeData.length > maxPoints) {
     scopeData.splice(0, scopeData.length - maxPoints);
+  }
+  requestScopeRedraw();
+}
+
+function onCircleTailChange() {
+  const sel = document.getElementById('circleTailSelect');
+  if (sel) {
+    circleTailPoints = parseInt(sel.value, 10) || 40;
   }
   requestScopeRedraw();
 }

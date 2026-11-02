@@ -85,8 +85,9 @@ CMD_TRAJ_CTRL  = 0x04  # 8字节载荷 (int32 target_q16, uint16 duration_ms, ui
 CMD_CAL_BIAS   = 0x05  # 2字节载荷 (uint8 enable, int8 bias)
 CMD_M1_TRIM    = 0x06  # 2字节载荷 (int16 trim_pulses [-50, +50])
 
-ENCODER_CPR = 4000
-DEG_PER_PULSE = 360.0 / ENCODER_CPR  # 0.09° / pulse
+ENCODER_CPR = 1040  # 13线霍尔编码器 x 20减速比 x 4倍频 = 1040 CPR
+DEG_PER_PULSE = 360.0 / ENCODER_CPR  # ~0.3461538° / pulse (真实物理分辨率)
+SCALE_4000_1040 = 4000.0 / 1040.0  # FPGA标称值恢复至真实角度比例系数 (50/13)
 
 # 固化基准参数 (对齐 uart_cmd_rx.v 与 AGENTS.md)
 SOLIDIFIED_DEFAULT_PARAMS: Dict[str, int] = {
@@ -464,8 +465,8 @@ class SerialWorkbenchHub:
                 self.m1_trim = {"set": state["trim_set"], "ap": state["trim_applied"], "tgt": 500 + state["trim_applied"]}
                 target = state["mode2_target_q16"] if state["mode"] == 2 else state["target_q16"]
                 self.traj_state = {"slot": state["mode"], "mode_sel": [0, 1, 3, 2][state["mode"]],
-                                   "target_q16": target, "target_deg": target * 180 / (math.pi * 65536),
-                                   "effective_target_deg": state["effective_target_q16"] * 180 / (math.pi * 65536),
+                                   "target_q16": target, "target_deg": (target * 180 / (math.pi * 65536)) * SCALE_4000_1040,
+                                   "effective_target_deg": (45.0 * SCALE_4000_1040) if state["mode"] == 1 else (state["effective_target_q16"] * 180 / (math.pi * 65536)) * SCALE_4000_1040,
                                    "duration_ms": state["duration_ms"], "start_time": now, "source": "board"}
             self.broadcast({"type": "board_state", "board": state, "trajectory": self.traj_state,
                             "params": self.current_params, "trim": self.m1_trim,

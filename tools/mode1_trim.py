@@ -1,7 +1,7 @@
 """Read/set the Mode 1 target trim; never starts or stops the motor.
 
 ASCII: >/< = +/-1 pulse, }/{ = +/-5, T = zero, U = query.
-One pulse is 0.09 degrees. Default +11; R restores +11. Stop and Z retain it.
+One pulse is ~0.346 degrees (1040 CPR). Default +11; R restores +11. Stop and Z retain it.
 Binary set: AA 55 06 <signed int16 big-endian> <sum(cmd+payload)&255>.
 """
 import argparse
@@ -78,7 +78,7 @@ def main():
         else:
             status = query_trim(ser)
         print(f'SET={status.requested:+d} pulses | AP={status.applied:+d} | '
-              f'TGT={status.target} pulses ({status.target*.09:.2f} deg)')
+              f'TGT={status.target} pulses ({status.target * (360.0 / 1040.0):.2f} deg)')
 
 
 if __name__ == '__main__':

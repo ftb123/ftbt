@@ -941,7 +941,7 @@
               <button id="btnMode3Step" class="btn" onclick="sendCharCmd('Z')" disabled>SW2 · 振幅 +5°</button>
             </div>
             <div id="mode3SentAmplitude" style="color:#c084fc;font-size:13px;margin-top:12px;">等待板卡振幅回读</div>
-            <p style="font-size:11px;line-height:1.7;color:var(--text-secondary);margin-top:8px;">范围 0°～360°，0° 为零振幅。修改后先平滑回零再起振；SW2 超过 360° 回到 0°，不会清零编码器。蓝色参考线来自板卡参考回读。</p>
+            <p style="font-size:11px;line-height:1.7;color:var(--text-secondary);margin-top:8px;">范围 0°～360°，0° 为零振幅。修改后先平滑回零再起振；SW2 超过 360° 回到 0°，不会清零编码器。蓝虚线为目标轨迹，绿线为板内执行参考，金线为真实实测角度；回零与起振阶段暂不绘制理想正弦。</p>
           </div>
           <div class="panel-card">
             <div class="panel-card-header">
@@ -1321,6 +1321,7 @@ function applyTrajectoryState(state) {
     mode: known ? state.mode_sel : null,
     targetDeg: known ? state.target_deg : 0,
     effectiveTargetDeg: known ? state.effective_target_deg : NaN,
+    reference: known ? state.reference : null,
     startDeg: latestAlphaDeg,
     durationMs: known ? state.duration_ms : 1024,
     startTime: known ? state.start_time * 1000 : 0
@@ -1385,7 +1386,7 @@ function onBoardState(message) {
   }
   document.getElementById('boardStateSummary').textContent =
     `Mode ${b.mode} · ${b.mode === 3 ? '振幅 ±' + Math.abs(message.trajectory.target_deg).toFixed(2) + '°' : '目标 ' + formatDegrees(message.trajectory.target_deg)} · ${flags & 1 ? '电机使能' : '电机停机'}\n` +
-    `板卡闭环参考 ${formatDegrees(message.trajectory.effective_target_deg)}\n` +
+    `板卡闭环参考 ${formatDegrees(message.trajectory.reference?.control_position_deg ?? message.trajectory.effective_target_deg)}\n` +
     `配置零点 ${b.zero_config} / 有效零点 ${b.zero_effective}\n` +
     `实际增益 K1 ${b.active_k1} / K2 ${b.active_k2} / K3 ${b.active_k3} / K4 ${b.active_k4}\n` +
     `前馈 ${onoff(3)} · 标定覆盖 ${onoff(4)} · F ${onoff(5)} / G ${onoff(6)} / H ${onoff(7)}\n` +
@@ -1566,21 +1567,15 @@ function connectSSE() {
 function computeCurrentRefDeg(nowSec) {
   if (activeTraj.mode === null) return NaN;
   if (currentModeSlot === 3 && boardSnapshot) {
-    // Recover the requested sine reference from the compensated drive only
-    // while the sine is active. Measured PLS/angles are never rescaled here.
-    const referenceGain = (boardSnapshot.flags & (1 << 13)) && (boardSnapshot.flags & (1 << 11)) ? 16 / 5 : 1;
-    const toPhysical = 180.0 / (Math.PI * 65536.0) * (4000.0 / 1040.0) * referenceGain;
-    const position = boardSnapshot.alpha_ref_q16 * toPhysical;
-    const velocity = boardSnapshot.dalpha_ref_q16 * toPhysical;
+    const ref = activeTraj.reference;
     const elapsed = Math.max(0, nowSec - lastBoardAt);
-    if (elapsed > 1.2) return NaN;
-    // Predict only a steady sine between confirmed snapshots; return/startup use board samples.
-    if ((boardSnapshot.flags & (1 << 11)) && (boardSnapshot.flags & (1 << 12))) {
-      const omega = 2 * Math.PI * 0.2;
-      const dt = Math.min(elapsed, 0.25);
-      return position * Math.cos(omega * dt) + velocity / omega * Math.sin(omega * dt);
-    }
-    return position;
+    if (elapsed > 1.2 || !ref) return NaN;
+    // Return/startup is not a steady sine; do not fabricate a target wave.
+    if (!ref.steady || !Number.isFinite(ref.position_deg)) return NaN;
+    const omega = 2 * Math.PI * 0.2;
+    const dt = Math.min(elapsed, 0.25);
+    return ref.center_deg + (ref.position_deg - ref.center_deg) * Math.cos(omega * dt)
+      + ref.velocity_deg_s / omega * Math.sin(omega * dt);
   }
   return activeTraj.effectiveTargetDeg;
 }
@@ -1641,6 +1636,7 @@ function onTelemetryFrame(f, rawLine) {
       th: f.theta_deg,
       al_p: f.alpha_deg_precise,
       ref: refDeg,
+      control: currentModeSlot === 3 && f.timestamp - lastBoardAt < 1.2 ? activeTraj.reference?.control_position_deg : NaN,
       pwm: f.pwm_duty,
       pk1: f.pk1 || 0,
       pk2: f.pk2 || 0,
@@ -1761,7 +1757,7 @@ function drawScope() {
 
 function drawTimeDomain(ctx, x0, y0, w, h) {
   const selectedTarget = computeCurrentRefDeg(Date.now() / 1000);
-  const armPeak = scopeData.reduce((v, p) => Math.max(v, Math.abs(p.al_p), Number.isFinite(p.ref) ? Math.abs(p.ref) : 0), Number.isFinite(selectedTarget) ? Math.abs(selectedTarget) : 0);
+  const armPeak = scopeData.reduce((v, p) => Math.max(v, Math.abs(p.al_p), Number.isFinite(p.ref) ? Math.abs(p.ref) : 0, Number.isFinite(p.control) ? Math.abs(p.control) : 0), Number.isFinite(selectedTarget) ? Math.abs(selectedTarget) : 0);
   const armRange = Math.max(60, Math.ceil((armPeak + 5) / 30) * 30);
   const allLanes = [
     {
@@ -1779,7 +1775,7 @@ function drawTimeDomain(ctx, x0, y0, w, h) {
     },
     {
       id: 1,
-      title: 'CH2 · 转臂偏角 α (金线:实测 / 蓝虚线:目标参考)',
+      title: 'CH2 · 转臂 α (金:实测 / 蓝虚线:目标 / 绿:执行参考)',
       unit: '°',
       min: -armRange,
       max: armRange,
@@ -1891,6 +1887,17 @@ function drawTimeDomain(ctx, x0, y0, w, h) {
       ctx.clip();
 
       if (ln.id === 1) {
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          if (!Number.isFinite(scopeData[i].control)) continue;
+          const px = xStart + i * stepX;
+          const py = valToY(scopeData[i].control);
+          if (i === 0 || !Number.isFinite(scopeData[i - 1].control)) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
         ctx.strokeStyle = '#38bdf8';
         ctx.lineWidth = 1.6;
         ctx.setLineDash([6, 4]);

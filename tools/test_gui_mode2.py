@@ -109,6 +109,28 @@ class Mode2ProtocolTests(unittest.TestCase):
         self.hub._parse_and_dispatch(line)
         self.assertAlmostEqual(self.hub.history[-1]['alpha_deg_precise'], 79.962, places=3)
 
+    def test_pwl_reference_uses_readback_ratio_and_removes_phase_lead(self):
+        phase = 2 * math.pi * 4 / 128
+        for seq, (target, drive) in enumerate(((28595, 650), (68629, 4250), (102944, 8950), (137258, 17401)), 1):
+            self.readback(seq, mode=3, flags=(1 << 11) | (1 << 12) | (1 << 13),
+                          target_q16=target, effective_target_q16=drive, trim_applied=0,
+                          alpha_ref_q16=round(drive*math.sin(phase)),
+                          dalpha_ref_q16=round(drive*2*math.pi*.2*math.cos(phase)))
+            ref = self.hub.traj_state['reference']
+            self.assertAlmostEqual(ref['position_deg'], 0, delta=.03)
+            self.assertAlmostEqual(ref['velocity_deg_s'], target/65536*180/math.pi*2*math.pi*.2, delta=.05)
+
+    def test_zero_sine_and_legacy_vs_normalized_trim(self):
+        for seq, (normalized, scale) in enumerate(((False, 399), (True, 103)), 1):
+            self.readback(seq, mode=3, flags=(1 << 11) | (1 << 12) | ((1 << 14) if normalized else 0),
+                          target_q16=0, effective_target_q16=0, trim_applied=35, alpha_ref_q16=0)
+            ref = self.hub.traj_state['reference']
+            self.assertAlmostEqual(ref['position_deg'], 35*360/1040)
+            self.assertAlmostEqual(ref['control_position_deg'], 35*scale/65536*180/math.pi*4000/1040)
+            self.assertEqual(ref['velocity_deg_s'], 0)
+        self.readback(3, mode=3, flags=0)
+        self.assertIsNone(self.hub.traj_state['reference']['position_deg'])
+
     def test_command_waits_for_matching_query_reply(self):
         self.readback(query_seq=10)
         self.hub.send_char_cmd("Z")

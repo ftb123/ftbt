@@ -133,6 +133,39 @@ M1TRIM_ECHO_REGEX = re.compile(
 # =============================================================================
 # 2. 串口通信与 SSE 广播管理引擎
 # =============================================================================
+def mode3_reference(state):
+    """Separate nominal physical sine from the compensated control reference.
+
+    v1 bit 14 advertises count-scaled trim. Older firmware used 399 legacy
+    Q16 per trim step. Preserve that distinction when displaying execution.
+    Nominal phase removes the firmware's four-LUT-step command lead.
+    """
+    degrees = 180.0 / (math.pi * 65536.0)
+    legacy_degrees = degrees * SCALE_4000_1040
+    trim = state['trim_applied']
+    trim_scale = 103 if state['flags'] & (1 << 14) else 399
+    center = trim * DEG_PER_PULSE
+    control = (state['alpha_ref_q16'] + trim * trim_scale) * legacy_degrees
+    ready = bool(state['flags'] & (1 << 11) and state['flags'] & (1 << 12))
+    result = dict(position_deg=None, velocity_deg_s=None, center_deg=center,
+                  control_position_deg=control, steady=ready)
+    if not ready:
+        return result
+    drive = state['effective_target_q16']
+    if drive == 0:
+        if state['target_q16'] == 0:
+            result.update(position_deg=center, velocity_deg_s=0.0)
+        return result
+    gain = state['target_q16'] / drive * degrees
+    position = state['alpha_ref_q16'] * gain
+    velocity = state['dalpha_ref_q16'] * gain
+    omega = 2 * math.pi * .2
+    lead = 2 * math.pi * 4 / 128
+    result.update(position_deg=center + position*math.cos(lead) - velocity/omega*math.sin(lead),
+                  velocity_deg_s=velocity*math.cos(lead) + position*omega*math.sin(lead))
+    return result
+
+
 class SerialWorkbenchHub:
     def __init__(self):
         self.ser: Optional[serial.Serial] = None
@@ -498,6 +531,7 @@ class SerialWorkbenchHub:
                                    "target_q16": target, "target_deg": target_deg,
                                    "effective_target_deg": eff_deg,
                                    "drive_amplitude_deg": drive_amp_deg if state["mode"] == 3 else None,
+                                   "reference": mode3_reference(state) if state["mode"] == 3 else None,
                                    "duration_ms": state["duration_ms"], "start_time": now, "source": "board"}
             self.broadcast({"type": "board_state", "board": state, "trajectory": self.traj_state,
                             "params": self.current_params, "trim": self.m1_trim,

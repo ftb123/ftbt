@@ -9,7 +9,7 @@ J280 姿态控制系统 —— HTML5 实时波形与在线调参工作台后台�
 核心职责:
   1. 完整对齐最新 FPGA 串口协议 (uart_cmd_rx.v & uart_telemetry.v, 115200 8-N-1):
      - 解析 20Hz 全状态遥测帧 (含 PLS*0.09° 高精度转臂角、PK1~PK4 分量及 DBG:FL/DZ/TP/V 白盒字段)
-     - [STATE] v1: 5Hz atomic 49-word state, CRC16; V/v queries after each command.
+     - [STATE] v1/v2: 5Hz atomic 49/53-word state, CRC16; V/v queries after each command.
      - Board snapshots own mode, target, configured/active gains and zero/trim/switches.
      - Legacy [PARAMS] / [M1TRIM] echoes remain supported.
      - 发送单字符即时控制指令 ('1','X','S','Z','C','M','R','P','U','+','-','[',']','<','>','{','}','T','F','G','H')
@@ -19,6 +19,7 @@ J280 姿态控制系统 —— HTML5 实时波形与在线调参工作台后台�
        * CMD=0x04: 12 字节轨迹控制帧 (target_alpha_q16, duration_ms, mode_sel, param_flags)
        * CMD=0x05: 6 字节开环零点偏置标定帧 (param_cal_en, param_cal_bias_8)
        * CMD=0x06: 6 字节 Mode 1 靶心微调帧 (param_mode1_trim_pulses [-50, +50])
+       * CMD=0x07/0x08: 8 字节 Mode 3 真实角度目标/补偿帧 (signed rad Q16)
   2. 提供轻量级多线程 HTTP + SSE (Server-Sent Events) 实时流服务，零外部 Web 框架依赖；
   3. 自动以 Edge/Chrome 独立桌面应用窗口 (--app 模式) 拉起 tools/gui_tuner.html。
 =============================================================================
@@ -140,6 +141,8 @@ def mode3_phase(state):
         return 'stopped'
     if state['fsm'] == 1:
         return 'balancing'
+    if state.get('mode3_control_flags', 0) & 1:
+        return 'manual'
     if not state['flags'] & (1 << 11):
         return 'returning'
     return 'tracking' if state['flags'] & (1 << 12) else 'ramping'
@@ -154,10 +157,18 @@ def mode3_reference(state):
     """
     degrees = 180.0 / (math.pi * 65536.0)
     legacy_degrees = degrees * SCALE_4000_1040
+    if state.get('version', 1) >= 2:
+        manual = bool(state['mode3_control_flags'] & 1)
+        if manual:
+            return dict(position_deg=state['mode3_live_target_q16'] * degrees,
+                        velocity_deg_s=0.0, center_deg=0.0, steady=True,
+                        control_position_deg=state['mode3_applied_reference_q16'] * legacy_degrees)
     trim = state['trim_applied']
     trim_scale = 103 if state['flags'] & (1 << 14) else 399
-    center = trim * DEG_PER_PULSE
+    center = 0.0 if state.get('version', 1) >= 2 else trim * DEG_PER_PULSE
     control = (state['alpha_ref_q16'] + trim * trim_scale) * legacy_degrees
+    if state.get('version', 1) >= 2:
+        control = state['mode3_applied_reference_q16'] * legacy_degrees
     ready = bool(state['flags'] & (1 << 11) and state['flags'] & (1 << 12))
     result = dict(position_deg=None, velocity_deg_s=None, center_deg=center,
                   control_position_deg=control, steady=ready)
@@ -459,6 +470,23 @@ class SerialWorkbenchHub:
         pkt = struct.pack(">BBB", CMD_SYNC_BYTE1, CMD_SYNC_BYTE2, CMD_M1_TRIM) + payload + struct.pack(">B", chk)
         return self._write_bytes(pkt, f"CMD=0x06 M1_TRIM={t:+d} pulses (target={MODE1_BASE_PULSES + t})")
 
+    def send_mode3_value(self, command: int, value_deg: float) -> Tuple[bool, str]:
+        """Independent physical reference/offset; board readback owns confirmation."""
+        with self.command_lock:
+            limit = 360.0 if command == 0x07 else 30.0
+            if command not in (0x07, 0x08) or not math.isfinite(value_deg) or abs(value_deg) > limit:
+                return False, f"角度须为 ±{limit:g}° 范围内的有限数值"
+            state = self.board_state
+            if not self.is_connected() or not state or time.time() - self.board_received_at > 1.2:
+                return False, "请连接板卡并等待新鲜状态回读"
+            if state.get('version', 1) < 2:
+                return False, "当前固件不支持 Mode 3 独立目标与角度补偿"
+            if state['mode'] != 3:
+                return False, "请先切入 Mode 3"
+            payload = struct.pack(">i", round(math.radians(value_deg) * 65536))
+            packet = bytes((0xAA, 0x55, command)) + payload + bytes(((command + sum(payload)) & 255,))
+            return self._write_bytes(packet, f"Mode 3 {'目标' if command == 7 else '角度补偿'} {value_deg:+.2f}° · 等待板卡回读")
+
     # -------------------------------------------------------------------------
     # 后台串口接收与协议解析主循环
     # -------------------------------------------------------------------------
@@ -539,9 +567,18 @@ class SerialWorkbenchHub:
                 else:
                     target_deg = (target * 180.0 / (math.pi * 65536.0)) * SCALE_4000_1040
                     eff_deg = target_deg
+                amplitude_deg = target * 180.0 / (math.pi * 65536.0) if state['mode'] == 3 else None
+                manual = state['mode'] == 3 and bool(state.get('mode3_control_flags', 0) & 1)
+                live_deg = state.get('mode3_live_target_q16', 0) * 180.0 / (math.pi * 65536.0)
+                offset_deg = state.get('mode3_offset_q16', 0) * 180.0 / (math.pi * 65536.0)
+                if manual:
+                    target_deg = eff_deg = live_deg
                 self.traj_state = {"slot": state["mode"], "mode_sel": [0, 1, 3, 2][state["mode"]],
                                    "target_q16": target, "target_deg": target_deg,
                                    "effective_target_deg": eff_deg,
+                                   "amplitude_deg": amplitude_deg, "source_mode": "manual" if manual else "sine",
+                                   "live_target_deg": live_deg, "offset_deg": offset_deg,
+                                   "live_supported": state.get('version', 1) >= 2,
                                    "drive_amplitude_deg": drive_amp_deg if state["mode"] == 3 else None,
                                    "reference": mode3_reference(state) if state["mode"] == 3 else None,
                                    "phase": mode3_phase(state) if state["mode"] == 3 else None,
@@ -793,6 +830,16 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, OverflowError):
                 ok, msg = False, "目标角度、时长或模式格式无效"
             self._send_json({"ok": ok, "msg": msg, "trajectory": HUB.traj_state})
+            return
+
+        if path in ("/api/mode3/live", "/api/mode3/offset"):
+            key = "target_deg" if path.endswith("/live") else "offset_deg"
+            try:
+                value = float(body[key])
+                ok, msg = HUB.send_mode3_value(0x07 if key == "target_deg" else 0x08, value)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                ok, msg = False, "请填写有效的角度数值"
+            self._send_json({"ok": ok, "msg": msg})
             return
 
         if path == "/api/cal_bias":

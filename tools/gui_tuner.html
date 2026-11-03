@@ -940,6 +940,24 @@
               <button id="btnMode3Send" class="btn btn-primary" onclick="sendMode3Amplitude()">设置振幅并切入</button>
               <button id="btnMode3Step" class="btn" onclick="sendCharCmd('Z')" disabled>SW2 · 振幅 +5°</button>
             </div>
+            <hr style="border:0;border-top:1px solid #334155;margin:14px 0;">
+            <label for="mode3OffsetDeg">角度误差补偿（真实 °）</label>
+            <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+              <input id="mode3OffsetDeg" type="number" min="-30" max="30" step="0.5" value="0" style="width:90px;" onkeydown="if(event.key==='Enter') sendMode3Offset()">
+              <button class="btn m3-live" onclick="sendMode3OffsetStep(-1)" disabled>−1°</button>
+              <button class="btn m3-live" onclick="sendMode3OffsetStep(1)" disabled>+1°</button>
+              <button id="btnMode3Offset" class="btn m3-live" onclick="sendMode3Offset()" disabled>应用补偿</button>
+              <button class="btn m3-live" onclick="sendMode3Offset(0)" disabled>归零补偿</button>
+            </div>
+            <p style="font-size:11px;line-height:1.7;color:var(--text-secondary);">例如 +4° 只偏移控制参考；编码器零点和蓝色理想目标不变。补偿范围 ±30°。</p>
+            <label for="mode3LiveDeg">蓝线目标（真实 °）</label>
+            <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+              <input id="mode3LiveDeg" type="number" min="-360" max="360" step="0.1" value="0" style="width:90px;" onkeydown="if(event.key==='Enter') sendMode3Live()">
+              <button id="btnMode3Live" class="btn m3-live" onclick="sendMode3Live()" disabled>设置并保持</button>
+              <button id="btnMode3Resume" class="btn m3-live" onclick="sendMode3Amplitude()" disabled>恢复正弦</button>
+            </div>
+            <div id="mode3LiveReadback" style="font-size:12px;color:#38bdf8;margin-top:10px;">等待新版固件回读</div>
+            <p style="font-size:11px;line-height:1.7;color:var(--text-secondary);">标准圆中拖动蓝色目标线（停机时可从 0° 标线开始），连续下发目标，松手保持最后角度；点击“恢复正弦”返回自动轨迹。蓝线可提前表示期望角度，绿线显示板内限速后的执行参考。</p>
             <div id="mode3SentAmplitude" style="color:#c084fc;font-size:13px;margin-top:12px;">等待板卡振幅回读</div>
             <p style="font-size:11px;line-height:1.7;color:var(--text-secondary);margin-top:8px;">范围 0°～360°，0° 为零振幅。修改后先平滑回零再起振；SW2 超过 360° 回到 0°，不会清零编码器。蓝虚线为目标轨迹，绿线为板内执行参考，金线为真实实测角度；回零与起振阶段暂不绘制理想正弦。</p>
           </div>
@@ -1196,6 +1214,15 @@ const HW_MODES = [
 
 let currentModeSlot = null;
 let trajectoryBusy = false;
+let circleGeometry = null;
+let mode3Drag = null;
+let mode3Preview = null;
+let mode3Queued = null;
+let mode3Sending = false;
+let mode3RequestPromise = Promise.resolve();
+let mode3SendTimer = null;
+let mode3LastSend = 0;
+let mode3QueueGeneration = 0;
 let mode1AppliedTrim = 0;
 let boardSnapshot = null;
 let lastBoardAt = 0;
@@ -1306,9 +1333,10 @@ function formatDegrees(value, places = 2) {
 }
 
 function applyTrajectoryState(state) {
+  if (!state || state.slot !== 3) cancelMode3Drag();
   currentModeSlot = state ? state.slot : null;
   const known = state && HW_MODES[state.slot];
-  const suffix = known && (state.slot === 2 || state.slot === 3) ? ' · ' + (state.slot === 3 ? '±' + Math.abs(state.target_deg).toFixed(2) + '°' : formatDegrees(state.target_deg)) : '';
+  const suffix = known && (state.slot === 2 || state.slot === 3) ? ' · ' + (state.slot === 3 ? '±' + Math.abs(state.amplitude_deg ?? state.target_deg).toFixed(2) + '°' : formatDegrees(state.target_deg)) : '';
   const label = known ? HW_MODES[state.slot].name + suffix : '模式待指定';
   document.getElementById('btnModeCycle').textContent = known ? `🔄 Mode ${state.slot}${suffix}` : '🔄 模式待指定';
   document.getElementById('btnModeSidebar').textContent = `🔄 板卡: ${label} · 点击切换`;
@@ -1316,10 +1344,12 @@ function applyTrajectoryState(state) {
   document.getElementById('btnSw2').textContent = !known ? '📐 SW2 / Z · 依模式执行' : state.slot === 2 ? '📐 SW2 / Z · 目标 +5°' : state.slot === 3 ? '📐 SW2 / Z · 振幅 +5°' : '📐 SW2 / Z · 编码器归零';
   document.getElementById('btnMode2Step').disabled = !known || state.slot !== 2 || trajectoryBusy;
   document.getElementById('mode2SentTarget').textContent = known && state.slot === 2 ? `板卡当前目标：${formatDegrees(state.target_deg)}` : 'Mode 2 未激活 · 发送目标后切入';
-  document.getElementById('mode3SentAmplitude').textContent = known && state.slot === 3 ? `板卡当前振幅：±${Math.abs(state.target_deg).toFixed(2)}° · ${({stopped:'已停机',protected:'保护停机',balancing:'起摆／等待平衡',returning:'回零／等待接入',ramping:'起振展开',tracking:'跟踪中 · 0.2 Hz'})[state.phase] || '等待状态'}` : 'Mode 3 未激活 · 发送振幅后切入';
+  document.getElementById('mode3SentAmplitude').textContent = known && state.slot === 3 ? `板卡当前振幅：±${Math.abs(state.amplitude_deg ?? state.target_deg).toFixed(2)}° · ${({stopped:'已停机',protected:'保护停机',balancing:'起摆／等待平衡',returning:'回零／等待接入',ramping:'起振展开',tracking:'跟踪中 · 0.2 Hz',manual:'手动轨迹／保持'})[state.phase] || '等待状态'}` : 'Mode 3 未激活 · 发送振幅后切入';
   activeTraj = {
     mode: known ? state.mode_sel : null,
     targetDeg: known ? state.target_deg : 0,
+    amplitudeDeg: known ? state.amplitude_deg : 25,
+    sourceMode: known ? state.source_mode : null,
     effectiveTargetDeg: known ? state.effective_target_deg : NaN,
     reference: known ? state.reference : null,
     startDeg: latestAlphaDeg,
@@ -1329,7 +1359,7 @@ function applyTrajectoryState(state) {
   if (known && !boardPending && document.getElementById('trajModeSel').dataset.dirty !== '1') {
     document.getElementById('trajModeSel').value = String(state.slot === 2 ? 3 : state.mode_sel);
     const targetInput = document.getElementById('trajTargetDeg');
-    if (document.activeElement !== targetInput && targetInput.dataset.dirty !== '1') targetInput.value = state.target_deg.toFixed(2);
+    if (document.activeElement !== targetInput && targetInput.dataset.dirty !== '1') targetInput.value = (state.slot === 3 ? (state.amplitude_deg ?? state.target_deg) : state.target_deg).toFixed(2);
     document.getElementById('trajTargetDeg').disabled = state.slot !== 2 && state.slot !== 3;
     document.getElementById('trajTargetLabel').textContent = state.slot === 3 ? '振幅（真实角度 °）' : '目标角度 (°)';
     targetInput.min = state.slot === 3 ? '0' : '-360';
@@ -1337,7 +1367,17 @@ function applyTrajectoryState(state) {
   const mode2Input = document.getElementById('mode2TargetDeg');
   if (known && !boardPending && state.slot === 2 && document.activeElement !== mode2Input && mode2Input.dataset.dirty !== '1') mode2Input.value = state.target_deg.toFixed(2);
   const amplitudeInput = document.getElementById('mode3AmplitudeDeg');
-  if (known && !boardPending && state.slot === 3 && document.activeElement !== amplitudeInput && amplitudeInput.dataset.dirty !== '1') amplitudeInput.value = state.target_deg.toFixed(2);
+  if (known && !boardPending && state.slot === 3 && document.activeElement !== amplitudeInput && amplitudeInput.dataset.dirty !== '1') amplitudeInput.value = (state.amplitude_deg ?? state.target_deg).toFixed(2);
+  if (known && state.slot === 3) {
+    for (const [id, value] of [['mode3OffsetDeg', state.offset_deg], ['mode3LiveDeg', state.live_target_deg]]) {
+      const input = document.getElementById(id);
+      if (!mode3Drag && document.activeElement !== input && input.dataset.dirty !== '1' && Number.isFinite(value)) input.value = value.toFixed(2);
+      if (!boardPending && Math.abs(input.valueAsNumber - value) < .01) input.dataset.dirty = '0';
+    }
+    document.getElementById('mode3LiveReadback').textContent = !state.live_supported ? '当前固件不支持独立补偿与蓝线控制' :
+      `板卡：${state.source_mode === 'manual' ? '手动／保持 ' + formatDegrees(state.live_target_deg) : '自动正弦'} · 补偿 ${formatDegrees(state.offset_deg)}`;
+    if (mode3Preview !== null && !mode3Drag && !mode3Sending && mode3Queued === null && state.source_mode === 'manual' && Math.abs(state.live_target_deg - mode3Preview) < .01) mode3Preview = null;
+  }
   resizeCanvas();
 }
 
@@ -1353,6 +1393,7 @@ function updateSyncBadge() {
   document.getElementById('paramSourceLabel').textContent = paramsDirty ? '输入草稿 · 尚未下发' : boardPending ? '已发送 · 等待板卡回读' : fresh ? '板卡当前配置 · 实际增益见状态同步' : '等待板卡配置回读';
   document.getElementById('btnMode2Step').disabled = currentModeSlot !== 2 || !fresh || trajectoryBusy;
   document.getElementById('btnMode3Step').disabled = currentModeSlot !== 3 || !fresh || trajectoryBusy;
+  document.querySelectorAll('.m3-live').forEach(button => { button.disabled = !mode3CanControl() || trajectoryBusy; });
   if (!fresh && lastBoardAt) document.getElementById('activeModeTag').textContent = '状态已过期';
 }
 
@@ -1376,7 +1417,7 @@ function onBoardState(message) {
   const mode2Input = document.getElementById('mode2TargetDeg');
   if (!boardPending && b.mode === 2 && Math.abs(mode2Input.valueAsNumber - message.trajectory.target_deg) < 0.01) mode2Input.dataset.dirty = '0';
   const amplitudeInput = document.getElementById('mode3AmplitudeDeg');
-  if (!boardPending && b.mode === 3 && Math.abs(amplitudeInput.valueAsNumber - message.trajectory.target_deg) < 0.01) amplitudeInput.dataset.dirty = '0';
+  if (!boardPending && b.mode === 3 && Math.abs(amplitudeInput.valueAsNumber - (message.trajectory.amplitude_deg ?? message.trajectory.target_deg)) < 0.01) amplitudeInput.dataset.dirty = '0';
   const calBox = document.getElementById('chkCalEn');
   const calNumber = document.getElementById('num_CAL_BIAS');
   const calRange = document.getElementById('rng_CAL_BIAS');
@@ -1385,7 +1426,7 @@ function onBoardState(message) {
     calNumber.value = b.cal_bias; calRange.value = b.cal_bias;
   }
   document.getElementById('boardStateSummary').textContent =
-    `Mode ${b.mode} · ${b.mode === 3 ? '振幅 ±' + Math.abs(message.trajectory.target_deg).toFixed(2) + '°' : '目标 ' + formatDegrees(message.trajectory.target_deg)} · ${flags & 1 ? '电机使能' : '电机停机'}\n` +
+    `Mode ${b.mode} · ${b.mode === 3 ? '振幅 ±' + Math.abs(message.trajectory.amplitude_deg ?? message.trajectory.target_deg).toFixed(2) + '°' : '目标 ' + formatDegrees(message.trajectory.target_deg)} · ${flags & 1 ? '电机使能' : '电机停机'}\n` +
     `板卡闭环参考 ${formatDegrees(message.trajectory.reference?.control_position_deg ?? message.trajectory.effective_target_deg)}\n` +
     `配置零点 ${b.zero_config} / 有效零点 ${b.zero_effective}\n` +
     `实际增益 K1 ${b.active_k1} / K2 ${b.active_k2} / K3 ${b.active_k3} / K4 ${b.active_k4}\n` +
@@ -1411,12 +1452,14 @@ async function submitTrajectory(modeSel, targetDeg, durationMs = 1024) {
     setStatus('请输入 -360°～360° 之间的有效目标角度');
     return;
   }
+  cancelMode3Drag();
   trajectoryBusy = true;
   document.getElementById('btnMode2Send').disabled = true;
   document.getElementById('btnMode2Step').disabled = true;
   document.getElementById('btnMode3Send').disabled = true;
   document.getElementById('btnMode3Step').disabled = true;
   try {
+    await mode3RequestPromise.catch(() => {});
     const res = await fetch('/api/traj', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ target_deg: targetDeg, duration_ms: durationMs, mode_sel: modeSel, ff: modeSel !== 3 })
@@ -1453,6 +1496,111 @@ async function sendMode3Amplitude() {
   if (ok) input.dataset.dirty = '0';
 }
 
+function mode3CanControl() {
+  return isConnected && boardSnapshot?.version >= 2 && currentModeSlot === 3 && Date.now()/1000 - lastBoardAt < 1.2;
+}
+
+function cancelMode3Drag() {
+  mode3QueueGeneration++;
+  mode3Queued = null;
+  mode3Preview = null;
+  clearTimeout(mode3SendTimer);
+  mode3SendTimer = null;
+  if (mode3Drag && scopeCanvas?.hasPointerCapture(mode3Drag.id)) scopeCanvas.releasePointerCapture(mode3Drag.id);
+  mode3Drag = null;
+}
+
+async function sendMode3Offset(preset) {
+  const input = document.getElementById('mode3OffsetDeg');
+  const value = preset === undefined ? input.valueAsNumber : preset;
+  if (!mode3CanControl() || !Number.isFinite(value) || Math.abs(value) > 30) { setStatus('请在已同步的 Mode 3 输入 ±30° 范围内补偿'); return; }
+  try {
+    const data = await (await fetch('/api/mode3/offset', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({offset_deg:value})})).json();
+    if (data.ok) { input.value = value.toFixed(2); input.dataset.dirty = '0'; boardPending = true; lastCommandAt = Date.now()/1000; }
+    setStatus(data.msg); updateSyncBadge();
+  } catch (err) { setStatus('补偿发送失败：' + err.message); }
+}
+
+function sendMode3OffsetStep(step) {
+  const value = document.getElementById('mode3OffsetDeg').valueAsNumber;
+  sendMode3Offset(value + step);
+}
+
+function sendMode3Live() {
+  const value = document.getElementById('mode3LiveDeg').valueAsNumber;
+  if (!mode3CanControl() || !Number.isFinite(value) || Math.abs(value) > 360) { setStatus('请在已同步的 Mode 3 输入 ±360° 范围内目标'); return; }
+  mode3Preview = value;
+  mode3Queued = value;
+  flushMode3Target();
+}
+
+async function flushMode3Target() {
+  if (mode3Sending || mode3Queued === null) return;
+  if (!mode3CanControl() || trajectoryBusy) { cancelMode3Drag(); return; }
+  const wait = 100 - (performance.now() - mode3LastSend);
+  if (wait > 0) { clearTimeout(mode3SendTimer); mode3SendTimer = setTimeout(flushMode3Target, wait); return; }
+  const target = mode3Queued;
+  const generation = mode3QueueGeneration;
+  mode3Queued = null;
+  mode3Sending = true;
+  mode3LastSend = performance.now();
+  try {
+    mode3RequestPromise = fetch('/api/mode3/live', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target_deg:target})}).then(response => response.json());
+    const data = await mode3RequestPromise;
+    if (generation !== mode3QueueGeneration) return;
+    if (data.ok) { boardPending = true; lastCommandAt = Date.now()/1000; document.getElementById('mode3LiveDeg').dataset.dirty = '0'; }
+    else { cancelMode3Drag(); }
+    setStatus(data.msg); updateSyncBadge();
+  } catch (err) { if (generation === mode3QueueGeneration) { cancelMode3Drag(); setStatus('蓝线目标发送失败：' + err.message); } }
+  finally { mode3Sending = false; if (mode3Queued !== null) flushMode3Target(); }
+}
+
+function initMode3Dragging() {
+  scopeCanvas.style.touchAction = 'none';
+  function point(e) {
+    const box = scopeCanvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+    return {x:(e.clientX-box.left)*scopeCanvas.width/dpr/box.width, y:(e.clientY-box.top)*scopeCanvas.height/dpr/box.height};
+  }
+  function move(e) {
+    if (!mode3Drag || e.pointerId !== mode3Drag.id) return;
+    if (!mode3CanControl()) { cancelMode3Drag(); return; }
+    const p = point(e), g = circleGeometry;
+    if (Math.hypot(p.x-g.cx,p.y-g.cy) < 15) return;
+    let angle = Math.atan2(p.y-g.cy,p.x-g.cx)*180/Math.PI - 90;
+    angle += 360*Math.round((mode3Drag.last-angle)/360);
+    angle = Math.max(-360,Math.min(360,angle));
+    mode3Drag.last = angle;
+    mode3Preview = angle;
+    document.getElementById('mode3LiveDeg').value = angle.toFixed(2);
+    mode3Queued = angle;
+    flushMode3Target(); requestScopeRedraw();
+    e.preventDefault();
+  }
+  scopeCanvas.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || !mode3CanControl() || trajectoryBusy || !circleGeometry || scopeViewMode === 'time') return;
+    const p = point(e), g = circleGeometry;
+    let ref = computeCurrentRefDeg(Date.now()/1000);
+    if (!Number.isFinite(ref)) ref = 0;
+    const rad = (ref+90)*Math.PI/180, dx = p.x-g.cx, dy = p.y-g.cy;
+    const along = dx*Math.cos(rad)+dy*Math.sin(rad), across = Math.abs(-dx*Math.sin(rad)+dy*Math.cos(rad));
+    if (along < g.rNom*.2 || along > g.rNom+22 || across > 18) return;
+    mode3Drag = {id:e.pointerId,last:ref};
+    scopeCanvas.setPointerCapture(e.pointerId);
+    move(e);
+  });
+  scopeCanvas.addEventListener('pointermove', move);
+  scopeCanvas.addEventListener('pointerup', e => {
+    if (!mode3Drag || e.pointerId !== mode3Drag.id) return;
+    move(e);
+    scopeCanvas.releasePointerCapture(e.pointerId);
+    mode3Drag = null;
+    flushMode3Target();
+  });
+  scopeCanvas.addEventListener('pointercancel', e => {
+    if (mode3Drag?.id === e.pointerId) { mode3Drag = null; flushMode3Target(); }
+  });
+}
+
 function onTrajModeChange() {
   document.getElementById('trajModeSel').dataset.dirty = '1';
   const mode = Number(document.getElementById('trajModeSel').value);
@@ -1472,7 +1620,7 @@ window.addEventListener('DOMContentLoaded', () => {
   applyTrajectoryState(null);
   fetchInitialStatus();
   connectSSE();
-  ['mode2TargetDeg', 'mode3AmplitudeDeg', 'trajTargetDeg'].forEach(id => document.getElementById(id).addEventListener('input', e => { e.target.dataset.dirty = '1'; }));
+  ['mode2TargetDeg', 'mode3AmplitudeDeg', 'mode3OffsetDeg', 'mode3LiveDeg', 'trajTargetDeg'].forEach(id => document.getElementById(id).addEventListener('input', e => { e.target.dataset.dirty = '1'; }));
   setInterval(updateSyncBadge, 250);
 
   window.addEventListener('keydown', (e) => {
@@ -1566,12 +1714,14 @@ function connectSSE() {
 // =============================================================================
 function computeCurrentRefDeg(nowSec) {
   if (activeTraj.mode === null) return NaN;
+  if (currentModeSlot === 3 && mode3CanControl() && mode3Preview !== null) return mode3Preview;
   if (currentModeSlot === 3 && boardSnapshot) {
     const ref = activeTraj.reference;
     const elapsed = Math.max(0, nowSec - lastBoardAt);
     if (elapsed > 1.2 || !ref) return NaN;
     // Return/startup is not a steady sine; do not fabricate a target wave.
     if (!ref.steady || !Number.isFinite(ref.position_deg)) return NaN;
+    if (activeTraj.sourceMode === 'manual') return ref.position_deg;
     const omega = 2 * Math.PI * 0.2;
     const dt = Math.min(elapsed, 0.25);
     return ref.center_deg + (ref.position_deg - ref.center_deg) * Math.cos(omega * dt)
@@ -1692,6 +1842,7 @@ function initScopeCanvas() {
   ro.observe(scopeCanvas.parentElement);
   resizeCanvas();
 
+  initMode3Dragging();
   scopeCanvas.addEventListener('mousemove', (e) => {
     const rect = scopeCanvas.getBoundingClientRect();
     hoverMouseX = e.clientX - rect.left;
@@ -2007,6 +2158,7 @@ function drawStandardCircle(ctx, x0, y0, w, h) {
   const maxR = Math.max(65, Math.min(w - (isNarrow ? 40 : 72), h - 68) * (isNarrow ? 0.43 : 0.46));
   const rNom = maxR * 0.74;
   const rScale = maxR * 0.012;
+  circleGeometry = {cx, cy, rNom, maxR};
 
   // 极坐标转换核心公式: 0°置于正下方 (+90° / 6点钟方向)，顺时针方向角度递增
   const degToRad = (deg) => (deg + 90.0) * Math.PI / 180.0;
@@ -2056,7 +2208,7 @@ function drawStandardCircle(ctx, x0, y0, w, h) {
   }
 
   // 关键控制目标角度与彩色标识
-  const sineAmplitude = currentModeSlot === 3 ? activeTraj.targetDeg : Number(document.getElementById('mode3AmplitudeDeg').value);
+  const sineAmplitude = currentModeSlot === 3 ? activeTraj.amplitudeDeg : Number(document.getElementById('mode3AmplitudeDeg').value);
   const keyAngles = [
     { deg: 0,   label: '0° (基准)',                               color: 'rgba(56, 189, 248, 0.45)', textColor: '#38bdf8' },
     { deg: 120, label: isNarrow ? '+120° (M1)' : '+120° (Mode 1)', color: 'rgba(16, 185, 129, 0.60)', textColor: '#34d399' },
@@ -2116,8 +2268,10 @@ function drawStandardCircle(ctx, x0, y0, w, h) {
   const last = n > 0 ? scopeData[n - 1] : { al_p: 0, th: 0, ref: 0, pwm: 0, locked: false };
 
   // 目标位置引导标线 (含目标靶环)
-  if (Number.isFinite(last.ref)) {
-    const refRad = degToRad(last.ref);
+  const circleRef = computeCurrentRefDeg(Date.now() / 1000);
+  const visibleRef = Number.isFinite(circleRef) ? circleRef : (mode3CanControl() ? 0 : NaN);
+  if (Number.isFinite(visibleRef)) {
+    const refRad = degToRad(visibleRef);
     const refX = cx + rNom * Math.cos(refRad);
     const refY = cy + rNom * Math.sin(refRad);
 

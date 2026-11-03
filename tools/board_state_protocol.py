@@ -1,6 +1,7 @@
-"""[STATE] v1: atomic board snapshot, big-endian 32-bit words, CRC16/CCITT-FALSE.
+"""[STATE] v1/v2: atomic board snapshot, big-endian words, CRC16/CCITT-FALSE.
 
-Wire: [STATE] <392 uppercase hex digits>*<4 hex CRC digits>\r\n
+Wire: [STATE] <hex payload>*<4 hex CRC digits>\r\n
+v1: 49 words / 392 hex digits. v2: 53 words / 424 hex digits.
 Word 0: version (high 16) / total word count (low 16); word 1: snapshot sequence.
 Remaining words match the numbered read-only tap in j280_hw_top.v.
 """
@@ -57,7 +58,12 @@ STATE_FIELDS = (
     'query_seq',  # 45
     'zero_epoch',  # 46
 )
-UNSIGNED_FIELDS = {"uptime_ms", "mode", "fsm", "flags", "keys", "adc", "zero_config", "zero_effective", "dbg_flags", "uart_mode", "duration_ms", "query_seq", "zero_epoch"}
+STATE_FIELDS_V2 = STATE_FIELDS + (
+    'mode3_live_target_q16', 'mode3_offset_q16', 'mode3_control_flags',
+    'mode3_applied_reference_q16',
+)
+FIELDS_BY_VERSION = {1: STATE_FIELDS, 2: STATE_FIELDS_V2}
+UNSIGNED_FIELDS = {"uptime_ms", "mode", "fsm", "flags", "keys", "adc", "zero_config", "zero_effective", "dbg_flags", "uart_mode", "duration_ms", "query_seq", "zero_epoch", "mode3_control_flags"}
 STATE_PATTERN = re.compile(r"^\[STATE\] ([0-9A-Fa-f]+)\*([0-9A-Fa-f]{4})$")
 
 
@@ -70,15 +76,17 @@ def decode_state(line):
         payload = bytes.fromhex(match[1])
     except ValueError as exc:
         raise ValueError("Invalid state hex") from exc
-    if len(payload) != (len(STATE_FIELDS) + 2) * 4:
+    if len(payload) < 8 or len(payload) % 4:
         raise ValueError("Unexpected state payload length")
     if binascii.crc_hqx(payload, 0xFFFF) != int(match[2], 16):
         raise ValueError("State CRC mismatch")
-    words = struct.unpack(">" + "I" * (len(STATE_FIELDS) + 2), payload)
-    if words[0] >> 16 != 1 or words[0] & 0xFFFF != len(words):
+    words = struct.unpack(">" + "I" * (len(payload) // 4), payload)
+    version = words[0] >> 16
+    fields = FIELDS_BY_VERSION.get(version)
+    if fields is None or len(words) != len(fields) + 2 or words[0] & 0xFFFF != len(words):
         raise ValueError("Unsupported state version/length")
-    state = {"version": 1, "sequence": words[1]}
-    for key, value in zip(STATE_FIELDS, words[2:]):
+    state = {"version": version, "sequence": words[1]}
+    for key, value in zip(fields, words[2:]):
         state[key] = value if key in UNSIGNED_FIELDS or value < 0x80000000 else value - 0x100000000
     if state["mode"] > 3 or state["fsm"] > 3 or state["keys"] > 15:
         raise ValueError("Invalid state enum")

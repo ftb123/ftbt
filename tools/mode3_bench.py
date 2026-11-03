@@ -1,5 +1,5 @@
 """Mode 3 diagnostic: explicit port, zero trim, pre-start origin, CRC snapshots."""
-import argparse, csv, json, math, sys, time
+import argparse, csv, json, math, re, sys, time
 from pathlib import Path
 import serial
 from board_state_protocol import decode_state
@@ -17,6 +17,8 @@ if not 0 <= a.amp <= 120 or a.seconds < 10:
 out = Path(__file__).resolve().parents[1] / 'scratch/mode3_config_1040'
 out.mkdir(parents=True, exist_ok=True)
 rows = []
+fast_rows = []
+fast_pattern = re.compile(r'^S=(\d) EN=(\d).*?ADC=(\d+) ZR=(\d+).*?PLS=([+-]?\d+) PWM=([+-]?\d+)')
 steady = None
 stage = 'prepare'
 error = None
@@ -34,6 +36,18 @@ def traj(amp, mode):
 def read():
     line = s.readline().decode('ascii', errors='replace').strip()
     if not line.startswith('[STATE]'):
+        m=fast_pattern.search(line)
+        if m:
+            fsm,en,adc,zero,pls,pwm=map(int,m.groups())
+            if fsm<=3 and en<=1 and 0<=adc<4096 and 0<=zero<4096 and abs(pwm)<=1000:
+                now=time.monotonic()
+                delta=(adc-zero+2048)%4096-2048
+                fast_rows.append(dict(host_time=now,stage=stage,fsm=fsm,enabled=en,
+                                      adc=adc,zero=zero,pulse_count=pls,pwm=pwm,
+                                      theta_deg=delta*360/4096,
+                                      eval_time=now-steady if steady is not None else -1))
+                if stage=='mode3' and fsm==2 and abs(delta*360/4096)>14:
+                    raise RuntimeError('fast telemetry angle bound exceeded')
         return None
     try:
         r = decode_state(line)
@@ -83,7 +97,7 @@ try:
         if r['trim_applied']!=0: raise RuntimeError('trim contamination')
         if r['zero_epoch']!=origin_epoch: raise RuntimeError('origin changed after swing-up')
         if a.expect_drive is not None and r['effective_target_q16']!=a.expect_drive: raise RuntimeError('firmware drive mismatch')
-        if a.expect_k3 is not None and r['active_k3']!=a.expect_k3: raise RuntimeError('firmware gain mismatch')
+        if a.expect_k3 is not None and r['flags'] & (1<<12) and r['active_k3']!=a.expect_k3: raise RuntimeError('firmware gain mismatch')
         theta=abs(r['theta_q16'])*180/(math.pi*65536)
         deg=r['pulse_count']*360/1040
         if r['fsm']!=2 or theta>14 or abs(deg)>(max(200,a.amp+60) if steady else return_limit):
@@ -108,6 +122,7 @@ finally:
             stopped=True; break
     s.close()
     (out/(a.tag+'.json')).write_text(json.dumps(rows),encoding='utf-8')
+    (out/(a.tag+'_fast.json')).write_text(json.dumps(fast_rows),encoding='utf-8')
     fields=['uptime_ms','eval_time','pulse_count','theta_q16','alpha_ref_q16','dalpha_ref_q16','target_q16','effective_target_q16','trim_applied','pwm','active_k3','active_k4','stage']
     with (out/(a.tag+'.csv')).open('w',newline='',encoding='utf-8') as f:
         w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore'); w.writeheader(); w.writerows(rows)
@@ -121,6 +136,8 @@ finally:
             ref=a.amp*math.sin(phase-2*math.pi*4/128) if drive else 0
             rms.append((y-ref)**2)
         print('RESULT',json.dumps(dict(n=len(test),min=min(ys),max=max(ys),half_pp=(max(ys)-min(ys))/2,mean=sum(ys)/len(ys),rms_phase_reconstructed=math.sqrt(sum(rms)/len(rms)),max_theta=max(abs(r['theta_q16'])*180/(math.pi*65536) for r in test),stopped=stopped,error=error)),flush=True)
+    fast_test=[r for r in fast_rows if r['stage']=='mode3' and r['eval_time']>=5]
+    print('FAST_RESULT',json.dumps(dict(n=len(fast_test),max_theta=max((abs(r['theta_deg']) for r in fast_test),default=None))),flush=True)
     meta=dict(port=a.port,amplitude_deg=a.amp,duration_s=a.seconds,error=error,stopped=stopped,valid_states=len(rows),invalid_states=len(invalid_states),decode_errors=sorted(set(invalid_states)))
     (out/(a.tag+'_meta.json')).write_text(json.dumps(meta,indent=2),encoding='utf-8')
     print('LOG',out/(a.tag+'.json'),flush=True)

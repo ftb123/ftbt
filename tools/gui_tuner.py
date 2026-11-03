@@ -141,6 +141,8 @@ def mode3_phase(state):
         return 'stopped'
     if state['fsm'] == 1:
         return 'balancing'
+    if state.get('mode3_control_flags', 0) & 2:
+        return 'returning'
     if state.get('mode3_control_flags', 0) & 1:
         return 'manual'
     if not state['flags'] & (1 << 11):
@@ -579,6 +581,7 @@ class SerialWorkbenchHub:
                                    "amplitude_deg": amplitude_deg, "source_mode": "manual" if manual else "sine",
                                    "live_target_deg": live_deg, "offset_deg": offset_deg,
                                    "live_supported": state.get('version', 1) >= 2,
+                                   "return_pending": bool(state.get('mode3_control_flags', 0) & 2),
                                    "drive_amplitude_deg": drive_amp_deg if state["mode"] == 3 else None,
                                    "reference": mode3_reference(state) if state["mode"] == 3 else None,
                                    "phase": mode3_phase(state) if state["mode"] == 3 else None,

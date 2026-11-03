@@ -21,7 +21,17 @@
 
 **2026-11-02 最新交接：先统一真实角度口径、排查 Mode 3；本节优先于下方历史调参记录。Mode 0 禁改约束继续有效。**
 
-### 0.0 2026-11-03 最新：Mode 3 独立角度补偿与蓝线目标（优先于下方历史状态）
+### 0.0 2026-11-03 最新修复：Mode 3 起摆捕获不能抹掉回零任务
+
+- 用户反馈先选 Mode 3 再起摆后原地维持、不会回零或进入下一步。已用实际 RTL 仿真复现：旧 `traj_gen.sync_phase` 将 `s_target_pos_q16` 改成捕获角并清除 S 任务，正弦启动门控却等待实际回到零，形成等待。**此前 B512 的停机串口测试未覆盖这一时序，不能作为捕获后轨迹有效的证据。**
+- RTL 修复提交 **`872a498`**，仅修改 Mode 3 捕获路径及手动接入顺序。Mode 3 捕获/重新捕获从实际位置重新生成至零的 S 参考；Mode 0 原捕获语义和控制参数保持。回零未完成时手动目标排队，不再绕过回零；实际位置满足原中心门控后才按原限速接入。没有调增益、摩擦参数或验收公差。
+- Flash 当前 **User Code `0x0000CEF4`**，已写入、内容校验并通过 Reprogram 重新加载确认；约5.8秒收到新 CRC 状态。构建退出0，**Fmax 50.027 MHz、Warnings=0、Setup/Hold=0/0、DSP=20/20**。`build.tcl` 未改。
+- `[STATE]` v2 字长不变，`mode3_control_flags` **bit0=已请求手动目标，bit1=等待回零**；bit0 不再等同于已进入执行阶段。上位机显示“目标排队，等待回零”，运行中先显示回零阶段再显示手动保持。旧页面须刷新；后台服务已重新加载新代码。
+- 新增真实 RTL 定向回归 `src/mode3_capture_tb.sv` 和 `src/mode3_capture_top_tb.sv`，使用 Icarus Verilog 通过；覆盖预选/后选模式、正负侧回零、正弦接入、重新捕获、手动目标等待、K3=-7200位置反馈接通、补偿后目标计数、运行中负目标更新及 Mode 0 参考/K3 隔离。顶层用注入捕获和测量信号验证数字时序，**不是机械闭环稳定性仿真或实物验收**。便携工具位于 `scratch/mode3_config_1040/rtl_tools/iverilog/app/bin/`，未依赖失效的 ModelSim 许可证。
+- 上位机/协议离线 **26/26**；CEF4 停机串口8项检查、36帧CRC通过；HTTP上位机确认12°请求排队、+4°仅作用于执行参考。最终回读 **Mode0/FSM0/EN0/PWM0、补偿0、手动目标0、zero_epoch=0**。本轮未发送起摆或清零命令，未测试实物摆动。
+- 证据：`scratch/mode3_config_1040/capture_fix_build.log`、`capture_fix_flash_verify.log`、`capture_fix_flash_reload.json`、`capture_fix_protocol_verified_20261103.json`、`capture_fix_gui_queue_verified.json`、`capture_fix_final_stopped.json`。后续由用户实测启动和轨迹；不能把本次逻辑回归当作偏心已消除或实际回零性能达标。
+
+### 0.0.1 2026-11-03 独立补偿与蓝线目标历史（B512；捕获时序缺陷已在上节修复）
 
 - RTL 提交 **`8dda00b`**；SPI Flash 已实际写入并校验通过，重新加载后回读 **User Code `0x0000B512`**。构建退出码 0，**Fmax 51.822 MHz、Warnings=0、Setup/Hold=0/0、DSP=20/20**。本轮只做停机状态的串口及上位机验证，**未测试摆动效果，也未重新验收 Mode 0**。
 - Mode 0 控制逻辑、反馈换算及默认参数未改；Mode 1 靶心 Trim 保留。Mode 3 改用独立真实角度补偿，不再共享 Mode 1 Trim。默认补偿 **0°**，掉电后配置回到默认值。
@@ -34,7 +44,7 @@
 - **Flash 重加载需等待完整配置**：本次从 Reprogram 到新 CRC 状态约 **5.6s**，早先3s窗口不足，不能以该窗口无遥测认定启动失败。最终重新加载后是 Mode 0/FSM0/EN0/PWM0，补偿0、手动目标0。最近端口 COM9，连接前仍须枚举。MSPI 配置试验已撤回，`build.tcl` 与本轮修改前一致。
 - 诊断证据：`scratch/mode3_config_1040/live_protocol_verified_20261103.json`、`live_gui_drag_verified_20261103.json`、`live_flash_reload_verified_20261103.json`、`live_flash_verify.log`。本轮没有调用起摆脚本，没有给出偏心已消除或任意轨迹实物跟踪达标结论。先按用户流程 Mode 0 起摆前 Z，再起摆、切 Mode 3，由用户测试实际效果。
 
-### 0.0.1 2026-11-03 连续伺服诊断历史（保留实测数据；版本/烧录状态以下方历史口径记录）
+### 0.0.2 2026-11-03 连续伺服诊断历史（保留实测数据；版本/烧录状态以下方历史口径记录）
 
 - RTL 当前提交 **`ca3f96e`**，只修改 `src/j280_hw_top.v` 和 `src/traj_gen.v` 的拓展路径；Mode 0 的反馈、控制选通结果与默认参数保持原样，**本轮未重新验收 Mode 0**。
 - 当前 SRAM User Code **`0x0000E8D2`**。构建 **52.207 MHz、Warnings=0、Setup/Hold=0/0、DSP=20/20**；**未写入 SPI Flash**，掉电后不能假定仍是本版。

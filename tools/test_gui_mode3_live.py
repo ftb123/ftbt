@@ -66,6 +66,17 @@ class Mode3LiveTests(unittest.TestCase):
         self.assertEqual(trajectory['reference']['center_deg'],0)
         self.assertAlmostEqual(trajectory['offset_deg'],4,delta=.002)
 
+    def test_manual_target_reports_return_pending_until_capture_sequence_finishes(self):
+        self.hub._parse_and_dispatch(state_v2(2, fsm=2, flags=1,
+            mode3_control_flags=3, mode3_live_target_q16=13726))
+        self.assertEqual(self.hub.traj_state['source_mode'], 'manual')
+        self.assertEqual(self.hub.traj_state['phase'], 'returning')
+        self.assertTrue(self.hub.traj_state['return_pending'])
+        self.hub._parse_and_dispatch(state_v2(3, fsm=2, flags=1,
+            mode3_control_flags=1, mode3_live_target_q16=13726))
+        self.assertEqual(self.hub.traj_state['phase'], 'manual')
+        self.assertFalse(self.hub.traj_state['return_pending'])
+
     def test_sine_blue_center_ignores_compensation_and_old_mode1_trim(self):
         state = decode_state(state_v2(fsm=2, flags=1|(1<<11)|(1<<12), trim_applied=20,
             target_q16=28595,effective_target_q16=7435,alpha_ref_q16=7435,

@@ -1375,7 +1375,7 @@ function applyTrajectoryState(state) {
       if (!boardPending && Math.abs(input.valueAsNumber - value) < .01) input.dataset.dirty = '0';
     }
     document.getElementById('mode3LiveReadback').textContent = !state.live_supported ? '当前固件不支持独立补偿与蓝线控制' :
-      `板卡：${state.source_mode === 'manual' ? '手动／保持 ' + formatDegrees(state.live_target_deg) : '自动正弦'} · 补偿 ${formatDegrees(state.offset_deg)}`;
+      `板卡：${state.source_mode === 'manual' ? (state.return_pending ? '目标排队，等待回零 ' : '手动／保持 ') + formatDegrees(state.live_target_deg) : '自动正弦'} · 补偿 ${formatDegrees(state.offset_deg)}`;
     if (mode3Preview !== null && !mode3Drag && !mode3Sending && mode3Queued === null && state.source_mode === 'manual' && Math.abs(state.live_target_deg - mode3Preview) < .01) mode3Preview = null;
   }
   resizeCanvas();

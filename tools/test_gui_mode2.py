@@ -131,6 +131,20 @@ class Mode2ProtocolTests(unittest.TestCase):
         self.readback(3, mode=3, flags=0)
         self.assertIsNone(self.hub.traj_state['reference']['position_deg'])
 
+    def test_mode3_phase_comes_from_verified_board_flags(self):
+        for seq, flags, phase in ((1, 0, 'returning'), (2, 1 << 11, 'ramping'),
+                                  (3, (1 << 11) | (1 << 12), 'tracking')):
+            self.readback(seq, mode=3, fsm=2, flags=flags | 1)
+            self.assertEqual(self.hub.traj_state['phase'], phase)
+        self.readback(4, mode=3, fsm=0, flags=(1 << 11) | (1 << 12))
+        self.assertEqual(self.hub.traj_state['phase'], 'stopped')
+        self.readback(5, mode=3, fsm=1, flags=1)
+        self.assertEqual(self.hub.traj_state['phase'], 'balancing')
+        self.readback(6, mode=3, fsm=3, flags=1)
+        self.assertEqual(self.hub.traj_state['phase'], 'protected')
+        self.readback(7, mode=0, flags=0)
+        self.assertIsNone(self.hub.traj_state['phase'])
+
     def test_command_waits_for_matching_query_reply(self):
         self.readback(query_seq=10)
         self.hub.send_char_cmd("Z")

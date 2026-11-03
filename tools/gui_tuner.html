@@ -1316,7 +1316,7 @@ function applyTrajectoryState(state) {
   document.getElementById('btnSw2').textContent = !known ? '📐 SW2 / Z · 依模式执行' : state.slot === 2 ? '📐 SW2 / Z · 目标 +5°' : state.slot === 3 ? '📐 SW2 / Z · 振幅 +5°' : '📐 SW2 / Z · 编码器归零';
   document.getElementById('btnMode2Step').disabled = !known || state.slot !== 2 || trajectoryBusy;
   document.getElementById('mode2SentTarget').textContent = known && state.slot === 2 ? `板卡当前目标：${formatDegrees(state.target_deg)}` : 'Mode 2 未激活 · 发送目标后切入';
-  document.getElementById('mode3SentAmplitude').textContent = known && state.slot === 3 ? `板卡当前振幅：±${Math.abs(state.target_deg).toFixed(2)}° · 0.2 Hz` : 'Mode 3 未激活 · 发送振幅后切入';
+  document.getElementById('mode3SentAmplitude').textContent = known && state.slot === 3 ? `板卡当前振幅：±${Math.abs(state.target_deg).toFixed(2)}° · ${({stopped:'已停机',protected:'保护停机',balancing:'起摆／等待平衡',returning:'回零／等待接入',ramping:'起振展开',tracking:'跟踪中 · 0.2 Hz'})[state.phase] || '等待状态'}` : 'Mode 3 未激活 · 发送振幅后切入';
   activeTraj = {
     mode: known ? state.mode_sel : null,
     targetDeg: known ? state.target_deg : 0,

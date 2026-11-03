@@ -133,6 +133,18 @@ M1TRIM_ECHO_REGEX = re.compile(
 # =============================================================================
 # 2. 串口通信与 SSE 广播管理引擎
 # =============================================================================
+def mode3_phase(state):
+    if state['fsm'] == 3:
+        return 'protected'
+    if not state['flags'] & 1 or state['fsm'] == 0:
+        return 'stopped'
+    if state['fsm'] == 1:
+        return 'balancing'
+    if not state['flags'] & (1 << 11):
+        return 'returning'
+    return 'tracking' if state['flags'] & (1 << 12) else 'ramping'
+
+
 def mode3_reference(state):
     """Separate nominal physical sine from the compensated control reference.
 
@@ -532,6 +544,7 @@ class SerialWorkbenchHub:
                                    "effective_target_deg": eff_deg,
                                    "drive_amplitude_deg": drive_amp_deg if state["mode"] == 3 else None,
                                    "reference": mode3_reference(state) if state["mode"] == 3 else None,
+                                   "phase": mode3_phase(state) if state["mode"] == 3 else None,
                                    "duration_ms": state["duration_ms"], "start_time": now, "source": "board"}
             self.broadcast({"type": "board_state", "board": state, "trajectory": self.traj_state,
                             "params": self.current_params, "trim": self.m1_trim,

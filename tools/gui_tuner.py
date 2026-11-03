@@ -442,8 +442,9 @@ class SerialWorkbenchHub:
             target_q16 = int(round(abs(float(target_deg)) * math.pi / 180.0 * 65536.0))
             log_target_deg = abs(float(target_deg))
         else:
-            # Mode 2 (mode_sel=3): 自定义定点伺服 (接收标称度数 Q16)
-            target_q16 = int(round(float(target_deg) * math.pi / 180.0 * 65536.0))
+            # Mode 2 wire protocol retains the historical 4000-CPR control
+            # scale; the UI input and board readback are physical degrees.
+            target_q16 = int(round(math.radians(float(target_deg)) * 65536.0 / SCALE_4000_1040))
             log_target_deg = float(target_deg)
         dur = max(100, min(65535, int(duration_ms)))
         mode = max(0, min(3, int(mode_sel)))
@@ -568,7 +569,7 @@ class SerialWorkbenchHub:
                     eff_deg = 0.0
                 else:
                     target_deg = (target * 180.0 / (math.pi * 65536.0)) * SCALE_4000_1040
-                    eff_deg = target_deg
+                    eff_deg = (state["effective_target_q16"] * 180.0 / (math.pi * 65536.0)) * SCALE_4000_1040
                 amplitude_deg = target * 180.0 / (math.pi * 65536.0) if state['mode'] == 3 else None
                 manual = state['mode'] == 3 and bool(state.get('mode3_control_flags', 0) & 1)
                 live_deg = state.get('mode3_live_target_q16', 0) * 180.0 / (math.pi * 65536.0)

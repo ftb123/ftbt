@@ -60,16 +60,29 @@ class Mode2ProtocolTests(unittest.TestCase):
             q16, duration, mode, flags = decode_target(self.sink.packets[-2])
             self.assertEqual(self.sink.packets[-1], b"V")
             self.assertEqual((mode, duration, flags), (3, 1024, 0))
-            self.assertAlmostEqual(q16 / 65536, math.radians(target), delta=1 / 65536)
+            self.assertAlmostEqual(q16 / 65536 * (4000.0 / 1040.0), math.radians(target),
+                                   delta=(4000.0 / 1040.0) / 65536)
             self.assertIsNone(self.hub.traj_state)
 
     def test_unsolicited_mode_and_sw2_target_changes_come_from_board(self):
         self.readback(mode=2, mode2_target_q16=0)
         self.assertEqual(self.hub.traj_state["slot"], 2)
-        self.readback(2, mode=2, mode2_target_q16=5719)
-        self.assertAlmostEqual(self.hub.traj_state["target_deg"], 5 * (4000.0 / 1040.0), places=2)
+        self.readback(2, mode=2, mode2_target_q16=1487)
+        self.assertAlmostEqual(self.hub.traj_state["target_deg"], 5, places=2)
         self.assertEqual(self.hub.traj_state["source"], "board")
         self.assertEqual(self.sink.packets, [])
+
+    def test_physical_target_round_trips_through_board_readback(self):
+        for sequence, target in enumerate((0, 45, -45, 120, -120, 360, -360), start=1):
+            self.assertTrue(self.hub.send_traj_0x04(target, 1024, 3, False)[0])
+            q16, _, _, _ = decode_target(self.sink.packets[-2])
+            self.readback(sequence, mode=2, mode2_target_q16=q16)
+            self.assertAlmostEqual(self.hub.traj_state["target_deg"], target, delta=0.002)
+
+    def test_mode2_reports_requested_and_slewed_reference_separately(self):
+        self.readback(mode=2, mode2_target_q16=2974, effective_target_q16=1487)
+        self.assertAlmostEqual(self.hub.traj_state["target_deg"], 10, places=2)
+        self.assertAlmostEqual(self.hub.traj_state["effective_target_deg"], 5, places=2)
 
     def test_mode1_selection_does_not_depend_on_angle_payload(self):
         for angle in (0, 45, 120, 45 * 4000 / 1040):

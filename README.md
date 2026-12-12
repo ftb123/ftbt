@@ -1,7 +1,5 @@
 # 基于高云 FPGA 的旋转倒立摆实时姿态控制系统 (Gowin Furuta Pendulum LQI Control System)
 
-> **2026-11-01 阶段状态：** Flash 已写入 primary166 并经编程器校验，Mode 1 尚未稳定收敛到 45°；本次 Flash 冷启动待验证。下方既有指标为历史记录，最新结果和 RTL 位置见 [阶段交接](doc/agent/Mode1_primary166阶段收尾与交接_2026-11-01.md)。
-
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![FPGA](https://img.shields.io/badge/FPGA-Gowin%20GW2A--55C-orange.svg)](http://www.gowinsemi.com.cn/)
 [![Language](https://img.shields.io/badge/Language-Verilog--2001%20%7C%20Python-green.svg)]()
@@ -232,12 +230,14 @@ cd furuta_lqr_ctrl
 ```text
 .
 ├── README.md               ← 本文件 (项目总览、架构、快速上手与测试复现指南)
-├── AGENTS.md               ← AI Agent 与开发者交接指引 (包含 49+ 项编号缺陷闭环追溯)
+├── LICENSE                 ← MIT 开源许可证
 ├── .gitignore
+├── requirements.txt        ← Python 上位机串口依赖
+├── run_gui.bat             ← Windows 一键启动实时波形与在线调参工作台
 ├── furuta_lqr_ctrl/        ← FPGA RTL 主工程 (独立完整的硬件工程源码)
-│   ├── src/                8 个核心可综合模块 + CST 引脚约束 + SDC 时序约束 + 3 个单测 TB + 2 个 HIL 平台
-│   ├── sim_modelsim/       ModelSim 自动化编译回归入口 (run_all.bat / compile.do / modelsim.ini)
-│   ├── eda.ps1             EDA 统一运行入口脚本 (支持直接原生运行及 ASCII 兜底)
+│   ├── src/                核心可综合 RTL 模块、CST/SDC 约束、单元测试与 HIL 仿真平台
+│   ├── sim_modelsim/       ModelSim 自动化编译回归入口 (run_all.bat / compile.do)
+│   ├── eda.ps1             EDA 统一运行入口脚本 (build / regress / program / flash)
 │   ├── build.tcl           Gowin 自动化构建综合脚本
 │   └── furuta_lqr_ctrl.gprj 高云工程主配置文件
 ├── simulation/             ← Python 黄金动力学模型与算法工具链
@@ -247,10 +247,11 @@ cd furuta_lqr_ctrl
 │   ├── test_suite.py       6 项核心控制算法自动化验证套件
 │   ├── run_simulation.py   全流程闭环仿真与波形出图脚本
 │   └── fpga_fixed_point_guide.py 定点化推导与 Verilog 代码生成工具
-├── doc/                    ← 完整技术文档矩阵
-│   ├── human/              原理精析、实操指南、实物检测与调参手册
-│   └── agent/              合规审查报告、踩坑记录与缺陷全生命周期审计
-└── 赛题要求和芯片数据手册/   ← 竞赛赛题指南、高云官方 FAQ 问答、芯片数据手册
+└── tools/                  ← 上位机 GUI 调参台、串口测试与遥测分析脚本
+    ├── gui_tuner.py        本地串口服务与桌面工作台入口
+    ├── gui_tuner.html      HTML5 实时波形与在线调参前端界面
+    ├── hil_serial_tuner.py 串口在线闭环调参引擎
+    └── ...                 Mode 0/1/2/3 串口测试、评测与遥测分析工具
 ```
 
 ---

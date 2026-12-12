@@ -44,7 +44,21 @@ module uart_cmd_rx #(
     output reg                    cmd_reset_pulse,     // 'R'/'r': 恢复默认参数
     output reg                    cmd_motor_start_pulse,// 'S'/'s'/'1': 显式启动电机脉冲
     output reg                    cmd_motor_stop_pulse, // 'E'/'e'/'X'/'x'/'Q'/'q'/'0': 显式急停电机脉冲
+    output reg                    cmd_query_state_pulse, // V/v: complete read-only snapshot
+    output reg [31:0]             state_query_seq,
+    output reg [15:0]             param_duration_ms, // readback only; not a motion time limit
     output reg                    cmd_query_params_pulse, // 'P'/'p'/'?': 参数查询与回显脉冲
+    output reg                    cmd_servo_zero_hold_pulse, // 'F'/'f': Mode 1 diagnostic toggle (top-level gated)
+    output reg                    cmd_servo_linear_pulse, // 'G'/'g': Mode 1 position-shaping diagnostic
+    output reg                    cmd_servo_gain_pulse, // 'H'/'h': Mode 1 position-stiffness diagnostic
+    output reg                    cmd_mode1_trim_query_pulse,
+    output reg signed [7:0]       param_mode1_trim_pulses, // physical +120 deg / 347 counts plus [-50,+50] counts
+
+    // Mode 3 only, physical radians Q16. Neither command starts the motor.
+    // 0x07: live target [-360,+360] deg; 0x08: compensation [-30,+30] deg.
+    output reg signed [31:0] param_mode3_live_q16,
+    output reg signed [31:0] param_mode3_offset_q16,
+    output reg cmd_mode3_live_pulse,
 
     // 动态在线调参寄存器输出 (CMD=0x01)
     output reg  signed [17:0]     param_k1_18,
@@ -212,6 +226,15 @@ module uart_cmd_rx #(
             cmd_motor_start_pulse    <= 1'b0;
             cmd_motor_stop_pulse     <= 1'b0;
             cmd_query_params_pulse   <= 1'b0;
+            cmd_query_state_pulse    <= 1'b0;
+            cmd_servo_zero_hold_pulse <= 1'b0;
+            cmd_servo_linear_pulse <= 1'b0;
+            cmd_servo_gain_pulse <= 1'b0;
+            cmd_mode1_trim_query_pulse <= 1'b0;
+            cmd_mode3_live_pulse <= 1'b0;
+            param_mode1_trim_pulses <= 8'sd0;
+            param_mode3_live_q16 <= 32'sd0;
+            param_mode3_offset_q16 <= 32'sd0;
             param_k1_18              <= DEF_K1;
             param_k2_18              <= DEF_K2;
             param_k3_18              <= DEF_K3;
@@ -221,6 +244,8 @@ module uart_cmd_rx #(
             param_updated_pulse      <= 1'b0;
             param_target_alpha_q16   <= 32'sd0;
             param_traj_mode          <= 2'b00;
+            state_query_seq          <= 32'd0;
+            param_duration_ms        <= 16'd1024;
             param_ff_en              <= 1'b1;
             cmd_traj_target_pulse    <= 1'b0;
             param_zero_offset_12     <= DEF_ZERO_OFFSET;
@@ -246,6 +271,12 @@ module uart_cmd_rx #(
             cmd_motor_start_pulse    <= 1'b0;
             cmd_motor_stop_pulse     <= 1'b0;
             cmd_query_params_pulse   <= 1'b0;
+            cmd_query_state_pulse    <= 1'b0;
+            cmd_servo_zero_hold_pulse <= 1'b0;
+            cmd_servo_linear_pulse <= 1'b0;
+            cmd_servo_gain_pulse <= 1'b0;
+            cmd_mode1_trim_query_pulse <= 1'b0;
+            cmd_mode3_live_pulse <= 1'b0;
             param_updated_pulse      <= 1'b0;
             cmd_traj_target_pulse    <= 1'b0;
             param_zero_updated_pulse <= 1'b0;
@@ -314,8 +345,36 @@ module uart_cmd_rx #(
                             cmd_sw3_pulse <= 1'b1;
                         end else if (rx_byte == 8'h4D || rx_byte == 8'h6D) begin // 'M' / 'm' (模式)
                             cmd_sw4_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h56 || rx_byte == 8'h76) begin // V/v, no control side effects
+                            cmd_query_state_pulse <= 1'b1;
+                            state_query_seq <= state_query_seq + 32'd1;
                         end else if (rx_byte == 8'h50 || rx_byte == 8'h70 || rx_byte == 8'h3F) begin // 'P' / 'p' / '?' (参数查询与回显)
                             cmd_query_params_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h46 || rx_byte == 8'h66) begin // 'F'/'f': diagnostic toggle
+                            cmd_servo_zero_hold_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h47 || rx_byte == 8'h67) begin // 'G'/'g': diagnostic toggle
+                            cmd_servo_linear_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h48 || rx_byte == 8'h68) begin // 'H'/'h': diagnostic toggle
+                            cmd_servo_gain_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h3E) begin // '>': target trim +1 pulse
+                            if (param_mode1_trim_pulses < 8'sd50)
+                                param_mode1_trim_pulses <= param_mode1_trim_pulses + 8'sd1;
+                            cmd_mode1_trim_query_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h3C) begin // '<': target trim -1 pulse
+                            if (param_mode1_trim_pulses > -8'sd50)
+                                param_mode1_trim_pulses <= param_mode1_trim_pulses - 8'sd1;
+                            cmd_mode1_trim_query_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h7D) begin // '}': target trim +5 pulses
+                            param_mode1_trim_pulses <= (param_mode1_trim_pulses > 8'sd45) ? 8'sd50 : param_mode1_trim_pulses + 8'sd5;
+                            cmd_mode1_trim_query_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h7B) begin // '{': target trim -5 pulses
+                            param_mode1_trim_pulses <= (param_mode1_trim_pulses < -8'sd45) ? -8'sd50 : param_mode1_trim_pulses - 8'sd5;
+                            cmd_mode1_trim_query_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h54 || rx_byte == 8'h74) begin // 'T': clear target trim
+                            param_mode1_trim_pulses <= 8'sd0;
+                            cmd_mode1_trim_query_pulse <= 1'b1;
+                        end else if (rx_byte == 8'h55 || rx_byte == 8'h75) begin // 'U': query target trim
+                            cmd_mode1_trim_query_pulse <= 1'b1;
                         end else if (rx_byte == 8'h2B) begin                     // '+' (零位微调 +1)
                             param_zero_offset_12     <= param_zero_offset_12 + 12'd1;
                             param_zero_updated_pulse <= 1'b1;
@@ -337,11 +396,13 @@ module uart_cmd_rx #(
                             param_kick_acc_q16       <= DEF_KICK_ACC_Q16;
                             param_target_alpha_q16   <= 32'sd0;
                             param_traj_mode          <= 2'b00;
+                            param_duration_ms        <= 16'd1024;
                             param_ff_en              <= 1'b1;
                             param_zero_offset_12     <= DEF_ZERO_OFFSET;
                             param_zero_updated_pulse <= 1'b1;
                             param_cal_en             <= 1'b0;   // 复位参数必定撤销标定覆盖
                             param_cal_bias_8         <= 8'sd0;
+                            param_mode1_trim_pulses  <= 8'sd0;
                             cmd_reset_pulse          <= 1'b1;
                         end else if (rx_byte == 8'hAA) begin
                             // 2. 检测到二进制调参/控制帧同步字 1
@@ -377,6 +438,16 @@ module uart_cmd_rx #(
                             byte_idx  <= 5'd0;
                             chk_sum   <= 8'h05;
                             pkt_state <= PKT_DATA;
+                        end else if (rx_byte == 8'h07 || rx_byte == 8'h08) begin
+                            pkt_cmd <= rx_byte;
+                            byte_idx <= 5'd0;
+                            chk_sum <= rx_byte;
+                            pkt_state <= PKT_DATA;
+                        end else if (rx_byte == 8'h06) begin // signed int16 target trim, 6-byte frame
+                            pkt_cmd <= 8'h06;
+                            byte_idx <= 5'd0;
+                            chk_sum <= 8'h06;
+                            pkt_state <= PKT_DATA;
                         end else begin
                             pkt_state <= PKT_IDLE;
                         end
@@ -392,7 +463,9 @@ module uart_cmd_rx #(
                         end else if (pkt_cmd == 8'h04 && byte_idx == 5'd7) begin
                             // CMD_TRAJ_CTRL (0x04): 8 字节载荷结束，等待校验字
                             pkt_state <= PKT_CHK;
-                        end else if (pkt_cmd == 8'h05 && byte_idx == 5'd1) begin
+                        end else if ((pkt_cmd == 8'h07 || pkt_cmd == 8'h08) && byte_idx == 5'd3) begin
+                            pkt_state <= PKT_CHK;
+                        end else if ((pkt_cmd == 8'h05 || pkt_cmd == 8'h06) && byte_idx == 5'd1) begin
                             // CMD_CAL_BIAS (0x05): 2 字节载荷结束，等待校验字
                             pkt_state <= PKT_CHK;
                         end else if (pkt_cmd == 8'h01) begin
@@ -443,12 +516,34 @@ module uart_cmd_rx #(
                                 // 12 字节轨迹控制帧校验通过，原子装载目标角与模式
                                 param_target_alpha_q16 <= {pkt_buf[0], pkt_buf[1], pkt_buf[2], pkt_buf[3]};
                                 param_traj_mode        <= pkt_buf[6][1:0];
+                                param_duration_ms      <= {pkt_buf[4],pkt_buf[5]};
                                 param_ff_en            <= pkt_buf[7][0];
                                 cmd_traj_target_pulse  <= 1'b1;
                             end else if (pkt_cmd == 8'h05) begin
                                 // 6 字节开环零点偏置标定帧: [0]=enable, [1]=signed 8bit bias
                                 param_cal_en      <= pkt_buf[0][0];
                                 param_cal_bias_8  <= pkt_buf[1];
+                            end else if (pkt_cmd == 8'h07) begin
+                                if ($signed({pkt_buf[0],pkt_buf[1],pkt_buf[2],pkt_buf[3]}) > 32'sd411775)
+                                    param_mode3_live_q16 <= 32'sd411775;
+                                else if ($signed({pkt_buf[0],pkt_buf[1],pkt_buf[2],pkt_buf[3]}) < -32'sd411775)
+                                    param_mode3_live_q16 <= -32'sd411775;
+                                else param_mode3_live_q16 <= {pkt_buf[0],pkt_buf[1],pkt_buf[2],pkt_buf[3]};
+                                cmd_mode3_live_pulse <= 1'b1;
+                            end else if (pkt_cmd == 8'h08) begin
+                                if ($signed({pkt_buf[0],pkt_buf[1],pkt_buf[2],pkt_buf[3]}) > 32'sd34315)
+                                    param_mode3_offset_q16 <= 32'sd34315;
+                                else if ($signed({pkt_buf[0],pkt_buf[1],pkt_buf[2],pkt_buf[3]}) < -32'sd34315)
+                                    param_mode3_offset_q16 <= -32'sd34315;
+                                else param_mode3_offset_q16 <= {pkt_buf[0],pkt_buf[1],pkt_buf[2],pkt_buf[3]};
+                            end else if (pkt_cmd == 8'h06) begin
+                                if ($signed({pkt_buf[0],pkt_buf[1]}) > 16'sd50)
+                                    param_mode1_trim_pulses <= 8'sd50;
+                                else if ($signed({pkt_buf[0],pkt_buf[1]}) < -16'sd50)
+                                    param_mode1_trim_pulses <= -8'sd50;
+                                else
+                                    param_mode1_trim_pulses <= pkt_buf[1];
+                                cmd_mode1_trim_query_pulse <= 1'b1;
                             end
                         end
                         legacy_20_candidate <= 1'b0;

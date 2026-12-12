@@ -8,7 +8,7 @@
 //           1. 1ms (1000Hz) 精确数字控制节拍定时发生器与采样对齐流水线 (D6)
 //           2. 纯点动轻触按键交互逻辑:
 //              - SW1 (key_sw[0]): 单击启停 / 紧急刹车 (Toggle 锁存保护)
-//              - SW2 (key_sw[1]): 单击转臂 0° 绝对坐标清零
+//              - SW2 (key_sw[1]): Mode 0/1 归零，Mode 2 目标 +5°，Mode 3 物理振幅 +5°
 //              - SW3 (key_sw[2]): 单击一键垂直倒立绝对零位标定
 //              - SW4 (key_sw[3]): 单击模式轮换 (0°定点 / ±45°阶跃 / 0.2Hz正弦跟踪)
 //              - SW5 (rst_n): 全局硬件复位按键
@@ -171,7 +171,15 @@ module j280_hw_top #(
     wire        cmd_reset_pulse;
     wire        cmd_motor_start_pulse;
     wire        cmd_motor_stop_pulse;
+    wire        cmd_query_state_pulse;
+    wire [31:0] state_query_seq;
+    wire [15:0] param_duration_ms;
     wire        cmd_query_params_pulse;
+    wire        cmd_servo_zero_hold_pulse;
+    wire        cmd_servo_linear_pulse;
+    wire        cmd_servo_gain_pulse;
+    wire        cmd_mode1_trim_query_pulse;
+    wire signed [7:0] param_mode1_trim_pulses;
     wire signed [17:0] param_k1_18;
     wire signed [17:0] param_k2_18;
     wire signed [17:0] param_k3_18;
@@ -188,6 +196,14 @@ module j280_hw_top #(
     wire               param_cal_en;
     wire signed [7:0]  param_cal_bias_8;
     wire               cmd_traj_target_pulse;
+    wire signed [31:0] param_mode3_live_q16, param_mode3_offset_q16;
+    wire cmd_mode3_live_pulse;
+    reg mode3_live_active;
+    reg mode3_return_pending;
+    wire mode3_manual_running = mode3_live_active && !mode3_return_pending;
+    reg signed [31:0] mode3_live_reference_q16;
+    reg signed [31:0] mode3_offset_applied_q16;
+    wire signed [31:0] mode3_live_scaled_q16, mode3_offset_scaled_q16;
 
     localparam [11:0] DEF_ZERO_OFFSET = 12'd3196; // 实物真机绝对垂直倒立自然平衡重心 (多轮静态锁死段实测 ADC 中位数黄金点 3196)
 
@@ -215,6 +231,14 @@ module j280_hw_top #(
         .cmd_motor_start_pulse   (cmd_motor_start_pulse),
         .cmd_motor_stop_pulse    (cmd_motor_stop_pulse),
         .cmd_query_params_pulse  (cmd_query_params_pulse),
+        .cmd_query_state_pulse   (cmd_query_state_pulse),
+        .state_query_seq         (state_query_seq),
+        .param_duration_ms       (param_duration_ms),
+        .cmd_servo_zero_hold_pulse(cmd_servo_zero_hold_pulse),
+        .cmd_servo_linear_pulse  (cmd_servo_linear_pulse),
+        .cmd_servo_gain_pulse    (cmd_servo_gain_pulse),
+        .cmd_mode1_trim_query_pulse(cmd_mode1_trim_query_pulse),
+        .param_mode1_trim_pulses (param_mode1_trim_pulses),
         .param_k1_18             (param_k1_18),
         .param_k2_18             (param_k2_18),
         .param_k3_18             (param_k3_18),
@@ -226,6 +250,9 @@ module j280_hw_top #(
         .param_traj_mode         (param_traj_mode),
         .param_ff_en             (param_ff_en),
         .cmd_traj_target_pulse   (cmd_traj_target_pulse),
+        .param_mode3_live_q16    (param_mode3_live_q16),
+        .param_mode3_offset_q16  (param_mode3_offset_q16),
+        .cmd_mode3_live_pulse    (cmd_mode3_live_pulse),
         .param_zero_offset_12    (param_zero_offset_12),
         .param_zero_updated_pulse(param_zero_updated_pulse),
         .hw_calib_zero_in        (sw3_calib_val),
@@ -240,7 +267,10 @@ module j280_hw_top #(
     // 2. 串口急停指令 ('E'/'e'/'X'/'x'/'Q'/'q'/'0') 随时立即关断电机
     // 3. 运行中再次发送 'S' 串口切换指令，等效点按 SW1 关断电机
     // 4. 转臂软限位保护报警 (soft_limit_err) 强制断开使能自锁，防绞线
-    wire clear_pos_pulse = key_pulse[1] | cmd_sw2_pulse; // SW2: 转臂位置清零脉冲
+    wire sw2_raw_pulse   = key_pulse[1] | cmd_sw2_pulse;
+    wire mode2_sw2_pulse = (traj_mode == 2'd2) && sw2_raw_pulse; // SW2 在 Mode 2 下作为目标自增 5° 脉冲
+    wire mode3_sw2_pulse = (traj_mode == 2'd3) && sw2_raw_pulse;
+    wire clear_pos_pulse = (traj_mode != 2'd2) && (traj_mode != 2'd3) && sw2_raw_pulse; // Mode 0/1 原归零行为保持不变
     wire sw4_trigger     = key_pulse[3] | cmd_sw4_pulse; // SW4: 轨迹模式脉冲
 
     wire motor_stop_event  = (key_pulse[0] && motor_en_latch) ||
@@ -299,37 +329,178 @@ module j280_hw_top #(
     reg signed [31:0] active_target_alpha_q16;
     reg               active_target_trig;
 
-    localparam signed [31:0] TARGET_POS_45DEG_Q16 = 32'sd51472;  // +45° (0.785398 rad * 65536)
-    localparam signed [31:0] TARGET_NEG_45DEG_Q16 = -32'sd51472; // -45°
+    // Physical +120 degrees rounds to 347 counts at 1040 CPR (120.1154 deg).
+    // Retain the validated legacy feedback units: 347 * 105414 >> 10 = 35721.
+    localparam signed [31:0] MODE1_BASE_PULSES = 32'sd347;
+    localparam signed [31:0] MODE1_BASE_Q16    = 32'sd35721;
+    localparam signed [31:0] STEP_5DEG_Q16         = 32'sd5719;   // 5.0° (0.087266 rad * 65536)
+    // Mode 2 retains the historical control scale: physical radians * 1040/4000.
+    localparam signed [31:0] MODE2_STEP_5DEG_Q16  = 32'sd1487;
+    localparam signed [31:0] MODE2_MAX_360DEG_Q16 = 32'sd107061;
+
+    reg signed [31:0] mode2_target_q16;
+
+    // A running Mode 2 command changes the requested point, not the servo's
+    // capture state. Keep the executed reference continuous at 6 control
+    // Q16/ms, approximately 20.2 physical degrees/s at 1040 CPR.
+    wire mode2_balancing = (traj_mode == 2'd2) && (fsm_state == 2'd2) && motor_en_latch;
+    wire mode2_live_target_update = mode2_balancing &&
+        ((cmd_traj_target_pulse && (param_traj_mode == 2'b11)) || mode2_sw2_pulse);
+    reg mode2_live_target_update_d;
+    reg mode2_selected_d;
+    reg signed [31:0] mode2_applied_target_q16;
+    wire signed [32:0] mode2_target_delta =
+        $signed({mode2_target_q16[31],mode2_target_q16}) -
+        $signed({mode2_applied_target_q16[31],mode2_applied_target_q16});
+    wire mode2_reference_moving = mode2_target_delta != 33'sd0;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_selected_d <= 1'b0;
+            mode2_live_target_update_d <= 1'b0;
+            mode2_applied_target_q16 <= 32'sd0;
+        end else begin
+            mode2_selected_d <= (traj_mode == 2'd2);
+            mode2_live_target_update_d <= mode2_live_target_update;
+            if (!mode2_balancing || !mode2_selected_d)
+                mode2_applied_target_q16 <= mode2_target_q16;
+            else if (sample_done) begin
+                if (mode2_target_delta > 33'sd6)
+                    mode2_applied_target_q16 <= mode2_applied_target_q16 + 32'sd6;
+                else if (mode2_target_delta < -33'sd6)
+                    mode2_applied_target_q16 <= mode2_applied_target_q16 - 32'sd6;
+                else
+                    mode2_applied_target_q16 <= mode2_target_q16;
+            end
+        end
+    end
+
+    // Mode 3 only: CMD=0x04, mode_sel=2 carries PHYSICAL amplitude in rad Q16.
+    // Keep the validated 4000-CPR feedback scale unchanged in every mode.
+    // SW2/Z adds 5 physical degrees; settings persist across mode switches.
+    localparam signed [31:0] MODE3_DEFAULT_AMP_Q16 = 32'sd28595;  // physical 25 degrees
+    localparam signed [31:0] MODE3_MAX_AMP_Q16     = 32'sd411775; // physical 360 degrees
+    // Nonnegative 0..411775 fits 19 bits; preserve the public 32-bit readback.
+    reg [18:0] mode3_amplitude_phys_r;
+    wire signed [31:0] mode3_amplitude_q16 = {13'd0, mode3_amplitude_phys_r};
+    wire [31:0] mode3_request_abs = param_target_alpha_q16[31] ?
+        (~param_target_alpha_q16 + 32'd1) : param_target_alpha_q16;
+    wire signed [31:0] mode3_request_q16 = (mode3_request_abs > 32'd411775) ?
+        MODE3_MAX_AMP_Q16 : $signed(mode3_request_abs);
+
+    // Mode 3 only: physical radians -> preserved 4000-CPR control units.
+    // Hardware resolution is 1040 CPR. 17039/65536 approximates 0.26.
+    // No empirical amplitude compensation. Four bounded, registered stages;
+    // no new DSPs, and no change to encoder feedback or any Mode 0 path.
+    reg [18:0] mode3_phys_s1;
+    wire [32:0] mode3_phys_hi_w = {14'd0, mode3_phys_s1};
+    wire [25:0] mode3_phys_lo_w = {7'd0, mode3_phys_s1};
+    reg [32:0] mode3_scale_hi_s2;
+    reg [25:0] mode3_scale_lo_s2;
+    reg [32:0] mode3_scale_product_s3;
+    reg signed [17:0] mode3_drive_amp_r;
+    wire signed [31:0] mode3_drive_amp_q16 = {{14{mode3_drive_amp_r[17]}}, mode3_drive_amp_r};
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode3_phys_s1 <= 19'd28595;
+            mode3_scale_hi_s2 <= 33'd483141120;
+            mode3_scale_lo_s2 <= 26'd4121853;
+            mode3_scale_product_s3 <= 33'd487262973;
+            mode3_drive_amp_r <= 18'sd7435;
+        end else begin
+            mode3_phys_s1 <= mode3_amplitude_phys_r;
+            mode3_scale_hi_s2 <= (mode3_phys_hi_w << 14) + (mode3_phys_hi_w << 9);
+            mode3_scale_lo_s2 <= (mode3_phys_lo_w << 7) + (mode3_phys_lo_w << 4) - mode3_phys_lo_w + 26'd32768;
+            mode3_scale_product_s3 <= mode3_scale_hi_s2 + {7'd0, mode3_scale_lo_s2};
+            mode3_drive_amp_r <= {1'b0, mode3_scale_product_s3[32:16]};
+        end
+    end
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             traj_mode               <= 2'b00;
             active_target_alpha_q16 <= 32'sd0;
             active_target_trig      <= 1'b0;
+            mode2_target_q16        <= 32'sd0;
+            mode3_amplitude_phys_r <= MODE3_DEFAULT_AMP_Q16[18:0];
         end else begin
             active_target_trig <= 1'b0;
             if (cmd_traj_target_pulse) begin
-                // 1. 串口下发轨迹控制帧 (CMD=0x02): 更新目标角与模式
-                active_target_alpha_q16 <= (param_traj_mode == 2'b10) ? 32'sd0 : param_target_alpha_q16;
-                active_target_trig      <= 1'b1;
-                case (param_traj_mode)
-                    2'b00:   traj_mode <= 2'd0; // Mode 0 (0° 定点保持)
-                    2'b01:   traj_mode <= 2'd1; // 仅聚焦 Mode 1 (+45° 定点伺服)，暂时屏蔽 Mode 2
-                    2'b10:   traj_mode <= 2'd3; // Mode 3 (0.2Hz 正弦跟踪, 映射至顶层 traj_mode=3)
-                    default: traj_mode <= 2'd0;
-                endcase
+                // 1. 串口下发轨迹控制帧 (CMD=0x04): 更新目标角与模式
+                if (param_traj_mode == 2'b00) begin
+                    traj_mode               <= 2'd0; // Mode 0 (0° 定点保持)
+                    active_target_alpha_q16 <= 32'sd0;
+                    active_target_trig      <= 1'b1;
+                end else if (param_traj_mode == 2'b10) begin
+                    traj_mode               <= 2'd3; // Mode 3 (0.2Hz 正弦跟踪, 映射至顶层 traj_mode=3)
+                    mode3_amplitude_phys_r  <= mode3_request_q16[18:0];
+                    active_target_alpha_q16 <= 32'sd0;
+                    active_target_trig      <= 1'b1;
+                end else if (param_traj_mode == 2'b01) begin
+                    // Mode selection is explicit; physical target conversion cannot route Mode 1 into Mode 2.
+                    traj_mode               <= 2'd1; // Mode 1: fixed physical +120 degrees
+                    active_target_alpha_q16 <= MODE1_BASE_Q16;
+                    active_target_trig      <= 1'b1;
+                end else begin
+                    // 随串口输入定点设定值 -> 进入 Mode 2
+                    traj_mode               <= 2'd2; // Mode 2 (随串口输入定点设定值)
+                    mode2_target_q16        <= param_target_alpha_q16;
+                    active_target_alpha_q16 <= param_target_alpha_q16;
+                    active_target_trig      <= 1'b1;
+                end
             end else if (sw4_trigger) begin
-                // 2. 板载按键 SW4 快捷模式轮换 (Mode 0 -> Mode 1 +45° -> Mode 1 -45° -> Mode 2 正弦 -> Mode 0)
+                // SW4: Mode 0 -> Mode 1 physical +120 degrees -> Mode 2 -> Mode 3 -> Mode 0.
                 traj_mode          <= traj_mode + 1'b1;
                 active_target_trig <= 1'b1;
                 case (traj_mode + 1'b1)
                     2'd0:    active_target_alpha_q16 <= 32'sd0;
-                    2'd1:    active_target_alpha_q16 <= TARGET_POS_45DEG_Q16; // +45°
-                    2'd2:    active_target_alpha_q16 <= TARGET_NEG_45DEG_Q16; // -45°
+                    2'd1:    active_target_alpha_q16 <= MODE1_BASE_Q16; // physical +120 degrees
+                    2'd2: begin
+                        // Mode 2 没有串口控制时默认 0°
+                        mode2_target_q16        <= 32'sd0;
+                        active_target_alpha_q16 <= 32'sd0;
+                    end
                     default: active_target_alpha_q16 <= 32'sd0;                 // 0.2Hz 正弦跟踪基准
                 endcase
+            end else if (mode3_sw2_pulse) begin
+                // Restart the smooth return-to-zero/startup envelope, never clear PLS.
+                if (mode3_amplitude_q16 > (MODE3_MAX_AMP_Q16 - STEP_5DEG_Q16))
+                    mode3_amplitude_phys_r <= 19'd0;
+                else
+                    mode3_amplitude_phys_r <= mode3_amplitude_phys_r + STEP_5DEG_Q16[18:0];
+                active_target_alpha_q16 <= 32'sd0;
+                active_target_trig <= 1'b1;
+            end else if (mode2_sw2_pulse) begin
+                // 3. 在 Mode 2 下每次按下 SW2 自增 5° (超过 360° 回绕至 0°)
+                // Allow four Q16 counts for accumulated 5-degree rounding:
+                // 72 steps from zero reach 360 degrees before wrapping.
+                if (mode2_target_q16 > (MODE2_MAX_360DEG_Q16 - MODE2_STEP_5DEG_Q16 + 32'sd4)) begin
+                    mode2_target_q16        <= 32'sd0;
+                    active_target_alpha_q16 <= 32'sd0;
+                end else begin
+                    mode2_target_q16        <= mode2_target_q16 + MODE2_STEP_5DEG_Q16;
+                    active_target_alpha_q16 <= mode2_target_q16 + MODE2_STEP_5DEG_Q16;
+                end
+                active_target_trig <= 1'b1;
             end
+        end
+    end
+
+    // Convert the executed reference to pulses using the existing 40744/2^22
+    // scale. Registered partial sums keep the 50MHz path bounded, with no DSP.
+    wire signed [47:0] mode2_count_ref = {{16{mode2_applied_target_q16[31]}},mode2_applied_target_q16};
+    reg signed [47:0] mode2_count_hi, mode2_count_lo;
+    wire signed [47:0] mode2_count_sum = mode2_count_hi + mode2_count_lo;
+    reg signed [31:0] mode2_target_pulses;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_count_hi <= 48'sd0;
+            mode2_count_lo <= 48'sd2097152;
+            mode2_target_pulses <= 32'sd0;
+        end else begin
+            mode2_count_hi <= (mode2_count_ref <<< 15) + (mode2_count_ref <<< 13);
+            mode2_count_lo <= -(mode2_count_ref <<< 8) + (mode2_count_ref <<< 5) +
+                              (mode2_count_ref <<< 3) + 48'sd2097152;
+            mode2_target_pulses <= {{6{mode2_count_sum[47]}},mode2_count_sum[47:22]};
         end
     end
 
@@ -350,7 +521,7 @@ module j280_hw_top #(
     // Mode 0 / Mode 3 恒为 0, zero_eff 与固化逻辑 100% 一致。
     reg  signed [12:0] servo_zero_bias;
     reg               srv_locked;
-    wire is_servo_zero = (traj_mode == 2'd1);
+    wire is_servo_zero = (traj_mode == 2'd1) || (traj_mode == 2'd2);
     wire signed [13:0] zero_eff_sum =
         $signed({2'b00, zero_offset_reg}) +
         $signed({{7{zero_adapt_off[6]}}, zero_adapt_off}) +
@@ -420,9 +591,62 @@ module j280_hw_top #(
     );
 
     // 转臂测速绝对值与目标脉冲误差提前声明 (供状态机、寻零器与连续 PD 共享):
-    wire signed [31:0] srv_tgt_pulse_diff = pulse_count - 32'sd500;
-    wire [31:0]        abs_srv_pulse_err  = srv_tgt_pulse_diff[31] ? (-srv_tgt_pulse_diff) : srv_tgt_pulse_diff;
-    wire [31:0]        abs_arm_vel        = dalpha_rad_s_q16[31] ? (-dalpha_rad_s_q16) : dalpha_rad_s_q16;
+    // Physical +120-degree target plus a serial trim, consumed only by Mode 1.
+    // While balancing, apply at most one encoder count per 32ms. Keep the
+    // configured trim through stop/start, target commands and encoder zeroing.
+    reg signed [7:0] srv_trim_applied;
+    reg [4:0] srv_trim_div;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            srv_trim_applied <= 8'sd0;
+            srv_trim_div <= 5'd0;
+        end else if (((traj_mode != 2'd1) && (traj_mode != 2'd3)) || (fsm_state != 2'd2)) begin
+            srv_trim_applied <= param_mode1_trim_pulses;
+            srv_trim_div <= 5'd0;
+        end else if (sample_done) begin
+            if (srv_trim_applied == param_mode1_trim_pulses)
+                srv_trim_div <= 5'd0;
+            else if (srv_trim_div == 5'd31) begin
+                srv_trim_div <= 5'd0;
+                srv_trim_applied <= srv_trim_applied + ((srv_trim_applied < param_mode1_trim_pulses) ? 8'sd1 : -8'sd1);
+            end else srv_trim_div <= srv_trim_div + 5'd1;
+        end
+    end
+    wire signed [31:0] srv_trim_wide = {{24{srv_trim_applied[7]}},srv_trim_applied};
+    // Dedicated physical-degree compensation; Mode 1 trim no longer drives Mode 3.
+    wire signed [31:0] mode3_center_trim_q16 = mode3_offset_applied_q16;
+    // 103 Q16/count differs from the encoder scale by <0.01 physical deg at 50 counts.
+    wire signed [31:0] srv_trim_rad = (srv_trim_wide <<< 6) + (srv_trim_wide <<< 5) +
+        (srv_trim_wide <<< 2) + (srv_trim_wide <<< 1) + srv_trim_wide;
+    // Every possible signed 8-bit trim keeps counts in 219..474 and Q16 in
+    // 22537..48802. Narrow the configuration registers, preserving all values.
+    reg signed [9:0] mode1_target_pulses_r;
+    reg signed [16:0] mode1_target_q16_r;
+    wire signed [31:0] MODE1_TARGET_PULSES = {{22{mode1_target_pulses_r[9]}}, mode1_target_pulses_r};
+    wire signed [31:0] MODE1_TARGET_Q16 = {{15{mode1_target_q16_r[16]}}, mode1_target_q16_r};
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode1_target_pulses_r <= MODE1_BASE_PULSES[9:0];
+            mode1_target_q16_r <= MODE1_BASE_Q16[16:0];
+        end else begin
+            mode1_target_pulses_r <= MODE1_BASE_PULSES[9:0] + $signed({{2{srv_trim_applied[7]}}, srv_trim_applied});
+            mode1_target_q16_r <= MODE1_BASE_Q16[16:0] + srv_trim_rad[16:0];
+        end
+    end
+    // Mode 3 tracking uses a moving target, not repeated UART point commands.
+    wire signed [31:0] mode3_track_target_q16;
+    reg signed [31:0] mode3_track_target_pulses;
+    wire signed [31:0] srv_target_pulses    = (traj_mode == 2'd1) ? MODE1_TARGET_PULSES :
+        ((traj_mode == 2'd3) ? mode3_track_target_pulses : mode2_target_pulses);
+    wire signed [31:0] srv_target_alpha_q16 = (traj_mode == 2'd1) ? MODE1_TARGET_Q16 :
+        ((traj_mode == 2'd3) ? mode3_track_target_q16 : mode2_applied_target_q16);
+    // Auxiliary pulse-domain decisions use the executed Mode 2 reference.
+    // Preserve the existing fixed-target semantics in all other modes.
+    wire signed [31:0] srv_aux_target_pulses = (traj_mode == 2'd2) ?
+        mode2_target_pulses : MODE1_TARGET_PULSES;
+    wire signed [31:0] srv_tgt_pulse_diff   = pulse_count - srv_target_pulses;
+    wire [31:0]        abs_srv_pulse_err    = srv_tgt_pulse_diff[31] ? (-srv_tgt_pulse_diff) : srv_tgt_pulse_diff;
+    wire [31:0]        abs_arm_vel          = dalpha_rad_s_q16[31] ? (-dalpha_rad_s_q16) : dalpha_rad_s_q16;
 
     // -------------------------------------------------------------------------
     // 7. 转臂软限位保护判定 (D3) 防止连续单向旋转绞断电机引线
@@ -462,6 +686,27 @@ module j280_hw_top #(
     wire [31:0]        stall_move_a  = stall_move[31]  ? (-stall_move)  : stall_move;
     wire [31:0]        rebase_theta_a = theta_err_q16[31] ? (-theta_err_q16) : theta_err_q16;
     wire               traj_s_active;
+    wire               traj_sine_active, traj_sine_ramp_done;
+    wire mode3_continuous_track = (traj_mode == 2'd3);
+    // Join the sine only near its physical center with bounded measured motion.
+    // 1030 legacy Q16 ~= 10 encoder counts ~= 3.46 physical degrees;
+    // 4461 legacy velocity Q16 ~= 15 physical degrees/s. Not an acceptance band.
+    wire signed [31:0] mode3_return_error = alpha_rad_q16 - mode3_center_trim_q16; // compensated center; encoder origin unchanged
+    wire [31:0] mode3_return_abs = mode3_return_error[31] ? -mode3_return_error : mode3_return_error;
+    wire [31:0] mode3_pole_abs = theta_err_q16[31] ? -theta_err_q16 : theta_err_q16;
+    reg [4:0] mode3_join_count;
+    wire mode3_start_ready = (mode3_join_count >= 5'd20);
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) mode3_join_count <= 5'd0;
+        else if ((traj_mode != 2'd3) || (fsm_state != 2'd2) || active_target_trig || cmd_traj_target_pulse)
+            mode3_join_count <= 5'd0;
+        else if (sample_done && !traj_sine_active) begin
+            if ((mode3_return_abs <= 32'd1030) && (abs_arm_vel <= 32'd4461) && (mode3_pole_abs <= 32'd5719)) begin
+                if (mode3_join_count < 5'd20) mode3_join_count <= mode3_join_count + 5'd1;
+            end else mode3_join_count <= 5'd0;
+        end
+    end
+
 
     traj_gen #(
         .CLK_FREQ_HZ(50_000_000),
@@ -474,13 +719,17 @@ module j280_hw_top #(
         .mode_sel        (traj_gen_mode_sel),
         .alpha_catch_q16 (clear_pos_pulse ? 32'sd0 : alpha_rad_q16), // 归零时强制锁存绝对 0 弧度，杜绝非零底数累积
         .target_alpha_q16(active_target_alpha_q16),
+        .sine_amplitude_q16(mode3_drive_amp_q16), // Mode 3 only, compensated legacy control scale
         .target_trig     (active_target_trig),
         .rebase_en       (rebase_en),
+        .sine_start_ready(mode3_start_ready && !mode3_live_active),
         .alpha_ref_q16   (alpha_ref_q16),
         .dalpha_ref_q16  (dalpha_ref_q16),
         .theta_ref_ff_q16(theta_ref_ff_q16),
         .pwm_ff_duty     (pwm_ff_duty),
-        .s_active_out    (traj_s_active)
+        .s_active_out    (traj_s_active),
+        .sine_active_out (traj_sine_active),
+        .sine_ramp_done_out(traj_sine_ramp_done)
     );
 
     // 非最小相位摆杆预倾角前馈叠加 (消除转臂加速惯性反冲力矩冲突)
@@ -497,7 +746,7 @@ module j280_hw_top #(
     //   S 曲线被自动限速到转臂实际跟得上的节奏, 杜绝恒定背离推力。
     // 严格只在 Mode 1/2 生效; Mode 0 (rebase) 与 Mode 3 (正弦相位) 的参考路径 100% 不变。
     localparam signed [31:0] REF_GOV_WIN_Q16 = 32'sd9151; // ±8.0° (0.13963 rad * 65536)
-    wire is_servo_sel = (traj_mode == 2'd1);
+    wire is_servo_sel = (traj_mode == 2'd1) || (traj_mode == 2'd2);
     wire signed [31:0] alpha_ref_hi = alpha_rad_q16 + REF_GOV_WIN_Q16;
     wire signed [31:0] alpha_ref_lo = alpha_rad_q16 - REF_GOV_WIN_Q16;
     wire signed [31:0] alpha_ref_gov = (alpha_ref_q16 > alpha_ref_hi) ? alpha_ref_hi :
@@ -505,7 +754,63 @@ module j280_hw_top #(
     // 2026-10-27 修正: 引导器只允许在 S 曲线推进期间 (traj_s_active) 生效。
     // 到位后若转臂已偏离目标 > 8°, 引导器会把参考钉在 alpha±8° 上, 使误差符号被
     // 反向解算 —— 实测转臂因此朝远离 45° 的方向一路飞车到 380°。
-    wire signed [31:0] alpha_ref_eff = (is_servo_sel && traj_s_active) ? alpha_ref_gov : alpha_ref_q16;
+    mode3_phys_scale u_mode3_live_scale(
+        .clk(clk_50m), .rst_n(rst_n), .physical_q16(param_mode3_live_q16[19:0]),
+        .control_q16(mode3_live_scaled_q16));
+    mode3_phys_scale u_mode3_offset_scale(
+        .clk(clk_50m), .rst_n(rst_n), .physical_q16(param_mode3_offset_q16[19:0]),
+        .control_q16(mode3_offset_scaled_q16));
+
+    // Live points update the target without re-triggering the S curve, zeroing
+    // the encoder, resetting servo state, or starting the motor.
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) mode3_live_active <= 1'b0;
+        else if (cmd_traj_target_pulse || sw4_trigger || mode3_sw2_pulse || cmd_reset_pulse)
+            mode3_live_active <= 1'b0;
+        else if (cmd_mode3_live_pulse && (traj_mode == 2'd3))
+            mode3_live_active <= 1'b1;
+    end
+    // Queue manual requests through capture/return; no reference shortcut before
+    // the physical center gate has been satisfied. Keep Mode 0 entirely outside.
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) mode3_return_pending <= 1'b0;
+        else if (traj_mode != 2'd3) mode3_return_pending <= 1'b0;
+        else if (traj_sync_pulse || clear_pos_pulse || active_target_trig || cmd_traj_target_pulse)
+            mode3_return_pending <= 1'b1;
+        else if (sample_done && !traj_s_active && mode3_start_ready)
+            mode3_return_pending <= 1'b0;
+    end
+
+    // 18 control-Q16/tick is ~60.5 physical deg/s. The blue requested target
+    // remains distinct from this bounded, executed reference.
+    wire signed [31:0] mode3_live_delta = mode3_live_scaled_q16 - mode3_live_reference_q16;
+    wire signed [31:0] mode3_offset_delta = mode3_offset_scaled_q16 - mode3_offset_applied_q16;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode3_live_reference_q16 <= 32'sd0;
+            mode3_offset_applied_q16 <= 32'sd0;
+        end else begin
+            if ((traj_mode != 2'd3) || !mode3_manual_running)
+                mode3_live_reference_q16 <= alpha_ref_q16;
+            else if (fsm_state != 2'd2)
+                mode3_live_reference_q16 <= mode3_live_scaled_q16;
+            else if (sample_done)
+                mode3_live_reference_q16 <= mode3_live_reference_q16 +
+                    ((mode3_live_delta > 32'sd18) ? 32'sd18 :
+                    ((mode3_live_delta < -32'sd18) ? -32'sd18 : mode3_live_delta));
+
+            if (traj_mode != 2'd3) mode3_offset_applied_q16 <= 32'sd0;
+            else if (fsm_state != 2'd2) mode3_offset_applied_q16 <= mode3_offset_scaled_q16;
+            else if (sample_done)
+                mode3_offset_applied_q16 <= mode3_offset_applied_q16 +
+                    ((mode3_offset_delta > 32'sd6) ? 32'sd6 :
+                    ((mode3_offset_delta < -32'sd6) ? -32'sd6 : mode3_offset_delta));
+        end
+    end
+    wire signed [31:0] mode3_nominal_ref_q16 = mode3_manual_running ? mode3_live_reference_q16 : alpha_ref_q16;
+
+    wire signed [31:0] alpha_ref_eff = (is_servo_sel && traj_s_active) ? alpha_ref_gov :
+                                        ((traj_mode == 2'd3) ? (mode3_nominal_ref_q16 + mode3_center_trim_q16) : alpha_ref_q16);
 
     // 1 拍流水隔离引导器组合路径 (切断 alpha_rad -> 比较/选择 -> 饱和 长链, 保 50MHz 时序)
     reg signed [31:0] alpha_ref_eff_r;
@@ -514,6 +819,25 @@ module j280_hw_top #(
             alpha_ref_eff_r <= 32'sd0;
         else if (sample_done)
             alpha_ref_eff_r <= alpha_ref_eff;
+    end
+
+    assign mode3_track_target_q16 = alpha_ref_eff_r;
+    // Convert legacy reference to encoder counts with two registered partial
+    // sums. 40744 / 2^22 approximates 4000 / (2*pi*65536), no added DSP.
+    wire signed [47:0] mode3_count_ref = {{16{mode3_track_target_q16[31]}}, mode3_track_target_q16};
+    reg signed [47:0] mode3_count_hi, mode3_count_lo;
+    wire signed [47:0] mode3_count_sum = mode3_count_hi + mode3_count_lo;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode3_count_hi <= 48'sd0;
+            mode3_count_lo <= 48'sd2097152;
+            mode3_track_target_pulses <= 32'sd0;
+        end else begin
+            mode3_count_hi <= (mode3_count_ref <<< 15) + (mode3_count_ref <<< 13);
+            mode3_count_lo <= -(mode3_count_ref <<< 8) + (mode3_count_ref <<< 5) +
+                              (mode3_count_ref <<< 3) + 48'sd2097152;
+            mode3_track_target_pulses <= {{6{mode3_count_sum[47]}}, mode3_count_sum[47:22]};
+        end
     end
 
     // 状态误差解算 (Mode 1/2 使用引导后的参考; 其余模式原样直通)
@@ -544,7 +868,7 @@ module j280_hw_top #(
     // dalpha_ref (2.048s 摆线规划, 峰值 44°/s) 经 K4 放大后把转臂推到 73°/s,
     // 摆杆被甩到 17°, 到位超调 18°。伺服模式的转臂执行器只剩 13d 零点偏置,
     // 必须把速度参考归零, 让 K4 只做纯速度反馈, 转臂速度由 Δz 唯一决定。
-    wire signed [31:0] dalpha_err_q16 = dalpha_rad_s_q16 - (is_servo_sel ? 32'sd0 : dalpha_ref_q16);
+    wire signed [31:0] dalpha_err_q16 = dalpha_rad_s_q16 - ((is_servo_sel || mode3_continuous_track) ? 32'sd0 : dalpha_ref_q16);
 
     // 1 拍流水: 切断 "编码器角度减法 -> ±35° 饱和 -> Mode0 死区 -> 捕获斜坡 -> 寄存器"
     // 这条 20.4ns 长组合路径 (Fmax 48.8MHz, 9 条 setup 违例)。
@@ -604,8 +928,8 @@ module j280_hw_top #(
     localparam signed [31:0] INT_THETA_THRESH_Q16  = 32'sd11439;      // 摆杆自平衡区积分门限: ±10.0°
     localparam signed [31:0] INT_ALPHA_THRESH_Q16  = 32'sd17157;      // 转臂位置误差积分分离门限: ±15.0°
 
-    wire is_servo_mode = (traj_mode == 2'd1);
-    wire srv_state_reset = (!is_servo_mode) || cmd_traj_target_pulse || clear_pos_pulse || sw4_trigger ||
+    wire is_servo_mode = (traj_mode == 2'd1) || (traj_mode == 2'd2) || mode3_continuous_track;
+    wire srv_state_reset = (!is_servo_mode) || (cmd_traj_target_pulse && !mode2_live_target_update) || clear_pos_pulse || sw4_trigger ||
                            (!fsm_motor_active) || (fsm_state != 2'd2);
 
     // -------------------------------------------------------------------------
@@ -655,16 +979,16 @@ module j280_hw_top #(
             srv_target_reach_exit   <= (abs_srv_pulse_err > 32'd15);
             srv_safe_to_move_r      <= (real_pole_err >= -13'sd2) && (dalpha_rad_s_q16 >= -32'sd2288);
             srv_abort_move_r        <= (real_pole_err < -13'sd16) && (dalpha_rad_s_q16 < -32'sd3432);
-            srv_force_settle_r      <= ((pulse_count > 32'sd507) && ((dalpha_rad_s_q16 > 32'sd2288) || (dalpha_rad_s_q16 < -32'sd2288))) ||
-                                       ((pulse_count < 32'sd460) && (dalpha_rad_s_q16 > 32'sd6864))  ||
-                                       ((pulse_count >= 32'sd460) && (pulse_count < 32'sd493) && (dalpha_rad_s_q16 > 32'sd4004)) ||
-                                       ((pulse_count < 32'sd493) && (srv_pred_pulse_r >= 32'sd485));
+            srv_force_settle_r      <= ((pulse_count > (MODE1_TARGET_PULSES + 32'sd7)) && ((dalpha_rad_s_q16 > 32'sd2288) || (dalpha_rad_s_q16 < -32'sd2288))) ||
+                                       ((pulse_count < (MODE1_TARGET_PULSES - 32'sd40)) && (dalpha_rad_s_q16 > 32'sd6864))  ||
+                                       ((pulse_count >= (MODE1_TARGET_PULSES - 32'sd40)) && (pulse_count < (MODE1_TARGET_PULSES - 32'sd7)) && (dalpha_rad_s_q16 > 32'sd4004)) ||
+                                       ((pulse_count < (MODE1_TARGET_PULSES - 32'sd7)) && (srv_pred_pulse_r >= (MODE1_TARGET_PULSES - 32'sd15)));
             srv_settle_is_quiet_r   <= (abs_arm_vel <= 32'd2859) &&
                                        (abs_real_pole_err <= 13'd17) &&
                                        (abs_dtheta <= 32'd25000) && (servo_zero_bias == 13'sd0);
             srv_end_move_pole_ok_r  <= (real_pole_err >= -13'sd2);
-            srv_step_crossed_target_r <= srv_step_reverse ? (pulse_count <= 32'sd507) :
-                                                            (pulse_count >= 32'sd493);
+            srv_step_crossed_target_r <= srv_step_reverse ? (pulse_count <= (MODE1_TARGET_PULSES + 32'sd7)) :
+                                                            (pulse_count >= (MODE1_TARGET_PULSES - 32'sd7));
             srv_gliding_in_settle_r <= 1'b0;
         end
     end
@@ -689,7 +1013,7 @@ module j280_hw_top #(
             srv_step_reverse      <= 1'b0;
         end else if (sample_done && is_servo_mode) begin
             // Until capture, position feedback must not hold a stale departure anchor.
-            srv_settle_pulse_hold <= srv_decel_active ? 32'sd500 : pulse_count;
+            srv_settle_pulse_hold <= srv_decel_active ? srv_target_pulses : pulse_count;
             // Mode 1 uses complete state feedback from departure, without a bias-driven cruise.
             srv_decel_active <= 1'b1;
 
@@ -702,22 +1026,22 @@ module j280_hw_top #(
                     srv_settle_pulse_hold <= pulse_count;
                 end else begin
                     srv_slice_move_phase  <= 1'b0; // 停稳锁定在 SETTLE 镇定自锁
-                    srv_settle_pulse_hold <= 32'sd500;
+                    srv_settle_pulse_hold <= srv_target_pulses;
                 end
             end else if (srv_target_reach_latch) begin
                 srv_reached_target    <= 1'b1; // 命中靶心且 |v| < 4.0°/s 才允许锁存!
                 srv_slice_move_phase  <= 1'b0;
-                srv_settle_pulse_hold <= 32'sd500;
+                srv_settle_pulse_hold <= srv_target_pulses;
                 srv_settle_stable_cnt <= 7'd0;
             end else if (srv_in_target_zone) begin
                 // In the target window but still moving: coast without K3.
                 srv_slice_move_phase  <= 1'b0;
                 srv_settle_stable_cnt <= 7'd0;
                 srv_slice_cnt         <= 10'd0;
-            end else if (srv_decel_active || (pulse_count >= 32'sd333)) begin
+            end else if (srv_decel_active || (pulse_count >= ((traj_mode == 2'd1) ? (MODE1_TARGET_PULSES - 32'sd167) : 32'sd333))) begin
                 // The complete state feedback owns the terminal approach; no further bias pulses.
                 srv_slice_move_phase  <= 1'b0;
-                srv_settle_pulse_hold <= 32'sd500;
+                srv_settle_pulse_hold <= srv_target_pulses;
                 srv_slice_cnt         <= 10'd0;
                 srv_settle_stable_cnt <= 7'd0;
                 /* Retained historical pulse sequencer (inactive for terminal state feedback).
@@ -747,9 +1071,9 @@ module j280_hw_top #(
                     end else if (srv_settle_stable_cnt < 7'd80) begin
                         srv_settle_stable_cnt <= srv_settle_stable_cnt + 7'd1;
                     end else if (!srv_force_settle_r &&
-                                 ((pulse_count > 32'sd507) || srv_safe_to_move_r)) begin
+                                 ((pulse_count > (MODE1_TARGET_PULSES + 32'sd7)) || srv_safe_to_move_r)) begin
                         srv_slice_move_phase  <= 1'b1;
-                        srv_step_reverse      <= (pulse_count > 32'sd507);
+                        srv_step_reverse      <= (pulse_count > (MODE1_TARGET_PULSES + 32'sd7));
                         srv_settle_stable_cnt <= 7'd0;
                     end
                 end
@@ -861,10 +1185,14 @@ module j280_hw_top #(
     // 因此取 ±30°，兼顾平衡与定点伺服能力。
     localparam signed [31:0] ARM_ERR_SAT_Q16       = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) Mode 0
     localparam signed [31:0] ARM_ERR_SAT_SERVO_Q16 = 32'sd34314;  // ±30.0° Mode 1 严格对齐 Mode 0!
-    localparam signed [31:0] ARM_ERR_SAT_SINE_Q16  = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) Mode 3 正弦动态跟踪
+    localparam signed [31:0] ARM_ERR_SAT_SINE_Q16  = 32'sd34314;  // ±30.0° (0.5236 rad * 65536) Mode 3 正弦动态跟踪 (<=90°)
+    localparam signed [31:0] ARM_ERR_SAT_SINE_90_Q16 = 32'sd51472; // ±45.0° (0.7854 rad * 65536) Mode 3 大角度 (>90°)
     localparam signed [31:0] ARM_VEL_SAT_Q16       = 32'sd229376; // ±3.5 rad/s (3.5 * 65536)
 
-    wire signed [31:0] arm_err_sat_curr = (traj_mode == 2'd3) ? ARM_ERR_SAT_SINE_Q16 :
+    wire signed [31:0] arm_err_sat_sine = (mode3_amplitude_phys_r > 19'd102944) ?
+                                          ARM_ERR_SAT_SINE_90_Q16 : ARM_ERR_SAT_SINE_Q16;
+
+    wire signed [31:0] arm_err_sat_curr = (traj_mode == 2'd3) ? arm_err_sat_sine :
                                           ((traj_mode == 2'd0) ? ARM_ERR_SAT_Q16 : ARM_ERR_SAT_SERVO_Q16);
 
     wire signed [31:0] alpha_err_clamped = (alpha_err_raw_r > arm_err_sat_curr) ? arm_err_sat_curr :
@@ -886,7 +1214,68 @@ module j280_hw_top #(
     // 方案 A: SETTLE 镇定阶段就地锁存当前脉冲, 享有 Mode 0 的 ±4.5° 软死区吸能自锁; MOVE 阶段对准 45°
     wire signed [35:0] srv_settle_mult_36 = $signed(srv_settle_pulse_hold[17:0]) * 18'sd105414;
     wire signed [31:0] srv_settle_alpha_q16 = srv_settle_mult_36 >>> 10;
-    wire signed [31:0] alpha_err_settle_raw = alpha_rad_q16 - srv_settle_alpha_q16;
+    wire signed [31:0] alpha_err_settle_raw = alpha_rad_q16 - (is_servo_mode ? srv_target_alpha_q16 : srv_settle_alpha_q16);
+    // Mode 1 precision P: x8 within 0.5 deg, slope 0.5 from 0.5 to
+    // 7.5 deg, then the original far-field slope. Continuous and strictly increasing.
+    reg signed [31:0] srv_position_error_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_position_error_r <= 32'sd0;
+        else
+            srv_position_error_r <= alpha_err_settle_raw;
+    end
+    wire [31:0] srv_position_abs = srv_position_error_r[31] ? -srv_position_error_r : srv_position_error_r;
+    wire signed [31:0] srv_position_shoulder = (srv_position_error_r >>> 1) +
+        (srv_position_error_r[31] ? -32'sd4290 : 32'sd4290);
+    reg srv_zero_window_enable;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_zero_window_enable <= 1'b0;
+        else if (srv_state_reset)
+            srv_zero_window_enable <= 1'b0;
+        else if (cmd_servo_linear_pulse && is_servo_mode)
+            srv_zero_window_enable <= !srv_zero_window_enable;
+    end
+    // Candidate: uniform linear feedback; G compares x1 with x2 in place.
+    // Fixed uniform x2 position feedback; G selects the gravity-zero observer.
+    reg srv_position_low_gain;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) srv_position_low_gain <= 1'b0;
+        else if (srv_state_reset) srv_position_low_gain <= 1'b0;
+        else if (cmd_servo_gain_pulse && is_servo_mode)
+            srv_position_low_gain <= !srv_position_low_gain;
+    end
+    // Mode 2 terminal position feedback: 1.5x within 5 physical degrees,
+    // joining the existing 2x slope continuously outside that window. This
+    // reduces the near-target position kick without a deadband or added bias.
+    // Register arithmetic separately to preserve the 50 MHz timing budget.
+    reg signed [31:0] mode2_position_near_r, mode2_position_far_r;
+    reg mode2_position_outside_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_position_near_r <= 32'sd0;
+            mode2_position_far_r <= 32'sd0;
+            mode2_position_outside_r <= 1'b0;
+        end else begin
+            mode2_position_near_r <= srv_position_error_r + (srv_position_error_r >>> 1);
+            mode2_position_far_r <= (srv_position_error_r <<< 1) +
+                (srv_position_error_r[31] ? 32'sd744 : -32'sd744);
+            mode2_position_outside_r <= (srv_position_error_r > MODE2_STEP_5DEG_Q16) ||
+                                        (srv_position_error_r < -MODE2_STEP_5DEG_Q16);
+        end
+    end
+    wire signed [31:0] srv_position_precise = srv_position_low_gain ? srv_position_error_r :
+        ((traj_mode == 2'd2) ? (mode2_position_outside_r ? mode2_position_far_r : mode2_position_near_r) :
+                               (srv_position_error_r <<< 1));
+    reg signed [31:0] srv_position_precise_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_position_precise_r <= 32'sd0;
+        else
+            srv_position_precise_r <= srv_position_precise;
+    end
+    wire signed [31:0] srv_position_for_clamp = is_servo_mode ? srv_position_precise_r : alpha_err_settle_raw;
+
     // Keep the departure inverse response bounded with an eight-degree reference window.
     reg signed [31:0] srv_ref_window_q16;
     reg srv_ref_expand;
@@ -908,18 +1297,26 @@ module j280_hw_top #(
         end
     end
     wire signed [31:0] SRV_TERM_ERR_SAT_Q16 = srv_ref_window_q16;
-    wire signed [31:0] alpha_err_settle_clamped = (alpha_err_settle_raw > SRV_TERM_ERR_SAT_Q16) ? SRV_TERM_ERR_SAT_Q16 :
-                                                  ((alpha_err_settle_raw < -SRV_TERM_ERR_SAT_Q16) ? -SRV_TERM_ERR_SAT_Q16 : alpha_err_settle_raw);
+    wire signed [31:0] alpha_err_settle_clamped = (srv_position_for_clamp > SRV_TERM_ERR_SAT_Q16) ? SRV_TERM_ERR_SAT_Q16 :
+                                                  ((srv_position_for_clamp < -SRV_TERM_ERR_SAT_Q16) ? -SRV_TERM_ERR_SAT_Q16 : srv_position_for_clamp);
+    reg signed [31:0] srv_position_clamped_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_position_clamped_r <= 32'sd0;
+        else
+            srv_position_clamped_r <= alpha_err_settle_clamped;
+    end
     // 方案 A: SETTLE 阶段就地锁存当前脉冲; 未达靶心时享有 Mode 0 的 ±4.5° 软死区吸能; 命中靶心后收窄至 ±7 脉冲精细死区
-    wire signed [31:0] srv_settle_dz_bound = (srv_reached_target || srv_decel_active) ? ARM_DEADZONE_SERVO_Q16 : ARM_DEADZONE_MODE0_Q16;
+    wire signed [31:0] srv_settle_dz_bound = is_servo_mode ? 32'sd0 : ARM_DEADZONE_MODE0_Q16;
     wire signed [31:0] alpha_err_settle_dz =
         (alpha_err_settle_clamped > srv_settle_dz_bound)  ? (alpha_err_settle_clamped - srv_settle_dz_bound) :
         ((alpha_err_settle_clamped < -srv_settle_dz_bound) ? (alpha_err_settle_clamped + srv_settle_dz_bound) : 32'sd0);
 
-    wire signed [31:0] alpha_err_servo_dz = srv_slice_move_phase ? alpha_err_clamped : alpha_err_settle_dz;
+    wire signed [31:0] alpha_err_servo_dz = is_servo_mode ? srv_position_clamped_r :
+                                            (srv_slice_move_phase ? alpha_err_clamped : alpha_err_settle_dz);
 
     wire signed [31:0] alpha_err_selected = (traj_mode == 2'd0) ? alpha_err_mode0 :
-                                            ((traj_mode == 2'd1) ? alpha_err_servo_dz : alpha_err_clamped);
+                                            (is_servo_mode ? alpha_err_servo_dz : alpha_err_clamped);
 
     // 1 拍流水打拍寄存器: 切断长组合路径，确保 50MHz 时序裕量充沛
     reg signed [31:0] alpha_err_selected_r;
@@ -985,7 +1382,7 @@ module j280_hw_top #(
                                      ((traj_mode == 2'd3) ? -18'sd4800 : param_k4_18));
     wire signed [17:0] k4_max_curr = (traj_mode == 2'd0) ? param_k4_max_18 :
                                      ((traj_mode == 2'd1) ? -18'sd2800 :
-                                     ((traj_mode == 2'd3) ? -18'sd6400 : param_k4_max_18));
+                                     ((traj_mode == 2'd3) ? ((mode3_amplitude_phys_r > 19'd102944) ? -18'sd4500 : -18'sd6400) : param_k4_max_18));
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -1168,7 +1565,18 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     wire signed [31:0] srv_trim_in_q16 = is_servo_mode ? ($signed({{19{servo_zero_bias[12]}}, servo_zero_bias}) * 32'sd101) : 32'sd0;
     wire signed [31:0] theta_for_adapt = theta_filtered_mode0 + srv_trim_in_q16;
-    wire [31:0] abs_theta_adapt = theta_for_adapt[31] ? (-theta_for_adapt) : theta_for_adapt;
+    // Mode 1 gravity-zero observation rejects rapid pole/ADC oscillation.
+    reg signed [31:0] srv_theta_zero_mean;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_theta_zero_mean <= 32'sd0;
+        else if (srv_state_reset)
+            srv_theta_zero_mean <= theta_for_adapt;
+        else if (sample_done)
+            srv_theta_zero_mean <= srv_theta_zero_mean + ((theta_for_adapt - srv_theta_zero_mean) >>> 6);
+    end
+    wire signed [31:0] theta_for_adapt_observed = is_servo_mode ? srv_theta_zero_mean : theta_for_adapt;
+    wire [31:0] abs_theta_adapt = theta_for_adapt_observed[31] ? (-theta_for_adapt_observed) : theta_for_adapt_observed;
 
     // Mode 0 固化自锁寻零器 (100% 保持 Flash 固化逻辑与参数绝对不变):
     wire zero_adapt_step_en_mode0 = (fsm_state == 2'd2) && (traj_mode == 2'd0) &&
@@ -1230,7 +1638,7 @@ module j280_hw_top #(
         else if (srv_state_reset)
             srv_zero_pole_vel_lp <= 32'sd0;
         else if (sample_done)
-            srv_zero_pole_vel_lp <= srv_zero_pole_vel_lp + ((dtheta_servo_q16 - srv_zero_pole_vel_lp) >>> 6);
+            srv_zero_pole_vel_lp <= srv_zero_pole_vel_lp + ((dtheta_servo_q16 - srv_zero_pole_vel_lp) >>> 8);
     end
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -1238,12 +1646,15 @@ module j280_hw_top #(
             srv_theta_adapt_ok    <= 1'b0;
         end else begin
             // A slow MOVE is still accelerated motion, not a gravity-zero observation.
-            srv_near_target_quasi <= is_servo_mode && (abs_srv_pulse_err <= 32'd250) && !srv_slice_move_phase &&
+            srv_near_target_quasi <= is_servo_mode && (abs_srv_pulse_err <= 32'd100) && !srv_slice_move_phase &&
+                                     (abs_arm_vel <= 32'd2288) &&
                                      (servo_zero_bias == 13'sd0) && srv_gravity_acc_quiet_r &&
                                      (srv_zero_pole_vel_abs <= 32'd10000);
             srv_theta_adapt_ok    <= (abs_theta_adapt > 32'sd50) && (abs_theta_adapt <= 32'sd3500);
         end
     end
+    wire srv_zero_batch_quasi;
+    wire srv_zero_quasi_selected = srv_zero_window_enable ? srv_zero_batch_quasi : srv_near_target_quasi;
     reg [6:0] srv_zero_quiet_cnt;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n)
@@ -1251,14 +1662,153 @@ module j280_hw_top #(
         else if (srv_state_reset)
             srv_zero_quiet_cnt <= 7'd0;
         else if (sample_done) begin
-            if (!srv_near_target_quasi)
+            if (!srv_zero_quasi_selected)
                 srv_zero_quiet_cnt <= 7'd0;
-            else if (srv_zero_quiet_cnt < 7'd80)
+            else if (srv_zero_quiet_cnt < 7'd4)
                 srv_zero_quiet_cnt <= srv_zero_quiet_cnt + 7'd1;
         end
     end
-    wire srv_adapt_zone = srv_near_target_quasi && (srv_zero_quiet_cnt >= 7'd80);
-    wire srv_glide_smooth = is_servo_mode && srv_adapt_zone && srv_theta_adapt_ok;
+    wire srv_adapt_zone = srv_zero_quasi_selected && (srv_zero_quiet_cnt >= 7'd4);
+    // Absolute ADC mean over 4096 samples. Reject windows with drift, excessive
+    // excursion or unmatched endpoint velocities. Learning still occurs only
+    // through the existing quasi-static gate; instantaneous turning-point lean
+    // is never used as the window observer's gravity reference.
+    reg [11:0] srv_zero_win_count;
+    reg [31:0] srv_zero_win_sum;
+    reg signed [31:0] srv_zero_adc_lp_q8, srv_zero_pole_endpoint_lp;
+    wire signed [31:0] srv_zero_adc_now_q8 = $signed({12'd0,raw_adc_data,8'd0});
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            srv_zero_adc_lp_q8 <= 32'sd818176;
+            srv_zero_pole_endpoint_lp <= 32'sd0;
+        end else if (srv_state_reset) begin
+            srv_zero_adc_lp_q8 <= srv_zero_adc_now_q8;
+            srv_zero_pole_endpoint_lp <= 32'sd0;
+        end else if (sample_done) begin
+            srv_zero_adc_lp_q8 <= srv_zero_adc_lp_q8 + ((srv_zero_adc_now_q8 - srv_zero_adc_lp_q8) >>> 6);
+            srv_zero_pole_endpoint_lp <= srv_zero_pole_endpoint_lp + ((dtheta_servo_q16 - srv_zero_pole_endpoint_lp) >>> 6);
+        end
+    end
+    reg [11:0] srv_zero_win_mean;
+    reg srv_zero_win_valid;
+    reg [3:0] srv_zero_win_checks;
+    reg signed [31:0] srv_zero_win_start_p, srv_zero_win_min_p, srv_zero_win_max_p;
+    reg signed [31:0] srv_zero_win_start_v, srv_zero_win_start_w;
+    wire signed [31:0] srv_zero_win_dp = pulse_count - srv_zero_win_start_p;
+    wire signed [31:0] srv_zero_win_dv = srv_arm_vel_slow - srv_zero_win_start_v;
+    wire signed [31:0] srv_zero_win_dw = srv_zero_pole_endpoint_lp - srv_zero_win_start_w;
+    wire [31:0] srv_zero_win_dp_abs = srv_zero_win_dp[31] ? -srv_zero_win_dp : srv_zero_win_dp;
+    wire [31:0] srv_zero_win_dv_abs = srv_zero_win_dv[31] ? -srv_zero_win_dv : srv_zero_win_dv;
+    wire [31:0] srv_zero_win_dw_abs = srv_zero_win_dw[31] ? -srv_zero_win_dw : srv_zero_win_dw;
+    wire [31:0] srv_zero_win_total = srv_zero_win_sum + $unsigned(srv_zero_adc_lp_q8);
+    wire [31:0] srv_zero_win_rounded = srv_zero_win_total + 32'd524288;
+    wire signed [31:0] srv_zero_win_span = srv_zero_win_max_p - srv_zero_win_min_p;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            srv_zero_win_count <= 12'd0;
+            srv_zero_win_sum <= 32'd0;
+            srv_zero_win_mean <= 12'd3196;
+            srv_zero_win_valid <= 1'b0;
+            srv_zero_win_checks <= 4'd0;
+            srv_zero_win_start_p <= 32'sd0;
+            srv_zero_win_min_p <= 32'sd0;
+            srv_zero_win_max_p <= 32'sd0;
+            srv_zero_win_start_v <= 32'sd0;
+            srv_zero_win_start_w <= 32'sd0;
+        end else if (srv_state_reset || (fsm_state != 2'd2)) begin
+            srv_zero_win_count <= 12'd0;
+            srv_zero_win_sum <= 32'd0;
+            srv_zero_win_valid <= 1'b0;
+            srv_zero_win_checks <= 4'd0;
+        end else if (sample_done) begin
+            if ((abs_srv_pulse_err > 32'd100) || (servo_zero_bias != 13'sd0)) begin
+                srv_zero_win_count <= 12'd0;
+                srv_zero_win_sum <= 32'd0;
+                srv_zero_win_valid <= 1'b0;
+                srv_zero_win_checks <= 4'd0;
+            end else begin
+                if (srv_zero_win_count == 12'd0) begin
+                    srv_zero_win_start_p <= pulse_count;
+                    srv_zero_win_min_p <= pulse_count;
+                    srv_zero_win_max_p <= pulse_count;
+                    srv_zero_win_start_v <= srv_arm_vel_slow;
+                    srv_zero_win_start_w <= srv_zero_pole_endpoint_lp;
+                end else begin
+                    if (pulse_count < srv_zero_win_min_p) srv_zero_win_min_p <= pulse_count;
+                    if (pulse_count > srv_zero_win_max_p) srv_zero_win_max_p <= pulse_count;
+                end
+                if (srv_zero_win_count == 12'd4095) begin
+                    srv_zero_win_mean <= srv_zero_win_rounded[31:20];
+                    srv_zero_win_checks <= {(srv_zero_win_span <= 32'sd80),
+                        (srv_zero_win_dp_abs <= 32'd30), (srv_zero_win_dv_abs <= 32'd9151),
+                        (srv_zero_win_dw_abs <= 32'd65536)};
+                    srv_zero_win_valid <= (srv_zero_win_dp_abs <= 32'd30) &&
+                        (srv_zero_win_span <= 32'sd80) &&
+                        (srv_zero_win_dv_abs <= 32'd9151) && (srv_zero_win_dw_abs <= 32'd65536);
+                    srv_zero_win_count <= 12'd0;
+                    srv_zero_win_sum <= 32'd0;
+                end else begin
+                    srv_zero_win_count <= srv_zero_win_count + 12'd1;
+                    srv_zero_win_sum <= srv_zero_win_total;
+                end
+            end
+        end
+    end
+    wire signed [13:0] srv_zero_win_base = $signed({2'b00, zero_offset_reg}) +
+        $signed({{7{zero_adapt_off_servo[6]}},zero_adapt_off_servo});
+    wire signed [13:0] srv_zero_win_err = $signed({2'b00,srv_zero_win_mean}) - srv_zero_win_base;
+    wire srv_zero_win_error_ok = (srv_zero_win_err >= -14'sd56) && (srv_zero_win_err <= 14'sd56);
+    // Separate the 32-bit pulse subtraction/absolute-value path from the
+    // observer's final enable. This is one 50MHz clock, not a control tick.
+    reg srv_zero_target_near_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_zero_target_near_r <= 1'b0;
+        else
+            srv_zero_target_near_r <= (abs_srv_pulse_err <= 32'd100);
+    end
+    // A validated long window already bounds mean acceleration. Do not require
+    // the unrelated 512ms snapshot to land in the same oscillation phase.
+    assign srv_zero_batch_quasi = is_servo_mode && (fsm_state == 2'd2) && srv_zero_win_valid &&
+        srv_zero_target_near_r && (servo_zero_bias == 13'sd0) &&
+        (abs_arm_vel <= 32'd2288) && (srv_arm_vel_slow_abs <= 32'd4575) &&
+        (srv_zero_pole_endpoint_lp >= -32'sd32768) && (srv_zero_pole_endpoint_lp <= 32'sd32768) &&
+        (abs_theta_adapt <= 32'sd3500);
+    wire srv_glide_smooth = is_servo_mode && srv_adapt_zone &&
+        (srv_zero_window_enable ? (srv_zero_win_valid && srv_zero_win_error_ok) : srv_theta_adapt_ok);
+    // Mode 2 gravity learning requires a real lock and 200ms of stationary
+    // feedback. A turning point in a continuing swing must not be learned as
+    // a new gravity zero. The pulse span is at most one real encoder count.
+    reg [7:0] mode2_adapt_quiet_ms;
+    reg signed [31:0] mode2_adapt_anchor;
+    wire signed [32:0] mode2_adapt_move = $signed({pulse_count[31],pulse_count}) -
+        $signed({mode2_adapt_anchor[31],mode2_adapt_anchor});
+    wire mode2_adapt_stationary = mode2_balancing && srv_locked &&
+        !mode2_reference_moving && (abs_arm_vel <= 32'd594) &&
+        (srv_arm_vel_slow_abs <= 32'd594) &&
+        (mode2_adapt_move >= -33'sd1) && (mode2_adapt_move <= 33'sd1);
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_adapt_quiet_ms <= 8'd0;
+            mode2_adapt_anchor <= 32'sd0;
+        end else if (!mode2_adapt_stationary) begin
+            mode2_adapt_quiet_ms <= 8'd0;
+            mode2_adapt_anchor <= pulse_count;
+        end else if (sample_done && (mode2_adapt_quiet_ms < 8'd200)) begin
+            mode2_adapt_quiet_ms <= mode2_adapt_quiet_ms + 8'd1;
+        end
+    end
+    // Diagnostic only: freeze/resume the existing zero adaptation in Mode 1.
+    // Reset on every new trial; Mode 0 never consumes this state.
+    reg srv_zero_hold;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            srv_zero_hold <= 1'b0;
+        else if (srv_state_reset)
+            srv_zero_hold <= 1'b0;
+        else if (cmd_servo_zero_hold_pulse && is_servo_mode)
+            srv_zero_hold <= !srv_zero_hold;
+    end
 
     // 时序优化: 插入 1 拍流水寄存器切断乘法长链，保证 Fmax >= 50MHz 时序收敛
     reg signed [31:0] theta_scaled_r;
@@ -1266,16 +1816,18 @@ module j280_hw_top #(
         if (!rst_n)
             theta_scaled_r <= 32'sd0;
         else
-            theta_scaled_r <= theta_for_adapt * 32'sd648;
+            theta_scaled_r <= theta_for_adapt_observed * 32'sd648;
     end
     wire signed [31:0] theta_scaled_shift = theta_scaled_r >>> 12;
-    wire signed [11:0] theta_err_q4 = theta_scaled_shift[11:0];
+    wire signed [11:0] theta_err_q4 = (is_servo_mode && srv_zero_window_enable) ?
+        (srv_zero_win_err[11:0] <<< 4) : theta_scaled_shift[11:0];
 
-    // 单步更新限幅 ±12 Q4 (±0.75 码 / 16ms)，总限幅 ±28 码 (±448 Q4):
-    wire signed [11:0] step_raw_q4 = (theta_err_q4 > 12'sd0) ? (theta_err_q4 >>> 2) :
-                                     ((theta_err_q4 < 12'sd0) ? -((-theta_err_q4) >>> 2) : 12'sd0);
-    wire signed [11:0] step_q4 = (step_raw_q4 > 12'sd4)   ? 12'sd4 :
-                                 ((step_raw_q4 < -12'sd4) ? -12'sd4 : step_raw_q4);
+    // Mode 1: proportional update 1/16, at most 1 ADC code per eligible 16ms tick; total +/-28 codes.
+    wire signed [11:0] step_raw_q4 = (theta_err_q4 > 12'sd0) ? (theta_err_q4 >>> 4) :
+                                     ((theta_err_q4 < 12'sd0) ? -((-theta_err_q4) >>> 4) : 12'sd0);
+    wire signed [11:0] srv_zero_step_bound = srv_zero_window_enable ? 12'sd4 : 12'sd16;
+    wire signed [11:0] step_q4 = (step_raw_q4 > srv_zero_step_bound) ? srv_zero_step_bound :
+                                 ((step_raw_q4 < -srv_zero_step_bound) ? -srv_zero_step_bound : step_raw_q4);
     wire signed [11:0] zero_adapt_q4_next = zero_adapt_q4 + step_q4;
 
     localparam signed [11:0] ZERO_ADAPT_Q4_MAX = 12'sd448;  // +28 码 * 16 (充分吸收 45° 处的机械与电线重力零漂 3180~3220)
@@ -1285,6 +1837,17 @@ module j280_hw_top #(
     reg [8:0] zero_decay_div; // 0 ~ 511 (Mode 0 512ms 衰减定时)
     reg [4:0] srv_adapt_div;  // 0 ~ 31  (Mode 1/2 32ms 自由运行平滑更新定时)
 
+    // Separate the Mode 2 stationary decision from the adaptation register's
+    // clock enable. One 50MHz cycle is negligible beside the 200ms gate.
+    reg mode2_zero_update_allowed_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            mode2_zero_update_allowed_r <= 1'b0;
+        else
+            mode2_zero_update_allowed_r <= mode2_balancing && srv_glide_smooth &&
+                !srv_zero_hold && (mode2_adapt_quiet_ms >= 8'd200);
+    end
+
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             zero_adapt_off_mode0 <= 6'sd0;
@@ -1292,7 +1855,9 @@ module j280_hw_top #(
             zero_adapt_div       <= 7'd0;
             srv_adapt_div        <= 5'd0;
             zero_decay_div       <= 9'd0;
-        end else if (fsm_state == 2'd0 || param_zero_updated_pulse || sw3_trigger || cmd_traj_target_pulse || active_target_trig) begin
+        end else if (fsm_state == 2'd0 || param_zero_updated_pulse || sw3_trigger ||
+                     ((cmd_traj_target_pulse || active_target_trig) &&
+                      !((traj_mode == 2'd2) && (mode2_live_target_update || mode2_live_target_update_d)))) begin
             zero_adapt_off_mode0 <= 6'sd0;
             zero_adapt_q4        <= 12'sd0;
             zero_adapt_div       <= 7'd0;
@@ -1330,14 +1895,15 @@ module j280_hw_top #(
                 end else begin
                     zero_decay_div <= 9'd0;
                 end
-            end else if (is_servo_mode) begin
+            end else if (is_servo_mode && (traj_mode != 2'd3)) begin
                 // -------------------------------------------------------------
                 // Mode 1/2 用户指示: 平稳滑行自适应 (50%权重低通更新，32ms周期)
                 // 自由运行分频器: 每 32ms 触发一次平滑更新，不再受单拍毛刺清零影响
                 // -------------------------------------------------------------
                 if (srv_adapt_div >= 5'd15) begin
                     srv_adapt_div <= 5'd0;
-                    if (srv_glide_smooth) begin
+                    if ((traj_mode == 2'd2) ? mode2_zero_update_allowed_r :
+                        (srv_glide_smooth && !srv_zero_hold)) begin
                         if (zero_adapt_q4_next > ZERO_ADAPT_Q4_MAX)
                             zero_adapt_q4 <= ZERO_ADAPT_Q4_MAX;
                         else if (zero_adapt_q4_next < ZERO_ADAPT_Q4_MIN)
@@ -1368,32 +1934,68 @@ module j280_hw_top #(
             real_theta_rad_q16 <= ($signed({{19{real_pole_err[12]}}, real_pole_err}) * 32'sd411775) >>> 12;
     end
 
-    // 2026-10-29 伺服模式软死区自锁: 运动期间保持高刚度直通; 一旦触发合闸 (srv_locked == 1)，
-    // 立即切入 Mode 0 的 ±0.45° 软死区，消除 1 LSB 扰动，使电机输出牢牢落入 |PWM| <= 14 静摩擦自锁区！
-    wire signed [31:0] lqr_theta_in  = (is_servo_mode && !srv_locked) ? theta_smooth_curr : theta_err_mode0_deadzone;
+    // Mode 2 blends the lock's small pole deadzone correction at 8 Q16/ms.
+    // The full measured pole signal remains live, including while unlocking;
+    // the added correction is limited to 0.45 degree and returns smoothly to 0.
+    reg signed [31:0] srv_theta_fit_err;
+    reg signed [11:0] mode2_lock_theta_correction, mode2_lock_theta_goal_r;
+    reg signed [31:0] mode2_lock_deadzone_r, mode2_lock_fit_r;
+    reg signed [32:0] mode2_lock_theta_delta_r;
+    wire signed [12:0] mode2_lock_theta_step =
+        $signed({mode2_lock_theta_goal_r[11],mode2_lock_theta_goal_r}) -
+        $signed({mode2_lock_theta_correction[11],mode2_lock_theta_correction});
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_lock_deadzone_r <= 32'sd0;
+            mode2_lock_fit_r <= 32'sd0;
+            mode2_lock_theta_delta_r <= 33'sd0;
+            mode2_lock_theta_goal_r <= 12'sd0;
+            mode2_lock_theta_correction <= 12'sd0;
+        end else if (!mode2_balancing) begin
+            mode2_lock_deadzone_r <= 32'sd0;
+            mode2_lock_fit_r <= 32'sd0;
+            mode2_lock_theta_delta_r <= 33'sd0;
+            mode2_lock_theta_goal_r <= 12'sd0;
+            mode2_lock_theta_correction <= 12'sd0;
+        end else begin
+            mode2_lock_deadzone_r <= theta_err_mode0_deadzone;
+            mode2_lock_fit_r <= srv_theta_fit_err;
+            mode2_lock_theta_delta_r <= $signed({mode2_lock_deadzone_r[31],mode2_lock_deadzone_r}) -
+                                        $signed({mode2_lock_fit_r[31],mode2_lock_fit_r});
+            if (!srv_locked) mode2_lock_theta_goal_r <= 12'sd0;
+            else if (mode2_lock_theta_delta_r > 33'sd515) mode2_lock_theta_goal_r <= 12'sd515;
+            else if (mode2_lock_theta_delta_r < -33'sd515) mode2_lock_theta_goal_r <= -12'sd515;
+            else mode2_lock_theta_goal_r <= mode2_lock_theta_delta_r[11:0];
+            if (sample_done) begin
+                if (mode2_lock_theta_step > 13'sd8)
+                    mode2_lock_theta_correction <= mode2_lock_theta_correction + 12'sd8;
+                else if (mode2_lock_theta_step < -13'sd8)
+                    mode2_lock_theta_correction <= mode2_lock_theta_correction - 12'sd8;
+                else
+                    mode2_lock_theta_correction <= mode2_lock_theta_goal_r;
+            end
+        end
+    end
+    wire signed [31:0] lqr_theta_in = (traj_mode == 2'd2) ?
+        (srv_theta_fit_err + {{20{mode2_lock_theta_correction[11]}},mode2_lock_theta_correction}) :
+        ((is_servo_mode && !srv_locked) ? srv_theta_fit_err : theta_err_mode0_deadzone);
 
     // -------------------------------------------------------------------------
-    // 11f. Mode 1/2 专用抗噪摆杆角速度估计器 (16ms 滑动均值 + α=0.25 IIR)
+    // 11f. Mode 1 measurement-only 32-sample least-squares pole-speed estimator.
+    // Mode 0/3 retain the original dtheta_q16 / dtheta_mode0_soft selection.
     // -------------------------------------------------------------------------
-    // 2026-10-27 实测结论: 现役 8ms 窗口 + α=0.12 IIR 的量化台阶为 0.768 rad/s/LSB。
-    // CARE 标定需要的 K2≈3000 (2.93 V/(rad/s)) 会把单个 LSB 台阶放大成约 187 PWM
-    // 的高频抖动 (0.4xCARE 实测 pk2 打满 ±1000~2000, 摆杆 10s 跌落)。
-    // 本路径把窗口扩到 16ms, 量化台阶减半至 0.384 rad/s/LSB; IIR 系数改为
-    // α=0.25 (>>>2) 抵消窗口增加的群延迟, 总滞后仍约 11ms, 不恶化相位裕度。
-    // 滑动和采用 "加新减旧" 递推 (两次加减), 无 16 输入加法树, 时序零压力。
-    // 严格仅在 Mode 1/2 使用; Mode 0/3 继续走原 dtheta_q16 / dtheta_mode0_soft,
-    // 行为 100% 不变。
-    reg  signed [31:0] theta_prev_servo;
-    reg  signed [31:0] th_step_pipe [0:15];
-    reg  signed [31:0] th_step_sum_reg;
-    reg  signed [31:0] th_vel_raw_r;
-    reg  signed [31:0] dtheta_servo_q16;
-    reg         sd_p1, sd_p2;   // sample_done 后 1/2 拍有效 (流水对齐)
+    // Mode 1 measurement-only least-squares slope across 32 samples.
+    // Weights are +31,+29,...,-31. For Ts=1ms, exact scale is 2000/10912.
+    // 47/256 approximates that scale within 0.17%; group delay is 15.5ms.
+    // A constant measurement/reference offset has exactly zero slope.
+    reg signed [31:0] srv_pole_history [0:31];
+    reg signed [31:0] srv_pole_sum;
+    reg signed [31:0] srv_pole_weighted;
+    reg signed [31:0] dtheta_servo_q16;
+    reg srv_pole_slope_valid;
     integer vh;
 
-    // 彻底隔离设定值跳变对微分器的冲击 (Derivative on Measurement 纯测量值求导):
-    // 绝不对含有 servo_zero_bias 阶跃的 theta_err_q16 差分，而直接对真实物理角 real_theta_rad_q16 差分！
-    // Differentiate the measurement, never a moving calibration reference.
+    // Exclude adaptive-zero changes from the differentiated measurement.
     wire signed [31:0] srv_zero_vel_comp = $signed({{25{zero_adapt_off[6]}}, zero_adapt_off});
     wire signed [31:0] srv_zero_vel_x101 = (srv_zero_vel_comp <<< 6) + (srv_zero_vel_comp <<< 5) +
                                           (srv_zero_vel_comp <<< 2) + srv_zero_vel_comp;
@@ -1408,62 +2010,82 @@ module j280_hw_top #(
             srv_pole_measure_q16 <= real_theta_rad_q16 + srv_zero_vel_x101_r;
         end
     end
-    wire signed [31:0] th_step_diff_raw = srv_pole_measure_q16 - theta_prev_servo;
-    // 最短角位移解卷绕 (±pi), 与 angle_sensor_reader 内同一判据
-    wire signed [31:0] th_step_diff     = (th_step_diff_raw > 32'sd205887)    ? (th_step_diff_raw - 32'sd411775) :
-                                          ((th_step_diff_raw < -32'sd205888) ? (th_step_diff_raw + 32'sd411775) :
-                                                                               th_step_diff_raw);
-    wire signed [31:0] th_step_sum_new  = th_step_sum_reg + th_step_diff - th_step_pipe[15];
-    // ×62.5 (125/2 = 128/2 - 2/2 - 1/2): 125 = 128 - 2 - 1, 先 ×125 再 >>>1
-    wire signed [39:0] th_vel_ext       = {{8{th_step_sum_reg[31]}}, th_step_sum_reg};
-    wire signed [39:0] th_vel_x125      = (th_vel_ext <<< 7) - (th_vel_ext <<< 1) - th_vel_ext;
-    wire signed [39:0] th_vel_shift     = th_vel_x125 >>> 1;
-    wire signed [31:0] th_vel_raw_q16   = th_vel_shift[31:0];
-    // ±35 rad/s 物理安全限幅 (与 angle_sensor_reader 一致, 防 345° 盲区跳变)
-    wire signed [31:0] th_vel_clamped   = (th_vel_raw_q16 > 32'sd2293760)  ? 32'sd2293760 :
-                                          ((th_vel_raw_q16 < -32'sd2293760) ? -32'sd2293760 : th_vel_raw_q16);
+
+    wire signed [31:0] srv_pole_new_x31 = (srv_pole_measure_q16 <<< 5) - srv_pole_measure_q16;
+    wire signed [31:0] srv_pole_old_x33 = (srv_pole_history[31] <<< 5) + srv_pole_history[31];
+    wire signed [31:0] srv_pole_weighted_next = srv_pole_weighted + srv_pole_new_x31 -
+                                                (srv_pole_sum <<< 1) + srv_pole_old_x33;
+    wire signed [39:0] srv_pole_weighted_ext = {{8{srv_pole_weighted[31]}},srv_pole_weighted};
+    wire signed [39:0] srv_pole_slope_x47 = (srv_pole_weighted_ext <<< 5) +
+                                          (srv_pole_weighted_ext <<< 4) - srv_pole_weighted_ext;
+    wire signed [39:0] srv_pole_slope_q16 = srv_pole_slope_x47 >>> 8;
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
-            sd_p1 <= 1'b0;
-            sd_p2 <= 1'b0;
+            srv_pole_sum <= 32'sd0;
+            srv_pole_weighted <= 32'sd0;
+            dtheta_servo_q16 <= 32'sd0;
+            srv_pole_slope_valid <= 1'b0;
+            for (vh=0;vh<32;vh=vh+1)
+                srv_pole_history[vh] <= 32'sd0;
+        end else if (!is_servo_mode) begin
+            srv_pole_sum <= srv_pole_measure_q16 <<< 5;
+            srv_pole_weighted <= 32'sd0;
+            dtheta_servo_q16 <= 32'sd0;
+            srv_pole_slope_valid <= 1'b0;
+            for (vh=0;vh<32;vh=vh+1)
+                srv_pole_history[vh] <= srv_pole_measure_q16;
         end else begin
-            sd_p1 <= sample_done;
-            sd_p2 <= sd_p1;
+            srv_pole_slope_valid <= sample_done;
+            if (sample_done) begin
+                srv_pole_sum <= srv_pole_sum + srv_pole_measure_q16 - srv_pole_history[31];
+                srv_pole_weighted <= srv_pole_weighted_next;
+                srv_pole_history[0] <= srv_pole_measure_q16;
+                for (vh=1;vh<32;vh=vh+1)
+                    srv_pole_history[vh] <= srv_pole_history[vh-1];
+            end
+            if (srv_pole_slope_valid) begin
+                if (srv_pole_slope_q16 > 40'sd2293760)
+                    dtheta_servo_q16 <= 32'sd2293760;
+                else if (srv_pole_slope_q16 < -40'sd2293760)
+                    dtheta_servo_q16 <= -32'sd2293760;
+                else
+                    dtheta_servo_q16 <= srv_pole_slope_q16[31:0];
+            end
         end
     end
 
+    // Endpoint angle of the same 32-sample straight-line fit:
+    // mean + 15.5ms*slope. 93/32768 approximates 31/10912 within 0.1%.
+    // Exact unity DC gain; a linear angular trend has negligible added lag.
+    wire signed [47:0] srv_theta_fit_w_ext = {{16{srv_pole_weighted[31]}},srv_pole_weighted};
+    wire signed [31:0] srv_theta_bias_counts = {{19{servo_zero_bias[12]}},servo_zero_bias};
+    wire signed [31:0] srv_theta_bias_x101 = (srv_theta_bias_counts <<< 6) +
+        (srv_theta_bias_counts <<< 5) + (srv_theta_bias_counts <<< 2) + srv_theta_bias_counts;
+    reg signed [47:0] srv_theta_fit_a_r, srv_theta_fit_b_r, srv_theta_fit_prod_r;
+    reg signed [31:0] srv_theta_fit_mean_r, srv_theta_fit_mean_p2;
+    reg signed [31:0] srv_theta_fit_world_r, srv_theta_bias_x101_r;
+    wire signed [47:0] srv_theta_fit_correction = srv_theta_fit_prod_r >>> 15;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
-            theta_prev_servo <= 32'sd0;
-            th_step_sum_reg  <= 32'sd0;
-            th_vel_raw_r     <= 32'sd0;
-            dtheta_servo_q16 <= 32'sd0;
-            for (vh = 0; vh < 16; vh = vh + 1)
-                th_step_pipe[vh] <= 32'sd0;
-        end else if (!is_servo_mode) begin
-            // 非伺服模式: 清零并跟随当前物理角度, 切入伺服时无历史残余冲击
-            theta_prev_servo <= srv_pole_measure_q16;
-            th_step_sum_reg  <= 32'sd0;
-            th_vel_raw_r     <= 32'sd0;
-            dtheta_servo_q16 <= 32'sd0;
-            for (vh = 0; vh < 16; vh = vh + 1)
-                th_step_pipe[vh] <= 32'sd0;
+            srv_theta_fit_a_r <= 48'sd0;
+            srv_theta_fit_b_r <= 48'sd0;
+            srv_theta_fit_prod_r <= 48'sd0;
+            srv_theta_fit_mean_r <= 32'sd0;
+            srv_theta_fit_mean_p2 <= 32'sd0;
+            srv_theta_fit_world_r <= 32'sd0;
+            srv_theta_bias_x101_r <= 32'sd0;
+            srv_theta_fit_err <= 32'sd0;
         end else begin
-            // 流水 1: 1ms 差分解卷绕 + 16 点滑动和 (加新减旧)
-            if (sample_done) begin
-                theta_prev_servo <= srv_pole_measure_q16;
-                th_step_sum_reg  <= th_step_sum_new;
-                th_step_pipe[0]  <= th_step_diff;
-                for (vh = 1; vh < 16; vh = vh + 1)
-                    th_step_pipe[vh] <= th_step_pipe[vh-1];
-            end
-            // 流水 2: ×62.5 换算 rad/s + ±35 rad/s 限幅
-            if (sd_p1)
-                th_vel_raw_r <= th_vel_clamped;
-            // 流水 3: α=0.25 IIR
-            if (sd_p2)
-                dtheta_servo_q16 <= dtheta_servo_q16 + ((th_vel_raw_r - dtheta_servo_q16) >>> 2);
+            srv_theta_fit_a_r <= (srv_theta_fit_w_ext <<< 6) + (srv_theta_fit_w_ext <<< 5);
+            srv_theta_fit_b_r <= (srv_theta_fit_w_ext <<< 1) + srv_theta_fit_w_ext;
+            srv_theta_fit_prod_r <= srv_theta_fit_a_r - srv_theta_fit_b_r;
+            srv_theta_fit_mean_r <= srv_pole_sum >>> 5;
+            srv_theta_fit_mean_p2 <= srv_theta_fit_mean_r;
+            srv_theta_fit_world_r <= srv_theta_fit_mean_p2 + srv_theta_fit_correction[31:0];
+            srv_theta_bias_x101_r <= srv_theta_bias_x101;
+            // Filter only the measurement; subtract the current calibrated reference afterwards.
+            srv_theta_fit_err <= srv_theta_fit_world_r - srv_zero_vel_x101_r - srv_theta_bias_x101_r;
         end
     end
 
@@ -1506,15 +2128,15 @@ module j280_hw_top #(
     end
 
     wire signed [12:0] srv_move_bias_under =
-        (pulse_count < 32'sd333) ? -13'sd8 :
-        ((pulse_count < 32'sd450) ? -13'sd6 : -13'sd4);
+        (pulse_count < ((traj_mode == 2'd1) ? (MODE1_TARGET_PULSES - 32'sd167) : 32'sd333)) ? -13'sd8 :
+        ((pulse_count < ((traj_mode == 2'd1) ? (MODE1_TARGET_PULSES - 32'sd50) : 32'sd450)) ? -13'sd6 : -13'sd4);
 
     wire signed [12:0] srv_move_bias_over = 13'sd6;
 
     wire signed [12:0] srv_overshoot_bias =
         (!srv_slice_move_phase)      ? 13'sd0 :
-        ((pulse_count < 32'sd493)    ? srv_move_bias_under :
-        ((pulse_count > 32'sd507)    ? srv_move_bias_over  : 13'sd0));
+        ((pulse_count < (srv_aux_target_pulses - 32'sd7))    ? srv_move_bias_under :
+        ((pulse_count > (srv_aux_target_pulses + 32'sd7))    ? srv_move_bias_over  : 13'sd0));
 
     // 入锁或非伺服模式时偏置归零
     wire signed [12:0] srv_dz_macro = (!is_servo_mode || srv_locked) ? 13'sd0 : srv_overshoot_bias;
@@ -1535,18 +2157,34 @@ module j280_hw_top #(
     end
     // Full-range linear two-band feedback: immediate motor compensation and slower outer damping.
     wire signed [31:0] srv_arm_vel_blend = (lqr_dalpha_err_q16 >>> 2) + srv_arm_vel_slow - (srv_arm_vel_slow >>> 2);
+    // Mode 2 has a shorter damping observation, independent of the slow
+    // quasi-static observer. Keep unity DC gain and both velocity signs.
+    reg signed [31:0] mode2_damping_velocity;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            mode2_damping_velocity <= 32'sd0;
+        else if (srv_state_reset || (traj_mode != 2'd2))
+            mode2_damping_velocity <= lqr_dalpha_err_q16;
+        else if (sample_done)
+            mode2_damping_velocity <= mode2_damping_velocity +
+                ((lqr_dalpha_err_q16 - mode2_damping_velocity) >>> 4);
+    end
+    wire signed [31:0] mode2_damping_blend = (lqr_dalpha_err_q16 >>> 2) +
+        mode2_damping_velocity - (mode2_damping_velocity >>> 2);
     wire signed [31:0] lqr_dalpha_servo =
-        (srv_locked && arm_phys_stopped) ? 32'sd0 : srv_arm_vel_blend;
+        (traj_mode == 2'd2) ? mode2_damping_blend : srv_arm_vel_blend;
     wire signed [31:0] lqr_dalpha_in = is_servo_mode ? lqr_dalpha_servo :
                                        (stall_dalpha_mute ? 32'sd0 : lqr_dalpha_err_q16);
 
     // 模式自适应外环刚度 K3:
     // Mode 0: param_k3_18 (默认 -600 黄金刚度, 保持固化逻辑 100% 绝对不变!)
-    // Mode 3: -18'sd2400 强跟踪刚度 (保持 Mode 3 逻辑 100% 绝对不变!)
+    // Mode 3: moving physical target, servo P path, terminal K3=-7200.
     // Mode 1: MOVE 推进阶段保持 0, 消除 NMP 反向拖拽力矩;
     //         SETTLE 镇定阶段对准就地锁存脉冲恢复 SRV_K3_POS = -600 (享有 ±4.5° 软死区)
-    // Mode 1: enable the existing small position term only after target capture.
+    // Mode 1/2 ramp K3 to -9000; Mode 3 uses -7200 with the same ramp.
     // Preserve the prior Mode 2 selection (it does not use this sequencer).
+    wire signed [17:0] srv_k3_terminal_limit = (traj_mode == 2'd3) ? -18'sd7200 :
+        ((traj_mode == 2'd2) ? -18'sd6000 : -18'sd9000);
     reg signed [17:0] srv_k3_terminal_reg;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n)
@@ -1554,7 +2192,7 @@ module j280_hw_top #(
         else if (srv_state_reset)
             srv_k3_terminal_reg <= 18'sd0;
         else if (sample_done && srv_decel_active) begin
-            if (srv_k3_terminal_reg > -18'sd6000)
+            if (srv_k3_terminal_reg > srv_k3_terminal_limit)
                 srv_k3_terminal_reg <= srv_k3_terminal_reg - 18'sd20;
         end
     end
@@ -1567,13 +2205,14 @@ module j280_hw_top #(
         else
             srv_k3_eff_reg <= srv_k3_eff;
     end
-    wire signed [17:0] active_k3 = (traj_mode == 2'd0) ? param_k3_18 :
-                                   ((traj_mode == 2'd3) ? -18'sd2400 : srv_k3_eff_reg);
+    wire signed [17:0] active_k3 = (traj_mode == 2'd0) ? param_k3_18 : srv_k3_eff_reg;
 
     // 模式自适应转臂速度阻尼 K4:
-    // Mode 0 & 3: 严格沿用固化 dynamic_k4_reg (Mode 0 绝对零受扰)
-    // Mode 1: full-range velocity feedback; ramp from cruise -2200 to settle -2800.
+    // Mode 0 retains dynamic_k4_reg; extension modes use the servo damping ramp.
+    // Restore the previous Mode 2 terminal gain for a controlled comparison;
+    // keep the full signed velocity feedback and the live-target slew path.
     // The PWM sign alone does not determine the closed-loop damping of the inverted pole.
+    wire signed [17:0] srv_k4_terminal_limit = -18'sd9600;
     reg signed [17:0] srv_k4_settle_reg;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n)
@@ -1581,7 +2220,7 @@ module j280_hw_top #(
         else if (srv_state_reset)
             srv_k4_settle_reg <= -18'sd2200;
         else if (sample_done && srv_decel_active) begin
-            if (srv_k4_settle_reg > -18'sd9600)
+            if (srv_k4_settle_reg > srv_k4_terminal_limit)
                 srv_k4_settle_reg <= srv_k4_settle_reg - 18'sd20;
         end
     end
@@ -1590,20 +2229,20 @@ module j280_hw_top #(
         if (!rst_n)
             active_k4_reg <= -18'sd600;
         else
-            active_k4_reg <= (traj_mode == 2'd1) ? srv_k4_settle_reg : dynamic_k4_reg;
+            active_k4_reg <= is_servo_mode ? srv_k4_settle_reg : dynamic_k4_reg;
     end
 
     // 内环刚度 K1/K2:
     // Mode 0: 保持固化 param_k1_18 (-16500) 与 param_k2_18 (-1020)
-    // Mode 3: 保持实测最优 -18000 / -1020
+    // Mode 3 reuses servo K1/K2 (-26000 / -1400), isolated from Mode 0.
     // Mode 1 & 2: AGENTS.md 记录的成功配置 K1=-22000 / K2=-1600。
     // 0.4xCARE (K1=-38000/K2=-3000) 版本虽然摆杆更硬, 但转臂位置环 (K3=-2900) 会把
     // 转臂推出 ±8° 引导窗口后一路飞车 (实测 500°/s 量级), 故回到弱内环 + 弱外环,
     // 让 13d 非线性继电器成为 45° 附近的绝对主导。
     wire signed [17:0] active_k1 = (traj_mode == 2'd0) ? param_k1_18 :
-                                   ((traj_mode == 2'd3) ? -18'sd18000 : (is_servo_mode ? -18'sd26000 : param_k1_18));
+                                   (is_servo_mode ? -18'sd26000 : param_k1_18);
     wire signed [17:0] active_k2 = (traj_mode == 2'd0) ? param_k2_18 :
-                                   ((traj_mode == 2'd3) ? -18'sd1020 : (is_servo_mode ? -18'sd1020 : param_k2_18));
+                                   (is_servo_mode ? -18'sd1400 : param_k2_18);
 
     furuta_lqr_ctrl u_lqr_core (
         .clk        (clk_50m),
@@ -1756,6 +2395,142 @@ module j280_hw_top #(
         (pwm_with_friction > 16'sd1000)  ? 16'sd1000 :
         ((pwm_with_friction < -16'sd1000) ? -16'sd1000 : pwm_with_friction);
 
+    // Mode 2 only: taper the *extra* friction compensation near the target,
+    // leaving the complete four-state LQR output untouched. The requested
+    // Q8 factor is the maximum of the normalized arm error (10 physical deg),
+    // pole error (3 deg), and both pole-speed estimates (1 rad/s). Any one at
+    // its threshold restores full compensation. The shift/add approximations
+    // for the first two ratios are within 0.6%; no additional DSP is used.
+    // The factor falls by at most 4/256 per 1ms tick and rises immediately,
+    // so fading takes up to 64ms while a pole disturbance regains authority.
+    reg [31:0] mode2_fric_arm_abs_r, mode2_fric_pole_abs_r;
+    reg [31:0] mode2_fric_fast_speed_abs_r, mode2_fric_servo_speed_abs_r;
+    reg [8:0] mode2_fric_arm_weight_r, mode2_fric_pole_weight_r, mode2_fric_speed_weight_r;
+    reg [8:0] mode2_fric_target_weight_r, mode2_fric_weight_r;
+    wire [18:0] mode2_fric_arm_19 = {7'd0, mode2_fric_arm_abs_r[11:0]};
+    wire [18:0] mode2_fric_pole_19 = {7'd0, mode2_fric_pole_abs_r[11:0]};
+    wire [18:0] mode2_fric_arm_product = (mode2_fric_arm_19 << 6) +
+                                         (mode2_fric_arm_19 << 4) + (mode2_fric_arm_19 << 3);
+    wire [18:0] mode2_fric_pole_product = (mode2_fric_pole_19 << 6) +
+                                          (mode2_fric_pole_19 << 3) + (mode2_fric_pole_19 << 2);
+    wire [8:0] mode2_fric_arm_pole_max = (mode2_fric_arm_weight_r > mode2_fric_pole_weight_r) ?
+                                          mode2_fric_arm_weight_r : mode2_fric_pole_weight_r;
+    wire [8:0] mode2_fric_effective_weight = (mode2_fric_target_weight_r > mode2_fric_weight_r) ?
+                                               mode2_fric_target_weight_r : mode2_fric_weight_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_fric_arm_abs_r <= 32'd0;
+            mode2_fric_pole_abs_r <= 32'd0;
+            mode2_fric_fast_speed_abs_r <= 32'd0;
+            mode2_fric_servo_speed_abs_r <= 32'd0;
+            mode2_fric_arm_weight_r <= 9'd256;
+            mode2_fric_pole_weight_r <= 9'd256;
+            mode2_fric_speed_weight_r <= 9'd256;
+            mode2_fric_target_weight_r <= 9'd256;
+            mode2_fric_weight_r <= 9'd256;
+        end else begin
+            mode2_fric_arm_abs_r <= srv_position_abs;
+            mode2_fric_pole_abs_r <= theta_err_q16[31] ? -theta_err_q16 : theta_err_q16;
+            mode2_fric_fast_speed_abs_r <= abs_dtheta;
+            mode2_fric_servo_speed_abs_r <= abs_dtheta_servo;
+            mode2_fric_arm_weight_r <= (mode2_fric_arm_abs_r >= 32'd2974) ?
+                                        9'd256 : mode2_fric_arm_product[18:10];
+            mode2_fric_pole_weight_r <= (mode2_fric_pole_abs_r >= 32'd3431) ?
+                                         9'd256 : mode2_fric_pole_product[18:10];
+            if ((mode2_fric_fast_speed_abs_r >= 32'd65536) ||
+                (mode2_fric_servo_speed_abs_r >= 32'd65536))
+                mode2_fric_speed_weight_r <= 9'd256;
+            else if (mode2_fric_fast_speed_abs_r > mode2_fric_servo_speed_abs_r)
+                mode2_fric_speed_weight_r <= {1'b0, mode2_fric_fast_speed_abs_r[15:8]};
+            else
+                mode2_fric_speed_weight_r <= {1'b0, mode2_fric_servo_speed_abs_r[15:8]};
+            mode2_fric_target_weight_r <= (mode2_fric_arm_pole_max > mode2_fric_speed_weight_r) ?
+                                           mode2_fric_arm_pole_max : mode2_fric_speed_weight_r;
+            if (!mode2_balancing)
+                mode2_fric_weight_r <= 9'd256;
+            else if (sample_done) begin
+                if (mode2_fric_target_weight_r >= mode2_fric_weight_r)
+                    mode2_fric_weight_r <= mode2_fric_target_weight_r;
+                else if (mode2_fric_weight_r > mode2_fric_target_weight_r + 9'd4)
+                    mode2_fric_weight_r <= mode2_fric_weight_r - 9'd4;
+                else
+                    mode2_fric_weight_r <= mode2_fric_target_weight_r;
+            end
+        end
+    end
+
+    // Scale only the existing signed friction addition, including its soft
+    // transition. Explicit partial products prevent a 21st DSP inference.
+    reg signed [15:0] mode2_fric_raw_s1, mode2_fric_raw_s2;
+    reg [15:0] mode2_fric_raw_abs_s1;
+    reg [8:0] mode2_fric_gain_s1;
+    reg [14:0] mode2_fric_product_s2;
+    reg mode2_fric_negative_s2;
+    wire [5:0] mode2_fric_delta = mode2_fric_raw_abs_s1[5:0] - FRIC_QUIET_BOUND[5:0];
+    wire [7:0] mode2_fric_delta_8 = {2'd0, mode2_fric_delta};
+    wire [7:0] mode2_fric_soft_extra = (mode2_fric_delta_8 << 1) + mode2_fric_delta_8 -
+                                       (mode2_fric_delta_8 >> 3);
+    wire [5:0] mode2_fric_extra_mag = (mode2_fric_raw_abs_s1 > FRIC_ACTIVE_BOUND) ?
+        FRIC_OFFSET[5:0] : ((mode2_fric_raw_abs_s1 > FRIC_QUIET_BOUND) ? mode2_fric_soft_extra[5:0] : 6'd0);
+    wire [14:0] mode2_fric_gain_15 = {6'd0, mode2_fric_gain_s1};
+    wire [14:0] mode2_fric_product =
+        (mode2_fric_extra_mag[0] ? mode2_fric_gain_15 : 15'd0) +
+        (mode2_fric_extra_mag[1] ? (mode2_fric_gain_15 << 1) : 15'd0) +
+        (mode2_fric_extra_mag[2] ? (mode2_fric_gain_15 << 2) : 15'd0) +
+        (mode2_fric_extra_mag[3] ? (mode2_fric_gain_15 << 3) : 15'd0) +
+        (mode2_fric_extra_mag[4] ? (mode2_fric_gain_15 << 4) : 15'd0) +
+        (mode2_fric_extra_mag[5] ? (mode2_fric_gain_15 << 5) : 15'd0);
+    wire [14:0] mode2_fric_product_rounded = mode2_fric_product_s2 + 15'd128;
+    // A polarity change must not instantly inject the full additional 46 PWM.
+    // Restart only the friction allowance at zero, then admit 2 PWM/ms while
+    // the raw command retains its sign. The complete LQR command is immediate.
+    reg [5:0] mode2_fric_reversal_allowance;
+    reg mode2_fric_previous_negative;
+    wire mode2_fric_raw_quiet = (mode2_fric_raw_s2 >= -16'sd14) &&
+                               (mode2_fric_raw_s2 <= 16'sd14);
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_fric_reversal_allowance <= 6'd0;
+            mode2_fric_previous_negative <= 1'b0;
+        end else begin
+            mode2_fric_previous_negative <= mode2_fric_raw_s2[15];
+            if (!mode2_balancing || mode2_fric_raw_quiet ||
+                (mode2_fric_raw_s2[15] != mode2_fric_previous_negative))
+                mode2_fric_reversal_allowance <= 6'd0;
+            else if (sample_done && (mode2_fric_reversal_allowance < 6'd46))
+                mode2_fric_reversal_allowance <= mode2_fric_reversal_allowance + 6'd2;
+        end
+    end
+    wire [6:0] mode2_fric_allowed_extra =
+        (mode2_fric_product_rounded[14:8] > {1'b0,mode2_fric_reversal_allowance}) ?
+        {1'b0,mode2_fric_reversal_allowance} : mode2_fric_product_rounded[14:8];
+    wire signed [16:0] mode2_fric_scaled_extra = mode2_fric_negative_s2 ?
+        -$signed({10'd0, mode2_fric_allowed_extra}) :
+         $signed({10'd0, mode2_fric_allowed_extra});
+    wire signed [16:0] mode2_fric_sum = $signed({mode2_fric_raw_s2[15], mode2_fric_raw_s2}) +
+                                         mode2_fric_scaled_extra;
+    reg signed [15:0] mode2_fric_pwm_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            mode2_fric_raw_s1 <= 16'sd0;
+            mode2_fric_raw_abs_s1 <= 16'd0;
+            mode2_fric_gain_s1 <= 9'd256;
+            mode2_fric_raw_s2 <= 16'sd0;
+            mode2_fric_product_s2 <= 15'd0;
+            mode2_fric_negative_s2 <= 1'b0;
+            mode2_fric_pwm_r <= 16'sd0;
+        end else begin
+            mode2_fric_raw_s1 <= final_pwm_duty;
+            mode2_fric_raw_abs_s1 <= final_pwm_duty[15] ? -final_pwm_duty : final_pwm_duty;
+            mode2_fric_gain_s1 <= mode2_fric_effective_weight;
+            mode2_fric_raw_s2 <= mode2_fric_raw_s1;
+            mode2_fric_product_s2 <= mode2_fric_product;
+            mode2_fric_negative_s2 <= mode2_fric_raw_s1[15];
+            mode2_fric_pwm_r <= (mode2_fric_sum > 17'sd1000) ? 16'sd1000 :
+                                 ((mode2_fric_sum < -17'sd1000) ? -16'sd1000 : mode2_fric_sum[15:0]);
+        end
+    end
+
     // 伺服模式 (Mode 1 & 2) 连续灵敏破摩前馈 (C0 连续，零自锁死区陷阱):
     // 针对 30:1 行星减速箱 50 PWM 静摩擦区，在 |u| <= 8 时线性过渡 (斜率 6.5x)，
     // 在 |u| > 8 时无缝衔接 u ± 44 PWM 前馈，彻底消除静止卡滞，电机对 0.1° 误差即时灵敏响应！
@@ -1799,7 +2574,7 @@ module j280_hw_top #(
     //   ③ 到位后转臂靠减速箱 55~60 PWM 静摩擦自行停住 (速度压在 30°/s 以下)。
     //
     // 红线: servo_zero_bias 只在 traj_mode==1/2 时并入 zero_eff; Mode 0 / 3 恒为 0。
-    localparam signed [31:0] SRV_TGT_P_POS   = 32'sd500;    // +45° 真实物理目标 (500 脉冲 = 45.00°)
+    wire signed [31:0] SRV_TGT_P_POS = MODE1_TARGET_PULSES;
     localparam signed [31:0] SRV_TGT_P_NEG   = -32'sd500;   // -45° 真实物理目标 (-500 脉冲 = -45.00°)
     localparam signed [31:0] SRV_PULSE_DB       = 32'sd7;      // 用户授权微放宽至 ±7 脉冲 (0.63°，精准囊括 504~506 停稳点)
     localparam signed [31:0] SRV_PULSE_DB_EXIT  = 32'sd25;     // rep71: 放宽锁定迟滞退出门限至 ±25 脉冲 (2.25°)，防止残余微晃误退锁
@@ -1823,7 +2598,7 @@ module j280_hw_top #(
     localparam signed [31:0] SRV_DZ_MAX_P   = 32'sd14;      // 正向偏置上限温和收敛至 14 码 (杜绝反蹲与奔马暴冲)
     localparam signed [31:0] SRV_DZ_MAX_N   = 32'sd24;      // 恢复 24 码回拉权限 (66 PWM 折返力矩，克服 pk4 阻尼)
 
-    wire signed [31:0] srv_tgt_pulse = SRV_TGT_P_POS; // Mode 1 严格对准 500 脉冲 (+45.00°)
+    wire signed [31:0] srv_tgt_pulse = (traj_mode == 2'd2) ? mode2_target_pulses : SRV_TGT_P_POS;
     wire signed [31:0] srv_pulse_err = pulse_count - srv_tgt_pulse;
     wire signed [31:0] srv_pulse_abs = srv_pulse_err[31] ? (-srv_pulse_err) : srv_pulse_err;
     // srv_arm_vel 已提前声明供准静态寻零器使用
@@ -1934,15 +2709,22 @@ module j280_hw_top #(
     wire [12:0] abs_real_pole_err = real_pole_err[12] ? (-real_pole_err) : real_pole_err;
     wire pole_pos_ok = (abs_real_pole_err <= 13'd9);    // 1. 摆杆在位门限 ±25 码 (2.20° <= 3.0° 赛题红线)
     wire pole_vel_ok = (srv_zero_pole_vel_abs <= 32'd10000);       // 2. 摆杆角速度 <= 0.60 rad/s
-    wire arm_pos_ok  = (srv_ae_p1 <= 32'd6); // 3. 转臂在位 |e| <= 7 脉冲 (0.63°)
-    wire arm_vel_ok  = (abs_arm_vel < 32'd1716) && (srv_arm_vel_slow_abs < 32'd1716);        // 4. 转臂停稳 |v| < 4.0°/s (4.0°/s 捕获，确保稳健触发 srv_locked)
+    // Mode 2 lock entry is within 0.5 physical degree and under 2 deg/s;
+    // 148 / 594 are in the preserved 4000-CPR control scale, not hardware CPR.
+    wire arm_pos_ok  = (traj_mode == 2'd2) ?
+        ((srv_position_abs <= 32'd148) && !mode2_reference_moving &&
+         !mode2_live_target_update && !mode2_live_target_update_d) : (srv_ae_p1 <= 32'd6);
+    wire arm_vel_ok  = (traj_mode == 2'd2) ?
+        ((abs_arm_vel <= 32'd594) && (srv_arm_vel_slow_abs <= 32'd594)) :
+        ((abs_arm_vel < 32'd1716) && (srv_arm_vel_slow_abs < 32'd1716));
 
     // 停稳时间积分滤波器: 连续停稳满足满 8ms (8 拍) 触发合闸咬死，瞬间抓死锁牢
     reg [6:0] srv_lock_enter_cnt;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n)
             srv_lock_enter_cnt <= 7'd0;
-        else if (!is_servo_mode)
+        else if (!is_servo_mode || ((traj_mode == 2'd2) &&
+                 (mode2_live_target_update || mode2_live_target_update_d || mode2_reference_moving)))
             srv_lock_enter_cnt <= 7'd0;
         else if (sample_done) begin
             if (arm_pos_ok && arm_vel_ok && pole_pos_ok && pole_vel_ok) begin
@@ -1954,21 +2736,25 @@ module j280_hw_top #(
         end
     end
     wire srv_lock_enter = (srv_lock_enter_cnt >= 7'd80);
-    wire srv_lock_exit  = (srv_ae_p1 > 32'd12) ||
-                          (abs_real_pole_err > 13'd17);   // 退出门限 45 码 (3.96° < 5.0°，迟滞防晃退)
+    wire srv_lock_exit  = (traj_mode == 2'd2) ?
+        ((srv_position_abs > 32'd297) || (abs_arm_vel > 32'd1486) || (abs_real_pole_err > 13'd17)) :
+        ((srv_ae_p1 > 32'd12) || (abs_real_pole_err > 13'd17));
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
             srv_locked <= 1'b0;
         end else if (srv_state_reset) begin
             srv_locked <= 1'b0;
+        end else if ((traj_mode == 2'd2) &&
+                     (mode2_live_target_update || mode2_live_target_update_d || mode2_reference_moving)) begin
+            srv_locked <= 1'b0;
         end else if (sample_done) begin
-            if (!srv_locked) begin
-                if (srv_lock_enter)
-                    srv_locked <= 1'b1;
+            if (traj_mode == 2'd2) begin
+                if (srv_lock_exit) srv_locked <= 1'b0;
+                else if (srv_lock_enter) srv_locked <= 1'b1;
             end else begin
-                if (srv_lock_exit)
-                    srv_locked <= 1'b0;
+                // Preserve the previous Mode 0/1/3 selection.
+                srv_locked <= 1'b0;
             end
         end
     end
@@ -2118,8 +2904,17 @@ module j280_hw_top #(
     localparam signed [31:0] CAL_PULSE_WIN = 32'sd1200;   // ±108° 安全窗
 
     wire signed [12:0] cal_bias_13 = {{5{param_cal_bias_8[7]}}, param_cal_bias_8};
+    // Pipeline the diagnostic-only window decision before the bias mux.
+    // Its 20ns latency does not enter the Mode 0 control path.
+    reg cal_pulse_window_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            cal_pulse_window_r <= 1'b0;
+        else
+            cal_pulse_window_r <= (srv_pulse_abs < CAL_PULSE_WIN);
+    end
     wire cal_active = param_cal_en && is_servo_mode && (fsm_state == 2'd2) &&
-                      (srv_pulse_abs < CAL_PULSE_WIN);
+                      cal_pulse_window_r;
 
     // 段切换 (粗接近 -> 继电器) 时绝不允许 Δz 阶跃。
     // 2026-10-28 g1 实测: Δz 在 60 脉冲边界由 +30 瞬间砍到 0, 等于给摆杆内环一个
@@ -2231,12 +3026,12 @@ module j280_hw_top #(
     // 距 500 脉冲 >= 136 脉冲 (p <= 364) 时输出 46 PWM 满前馈;
     // 8 ~ 136 脉冲之间无乘法线性平滑淡出 (d * 46 / 128); <= 8 脉冲 (p >= 492) 淡出至 0 PWM;
     // 过冲 (e > 0) 或合闸自锁时严格为 0 PWM, 全程 C0 连续无跳变.
-    wire signed [31:0] srv_dist_to_500 = 32'sd500 - pulse_count;
-    wire [15:0] srv_scale_diff = (srv_dist_to_500 > 32'sd8) ? (srv_dist_to_500[15:0] - 16'd8) : 16'd0;
+    wire signed [31:0] srv_dist_to_target = srv_aux_target_pulses - pulse_count;
+    wire [15:0] srv_scale_diff = (srv_dist_to_target > 32'sd8) ? (srv_dist_to_target[15:0] - 16'd8) : 16'd0;
     wire [15:0] srv_fric_calc = ((srv_scale_diff <<< 5) + (srv_scale_diff <<< 3) + (srv_scale_diff <<< 2) + (srv_scale_diff <<< 1)) >>> 7;
     wire signed [15:0] srv_fric_pos =
         (srv_locked || srv_pe_p1 >= -32'sd8) ? 16'sd0 :
-        ((srv_dist_to_500 >= 32'sd136) ? FRIC_OFFSET : srv_fric_calc[15:0]);
+        ((srv_dist_to_target >= 32'sd136) ? FRIC_OFFSET : srv_fric_calc[15:0]);
 
     // 负向破摩 (回拉/倒溜防护):
     // 欠位区 (e < -6 脉冲): 严格禁止负向破摩 (防倒溜棘轮保护);
@@ -2298,9 +3093,11 @@ module j280_hw_top #(
     //   才能保证"到位后由静摩擦自然锁死"的行为与 Mode 0 完全相同。
     //   2026-10-28 run9 实测: 温和破摩映射 pwm_servo_clamped (|u|<=8 时 6.5x) 在小信号段
     //   反而更猛, 慢摆幅由 9° 放大到 25°, 已回退至 Mode 0 软锁映射 (run8 配置)。
-    // Mode 3: 0.2Hz 正弦连续跟踪使用 final_pwm_duty
+    // All extension modes use the servo feedback/friction path. Mode 0 retains
+    // its original pwm_comp_clamped selection below.
     wire signed [15:0] active_motor_pwm =
-        (fsm_state == 2'd2 && (traj_mode == 2'd1)) ? (srv_decel_active ? pwm_comp_clamped : pwm_servo_final) :
+        (fsm_state == 2'd2 && is_servo_mode) ?
+            (srv_decel_active ? ((traj_mode == 2'd2) ? mode2_fric_pwm_r : pwm_comp_clamped) : pwm_servo_final) :
         ((fsm_state == 2'd2 && traj_mode == 2'd0) ? pwm_comp_clamped : final_pwm_duty);
 
     // 1 拍流水寄存器: 切断死区补偿长组合路径，确保 50MHz 时序裕量充足
@@ -2371,12 +3168,86 @@ module j280_hw_top #(
     // 16. Debug Telemetry Expansion
     // -------------------------------------------------------------------------
     wire [7:0] srv_telemetry_flags = is_servo_mode ?
-        {2'b00, traj_s_active, srv_allow_pos_fric, srv_gliding_to_tgt, stall_dalpha_mute, srv_locked, srv_arrived} :
+        {srv_zero_hold, srv_zero_window_enable, srv_position_low_gain,
+         (srv_zero_window_enable ? srv_zero_win_valid : (srv_fric_pos_r > 16'sd0)),
+         srv_gliding_to_tgt, stall_dalpha_mute, srv_locked, srv_arrived} :
         {6'b000000, stall_dalpha_mute, 1'b0};
 
-    wire signed [12:0] srv_telemetry_dz    = is_servo_mode ? srv_dz_p5 : 13'sd0;
-    wire signed [12:0] srv_telemetry_taper = is_servo_mode ? srv_dz_taper : 13'sd0;
+    // Window-observer diagnostic: DZ is the window ADC-mean error, flag bit4
+    // reports window validity. The original telemetry is retained with G=0.
+    wire signed [12:0] srv_telemetry_dz    = is_servo_mode ?
+        (srv_zero_window_enable ? srv_zero_win_err[12:0] : srv_dz_p5) : 13'sd0;
+    // TP bits 3..0: excursion, endpoint position, arm speed, pole speed checks.
+    wire signed [12:0] srv_telemetry_taper = is_servo_mode ?
+        (srv_zero_window_enable ? $signed({9'd0,srv_zero_win_checks}) : srv_dz_taper) : 13'sd0;
     wire signed [31:0] srv_telemetry_v     = dalpha_rad_s_q16;
+
+    // Read-only state tap. No control feedback or Mode 0 parameter changes.
+    // [STATE] version 1: header + sequence + 47 big-endian 32-bit words.
+    reg [31:0] state_uptime_ms, state_zero_epoch;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            state_uptime_ms <= 32'd0;
+            state_zero_epoch <= 32'd0;
+        end else begin
+            if (calc_en_pulse) state_uptime_ms <= state_uptime_ms + 32'd1;
+            if (clear_pos_pulse) state_zero_epoch <= state_zero_epoch + 32'd1;
+        end
+    end
+    wire [1631:0] board_state_payload = {
+        state_uptime_ms, // 0: uptime_ms
+        {30'd0,traj_mode}, // 1: mode
+        {30'd0,fsm_state}, // 2: fsm
+        {16'd0,((traj_mode == 2'd3) && mode3_live_active),1'b0,(traj_mode == 2'd3),((traj_mode == 2'd3) && traj_sine_ramp_done),((traj_mode == 2'd3) && traj_sine_active),cal_active,srv_arrived,srv_locked,srv_position_low_gain,srv_zero_window_enable,srv_zero_hold,param_cal_en,param_ff_en,soft_limit_err,zero_calibrated,motor_en_latch}, // 3: flags; 11/12 sine active/ramp done, 13 physical amplitude conversion; 15 live source (v2 uses independent physical offset)
+        {28'd0,key_sw}, // 4: keys
+        (traj_mode == 2'd3) ? mode3_amplitude_q16 : active_target_alpha_q16, // 5: Mode 3 physical amplitude Q16; other modes unchanged
+        (traj_mode == 2'd1) ? MODE1_TARGET_Q16 : ((traj_mode == 2'd2) ? mode2_applied_target_q16 : ((traj_mode == 2'd3) ? mode3_drive_amp_q16 : alpha_ref_q16)), // 6: effective drive target/amplitude, legacy control scale
+        (traj_mode == 2'd3) ? mode3_nominal_ref_q16 : alpha_ref_q16, // 7: nominal reference before compensation
+        ((traj_mode == 2'd3) && mode3_live_active) ? 32'd0 : dalpha_ref_q16, // 8: sine reference velocity
+        theta_ref_ff_q16, // 9: theta_ref_q16
+        mode2_target_q16, // 10: mode2_target_q16
+        pulse_count, // 11: pulse_count
+        alpha_rad_q16, // 12: alpha_q16
+        dalpha_rad_s_q16, // 13: dalpha_q16
+        theta_err_q16, // 14: theta_q16
+        dtheta_q16, // 15: dtheta_q16
+        {20'd0,raw_adc_data}, // 16: adc
+        {20'd0,zero_offset_reg}, // 17: zero_config
+        {20'd0,zero_eff}, // 18: zero_effective
+        {{25{zero_adapt_off[6]}},zero_adapt_off}, // 19: zero_adapt
+        {{19{servo_zero_bias[12]}},servo_zero_bias}, // 20: servo_bias
+        {{14{param_k1_18[17]}},param_k1_18}, // 21: k1
+        {{14{param_k2_18[17]}},param_k2_18}, // 22: k2
+        {{14{param_k3_18[17]}},param_k3_18}, // 23: k3
+        {{14{param_k4_18[17]}},param_k4_18}, // 24: k4_min
+        {{14{param_k4_max_18[17]}},param_k4_max_18}, // 25: k4_max
+        param_kick_acc_q16, // 26: kick
+        {{14{active_k1[17]}},active_k1}, // 27: active_k1
+        {{14{active_k2[17]}},active_k2}, // 28: active_k2
+        {{14{active_k3[17]}},active_k3}, // 29: active_k3
+        {{14{active_k4_reg[17]}},active_k4_reg}, // 30: active_k4
+        {{24{param_mode1_trim_pulses[7]}},param_mode1_trim_pulses}, // 31: trim_set
+        {{24{srv_trim_applied[7]}},srv_trim_applied}, // 32: trim_applied
+        {{24{param_cal_bias_8[7]}},param_cal_bias_8}, // 33: cal_bias
+        {{16{active_motor_pwm_reg[15]}},active_motor_pwm_reg}, // 34: pwm
+        {{16{lqr_pwm_k1[15]}},lqr_pwm_k1}, // 35: pk1
+        {{16{lqr_pwm_k2[15]}},lqr_pwm_k2}, // 36: pk2
+        {{16{lqr_pwm_k3[15]}},lqr_pwm_k3}, // 37: pk3
+        {{16{lqr_pwm_k4[15]}},lqr_pwm_k4}, // 38: pk4
+        {24'd0,srv_telemetry_flags}, // 39: dbg_flags
+        {{19{srv_telemetry_dz[12]}},srv_telemetry_dz}, // 40: dbg_dz
+        {{19{srv_telemetry_taper[12]}},srv_telemetry_taper}, // 41: dbg_tp
+        param_target_alpha_q16, // 42: uart_target_q16
+        {30'd0,param_traj_mode}, // 43: uart_mode
+        {16'd0,param_duration_ms}, // 44: duration_ms
+        state_query_seq, // 45: query_seq
+        state_zero_epoch, // 46: zero_epoch
+        param_mode3_live_q16, // 47: requested live physical-radian Q16
+        param_mode3_offset_q16, // 48: independent physical compensation Q16
+        {30'd0,mode3_return_pending,mode3_live_active}, // 49: bit0=manual requested, bit1=return pending
+        (traj_mode == 2'd3) ? alpha_ref_eff_r : 32'd0 // 50: executed compensated control reference
+
+    };
 
     uart_telemetry #(
         .CLK_FREQ_HZ    (CLK_FREQ_HZ),
@@ -2406,6 +3277,11 @@ module j280_hw_top #(
         .dbg_dz_taper         (srv_telemetry_taper),
         .dbg_arm_vel          (srv_telemetry_v),
         .query_params_trigger (cmd_query_params_pulse),
+        .query_state_trigger  (cmd_query_state_pulse),
+        .board_state_payload  (board_state_payload),
+        .query_mode1_trim_trigger(cmd_mode1_trim_query_pulse),
+        .mode1_trim_requested(param_mode1_trim_pulses),
+        .mode1_trim_applied(srv_trim_applied),
         .param_k1             (param_k1_18),
         .param_k2             (param_k2_18),
         .param_k3             (param_k3_18),
@@ -2415,4 +3291,27 @@ module j280_hw_top #(
         .uart_tx              (uart_tx)
     );
 
+endmodule
+
+// Signed physical-radian Q16 -> historical control scale, 0 DSP.
+// |physical| <= 411775, signed 20-bit; error <0.01 physical degree.
+module mode3_phys_scale(input wire clk, input wire rst_n,
+    input wire signed [19:0] physical_q16, output reg signed [31:0] control_q16);
+    reg signed [19:0] value_s1;
+    wire signed [33:0] hi_w = {{14{value_s1[19]}},value_s1};
+    wire signed [26:0] lo_w = {{7{value_s1[19]}},value_s1};
+    reg signed [33:0] hi_s2, product_s3;
+    reg signed [26:0] lo_s2;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            value_s1 <= 20'sd0; hi_s2 <= 34'sd0; lo_s2 <= 27'sd32768;
+            product_s3 <= 34'sd0; control_q16 <= 32'sd0;
+        end else begin
+            value_s1 <= physical_q16;
+            hi_s2 <= (hi_w <<< 14) + (hi_w <<< 9);
+            lo_s2 <= (lo_w <<< 7) + (lo_w <<< 4) - lo_w + 27'sd32768;
+            product_s3 <= hi_s2 + {{7{lo_s2[26]}},lo_s2};
+            control_q16 <= {{14{product_s3[33]}},product_s3[33:16]};
+        end
+    end
 endmodule

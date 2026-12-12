@@ -50,7 +50,12 @@ module uart_telemetry #(
     input  wire signed [31:0]     dbg_arm_vel,      // 转臂角速度 Q16 rad/s
 
     // 参数查询与即时回显交互接口
+    input  wire                   query_state_trigger,
+    input  wire [1631:0]          board_state_payload,
     input  wire                   query_params_trigger, // 来自 uart_cmd_rx 的单拍查询脉冲 ('P'/'?')
+    input  wire                   query_mode1_trim_trigger,
+    input  wire signed [7:0]      mode1_trim_requested,
+    input  wire signed [7:0]      mode1_trim_applied,
     input  wire signed [17:0]     param_k1,
     input  wire signed [17:0]     param_k2,
     input  wire signed [17:0]     param_k3,
@@ -366,10 +371,73 @@ module uart_telemetry #(
     reg [23:0] bcd_param_kick;
     reg [19:0] bcd_param_zr;
 
-    reg [7:0] byte_idx;
-    reg [7:0] tx_frame_len;
+    reg [8:0] byte_idx;
+    reg [8:0] tx_frame_len;
     reg       tx_busy;
     reg       param_query_pending;
+    reg       mode1_trim_query_pending;
+    wire [7:0] trim_req_abs = mode1_trim_requested[7] ? -mode1_trim_requested : mode1_trim_requested;
+    wire [7:0] trim_ap_abs = mode1_trim_applied[7] ? -mode1_trim_applied : mode1_trim_applied;
+    // Mode 1 base is 347 counts; +/-50 trim produces 297..397.
+    wire signed [8:0] trim_target_delta = 9'sd47 + $signed({mode1_trim_applied[7],mode1_trim_applied});
+    wire signed [8:0] trim_wrapped_remainder = trim_target_delta + 9'sd100;
+    wire [7:0] trim_target_remainder = trim_target_delta[8] ? trim_wrapped_remainder[7:0] : trim_target_delta[7:0];
+    reg [15:0] trim_req_ascii_r, trim_ap_ascii_r, trim_target_ascii_r;
+    reg trim_req_neg_r, trim_ap_neg_r;
+    reg trim_target_below_300_r;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            trim_req_ascii_r <= 16'h3030;
+            trim_ap_ascii_r <= 16'h3030;
+            trim_target_ascii_r <= 16'h3030;
+            trim_req_neg_r <= 1'b0;
+            trim_ap_neg_r <= 1'b0;
+            trim_target_below_300_r <= 1'b0;
+        end else begin
+            trim_req_ascii_r <= dec2ascii(trim_req_abs);
+            trim_ap_ascii_r <= dec2ascii(trim_ap_abs);
+            trim_target_ascii_r <= dec2ascii(trim_target_remainder);
+            trim_req_neg_r <= mode1_trim_requested[7];
+            trim_ap_neg_r <= mode1_trim_applied[7];
+            trim_target_below_300_r <= trim_target_delta[8];
+        end
+    end
+
+    // Version 2 atomic snapshot, ASCII hex + CRC16/CCITT-FALSE.
+    // 53 words = 212 bytes; 439 wire bytes at 5Hz. Legacy fields keep their indices.
+    localparam SNAP_BITS = 1696;
+    localparam SNAP_HEX_END = 432; // prefix 8 + 424 hex chars
+    // CRC and transmission consume the same atomic image. Rotate exactly one
+    // image length while computing CRC, restoring its original order for TX.
+    reg [SNAP_BITS-1:0] snapshot_shift;
+    reg [31:0] snapshot_seq;
+    reg [15:0] snapshot_crc;
+    reg [10:0] snapshot_crc_bit;
+    reg snapshot_pending, snapshot_sending, telemetry_pending;
+    reg [1:0] snapshot_div;
+    reg [7:0] snapshot_ascii;
+    wire snapshot_crc_feedback = snapshot_crc[15] ^ snapshot_shift[SNAP_BITS-1];
+    always @(*) begin
+        snapshot_ascii = 8'h20;
+        case (byte_idx)
+            9'd0: snapshot_ascii = "[";
+            9'd1: snapshot_ascii = "S";
+            9'd2: snapshot_ascii = "T";
+            9'd3: snapshot_ascii = "A";
+            9'd4: snapshot_ascii = "T";
+            9'd5: snapshot_ascii = "E";
+            9'd6: snapshot_ascii = "]";
+            9'd7: snapshot_ascii = " ";
+            9'd432: snapshot_ascii = "*";
+            9'd433: snapshot_ascii = hex2ascii(snapshot_crc[15:12]);
+            9'd434: snapshot_ascii = hex2ascii(snapshot_crc[11:8]);
+            9'd435: snapshot_ascii = hex2ascii(snapshot_crc[7:4]);
+            9'd436: snapshot_ascii = hex2ascii(snapshot_crc[3:0]);
+            9'd437: snapshot_ascii = 8'h0D;
+            9'd438: snapshot_ascii = 8'h0A;
+            default: snapshot_ascii = hex2ascii(snapshot_shift[SNAP_BITS-1 -: 4]);
+        endcase
+    end
 
     // 格式装载与仲裁 FSM
     localparam [3:0] ST_IDLE       = 4'd0;
@@ -386,6 +454,9 @@ module uart_telemetry #(
     localparam [3:0] ST_PCONV_1B   = 4'd10;
     localparam [3:0] ST_PCONV_2B   = 4'd11;
     localparam [3:0] ST_PCONV_2C   = 4'd12;
+    localparam [3:0] ST_TLOAD      = 4'd13;
+    localparam [3:0] ST_SNAPSHOT   = 4'd14;
+    localparam [3:0] ST_SCRC       = 4'd15;
 
     reg [3:0] state;
 
@@ -398,11 +469,20 @@ module uart_telemetry #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            snapshot_shift <= {SNAP_BITS{1'b0}};
+            snapshot_seq <= 32'd0;
+            snapshot_crc <= 16'hFFFF;
+            snapshot_crc_bit <= 11'd0;
+            snapshot_pending <= 1'b0;
+            snapshot_sending <= 1'b0;
+            telemetry_pending <= 1'b0;
+            snapshot_div <= 2'd0;
             state               <= ST_IDLE;
             byte_idx            <= 8'd0;
             tx_frame_len        <= 8'd0;
             tx_busy             <= 1'b0;
             param_query_pending <= 1'b0;
+            mode1_trim_query_pending <= 1'b0;
             byte_sending        <= 1'b0;
             baud_cnt            <= 16'd0;
             bit_idx             <= 4'd0;
@@ -413,6 +493,15 @@ module uart_telemetry #(
             if (query_params_trigger) begin
                 param_query_pending <= 1'b1;
             end
+            if (query_mode1_trim_trigger)
+                mode1_trim_query_pending <= 1'b1;
+
+            if (send_trigger) begin
+                telemetry_pending <= 1'b1;
+                snapshot_div <= snapshot_div + 2'd1;
+                if (snapshot_div == 2'd3) snapshot_pending <= 1'b1;
+            end
+            if (query_state_trigger) snapshot_pending <= 1'b1;
 
             case (state)
                 ST_IDLE: begin
@@ -420,9 +509,16 @@ module uart_telemetry #(
                         // 参数查询回显优先占用发送通道
                         param_query_pending <= 1'b0;
                         state               <= ST_PCONV_1;
-                    end else if (send_trigger && !tx_busy) begin
+                    end else if (mode1_trim_query_pending) begin
+                        mode1_trim_query_pending <= 1'b0;
+                        state <= ST_TLOAD;
+                    end else if ((telemetry_pending || send_trigger) && !tx_busy) begin
+                        telemetry_pending <= 1'b0;
                         // 周期性遥测发送
                         state               <= ST_CONVERT_1;
+                    end else if (snapshot_pending && !tx_busy) begin
+                        snapshot_pending <= 1'b0;
+                        state <= ST_SNAPSHOT;
                     end
                 end
 
@@ -787,17 +883,80 @@ module uart_telemetry #(
                     state         <= ST_SEND;
                 end
 
+                ST_TLOAD: begin
+                    frame_buf[0] <= "[";
+                    frame_buf[1] <= "M";
+                    frame_buf[2] <= "1";
+                    frame_buf[3] <= "T";
+                    frame_buf[4] <= "R";
+                    frame_buf[5] <= "I";
+                    frame_buf[6] <= "M";
+                    frame_buf[7] <= "]";
+                    frame_buf[8] <= " ";
+                    frame_buf[9] <= "S";
+                    frame_buf[10] <= "E";
+                    frame_buf[11] <= "T";
+                    frame_buf[12] <= "=";
+                    frame_buf[13] <= trim_req_neg_r ? "-" : "+";
+                    frame_buf[14] <= trim_req_ascii_r[15:8];
+                    frame_buf[15] <= trim_req_ascii_r[7:0];
+                    frame_buf[16] <= " ";
+                    frame_buf[17] <= "A";
+                    frame_buf[18] <= "P";
+                    frame_buf[19] <= "=";
+                    frame_buf[20] <= trim_ap_neg_r ? "-" : "+";
+                    frame_buf[21] <= trim_ap_ascii_r[15:8];
+                    frame_buf[22] <= trim_ap_ascii_r[7:0];
+                    frame_buf[23] <= " ";
+                    frame_buf[24] <= "T";
+                    frame_buf[25] <= "G";
+                    frame_buf[26] <= "T";
+                    frame_buf[27] <= "=";
+                    frame_buf[28] <= "0";
+                    frame_buf[29] <= trim_target_below_300_r ? "2" : "3";
+                    frame_buf[30] <= trim_target_ascii_r[15:8];
+                    frame_buf[31] <= trim_target_ascii_r[7:0];
+                    frame_buf[32] <= 8'h0D;
+                    frame_buf[33] <= 8'h0A;
+                    tx_frame_len <= 8'd34;
+                    byte_idx <= 8'd0;
+                    tx_busy <= 1'b1;
+                    state <= ST_SEND;
+                end
+
+                ST_SNAPSHOT: begin
+                    snapshot_shift <= {32'h00020035, snapshot_seq + 32'd1, board_state_payload};
+                    snapshot_seq <= snapshot_seq + 32'd1;
+                    snapshot_crc <= 16'hFFFF;
+                    snapshot_crc_bit <= 11'd0;
+                    state <= ST_SCRC;
+                end
+                ST_SCRC: begin
+                    snapshot_crc <= {snapshot_crc[14:0],1'b0} ^ (snapshot_crc_feedback ? 16'h1021 : 16'd0);
+                    snapshot_shift <= {snapshot_shift[SNAP_BITS-2:0],snapshot_shift[SNAP_BITS-1]};
+                    if (snapshot_crc_bit == SNAP_BITS-1) begin
+                        snapshot_sending <= 1'b1;
+                        tx_frame_len <= 9'd439;
+                        byte_idx <= 9'd0;
+                        tx_busy <= 1'b1;
+                        state <= ST_SEND;
+                    end else snapshot_crc_bit <= snapshot_crc_bit + 11'd1;
+                end
+
                 ST_SEND: begin
                     if (!byte_sending) begin
                         if (byte_idx < tx_frame_len) begin
                             // 启动发送当前字节 (1起始位 + 8数据位 + 1停止位)
-                            tx_shift     <= {1'b1, frame_buf[byte_idx], 1'b0};
+                            tx_shift     <= {1'b1, (snapshot_sending ? snapshot_ascii : frame_buf[byte_idx[7:0]]), 1'b0};
+                            if (snapshot_sending && byte_idx >= 9'd8 && byte_idx < SNAP_HEX_END)
+                                snapshot_shift <= {snapshot_shift[SNAP_BITS-5:0],4'd0};
                             bit_idx      <= 4'd10;
                             baud_cnt     <= 16'd0;
                             byte_sending <= 1'b1;
                             byte_idx     <= byte_idx + 1'b1;
                         end else begin
                             tx_busy <= 1'b0;
+                            snapshot_sending <= 1'b0;
                             state   <= ST_IDLE;
                         end
                     end

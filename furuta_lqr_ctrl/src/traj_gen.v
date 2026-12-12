@@ -7,7 +7,7 @@
 //           2'b00: 0° 定点自平衡基准 (锁定初相, 前 800ms 平滑着陆刹车, 稳态定点保持)
 //           2'b01: S 曲线定点伺服 (1024ms 黄金无除法架构, 支持任意目标角与新目标触发脉冲,
 //                  输出 alpha_ref, dalpha_ref 与 pwm_ff_duty 动力学前馈)
-//           2'b10: 0.2Hz 正弦连续动态轨迹跟踪 (幅值 25°, 周期 5 秒, 含 D9 平滑回零与初相保护)
+//           2'b10: 0.2Hz 可设振幅正弦跟踪 (周期 5 秒, 平滑回零与初相保护)
 //           (若输入 2'b11 亦容错映射为 0.2Hz 正弦动态轨迹跟踪)
 //
 // 硬件优化特性:
@@ -28,25 +28,29 @@ module traj_gen #(
     input  wire [1:0]             mode_sel,         // 模式选择: 2'b00: 0°自平衡, 2'b01: S曲线定点伺服, 2'b10/2'b11: 0.2Hz正弦跟踪
     input  wire signed [31:0]     alpha_catch_q16,  // 捕获时刻当前实际转臂角度 (Q12.16)
     input  wire signed [31:0]     target_alpha_q16, // S曲线定点伺服目标角度输入 (Q12.16)
+    input  wire signed [31:0]     sine_amplitude_q16, // Mode 3 amplitude in existing control units; physical conversion is top-level only
     input  wire                   target_trig,      // 新目标角度触发脉冲 (1拍时钟高有效)
     input  wire                   rebase_en,        // Mode 0 转臂停稳重锚定: 1ms 节拍内高有效时 alpha_ref <- 当前实际位置
+
+    input  wire                   sine_start_ready, // Mode 3 measured-state entry gate only
 
     output reg  signed [31:0]     alpha_ref_q16,    // 目标位置参考 (rad, Q12.16)
     output reg  signed [31:0]     dalpha_ref_q16,   // 目标速度前馈 (rad/s, Q12.16)
     output reg  signed [31:0]     theta_ref_ff_q16, // 摆杆预倾角前馈 (rad, Q12.16)
     output reg  signed [15:0]     pwm_ff_duty,      // 动力学前馈 PWM 输出 (有符号 16 位)
-    output wire                   s_active_out      // S 曲线运行中标志 (1: 轨迹执行中; 0: 轨迹已结束定点保持)
+    output wire                   s_active_out,     // S 曲线运行中标志 (1: 轨迹执行中; 0: 轨迹已结束定点保持)
+    output wire                   sine_active_out,  // Mode 3 reference readback state
+    output wire                   sine_ramp_done_out
 );
 
     assign s_active_out = s_active;
+    assign sine_active_out = mode_is_sine && sine_phase_active;
+    assign sine_ramp_done_out = mode_is_sine && sine_ramp_done;
 
     // -------------------------------------------------------------------------
     // 常数定义 (Q12.16)
     // -------------------------------------------------------------------------
     localparam integer       TOTAL_STEPS       = 2048;        // 规划总步数 (2048ms = 2.048s 黄金无除法架构)
-    localparam signed [31:0] TRAJ_AMP_Q16      = 32'sd15375;  // 13.44 deg (实物机械共振放大后精确对齐 ±25.00 deg)
-    localparam signed [31:0] TRAJ_VMAX_Q16     = 32'sd19320;  // A*2*pi*f = 0.2948 rad/s * 65536
-    localparam signed [31:0] TRAJ_ACCMAX_Q16   = 32'sd24278;  // A*(2*pi*f)^2 = 0.3705 rad/s^2 * 65536
 
     // -------------------------------------------------------------------------
     // 模式译码与状态管理
@@ -221,13 +225,52 @@ module traj_gen #(
     // 0.2Hz 正弦相位对齐: 4 步超前 (约 156ms) 补偿机械传动滞后
     localparam [6:0] SINE_PHASE_LEAD_STEPS = 7'd4;
 
-    // 512ms 快速平滑包络起步 (纯无乘法移位, 0 DSP 占用):
-    // 振幅与速度在 512ms 内平滑展开，彻底消除初始相位超前台阶冲击 (|theta| <= 2.0°)
-    wire signed [31:0] amp_ramped_q16    = (time_cnt_5s <<< 5) - (time_cnt_5s <<< 1); // 30 * t (t=512 -> 15360 ≈ 15375)
-    wire signed [31:0] vmax_ramped_q16   = (time_cnt_5s <<< 5) + (time_cnt_5s <<< 2) + (time_cnt_5s <<< 1); // 38 * t (t=512 -> 19456 ≈ 19320)
-    wire signed [31:0] active_amp_q16    = (time_cnt_5s >= 13'd512) ? TRAJ_AMP_Q16 : amp_ramped_q16;
-    wire signed [31:0] active_vmax_q16   = (time_cnt_5s >= 13'd512) ? TRAJ_VMAX_Q16 : vmax_ramped_q16;
-    wire signed [31:0] active_accmax_q16 = TRAJ_ACCMAX_Q16;
+    // Mode 3 configuration only. omega=2*pi*0.2; use shift/add approximations:
+    // omega ~= 5147/4096 (<0.004% error), omega^2 ~= 1617/1024 (<0.003%).
+    // Pipeline the sums so no extra DSP or long multiplier chain is introduced.
+    // Top-level physical clamp limits the legacy amplitude to 107059 Q16.
+    // Carry only the bits needed for this bound through the Mode 3 datapath.
+    wire signed [17:0] sine_amp_cfg = sine_amplitude_q16[17:0];
+    wire signed [30:0] sine_amp_wide = {{13{sine_amp_cfg[17]}}, sine_amp_cfg};
+    wire signed [22:0] sine_amp_vlo = {{5{sine_amp_cfg[17]}}, sine_amp_cfg};
+    wire signed [28:0] sine_amp_ahi = {{11{sine_amp_cfg[17]}}, sine_amp_cfg};
+    wire signed [24:0] sine_amp_alo = {{7{sine_amp_cfg[17]}}, sine_amp_cfg};
+    reg signed [30:0] sine_v_hi;
+    reg signed [22:0] sine_v_lo;
+    reg signed [28:0] sine_a_hi;
+    reg signed [24:0] sine_a_lo;
+    reg signed [18:0] sine_vmax_r, sine_accmax_r;
+    wire signed [31:0] sine_vmax_q16 = {{13{sine_vmax_r[18]}}, sine_vmax_r};
+    wire signed [31:0] sine_accmax_q16 = {{13{sine_accmax_r[18]}}, sine_accmax_r};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            sine_v_hi <= 31'sd38067200;
+            sine_v_lo <= 23'sd200745;
+            sine_a_hi <= 29'sd11420160;
+            sine_a_lo <= 25'sd602235;
+            sine_vmax_r <= 19'sd9343;
+            sine_accmax_r <= 19'sd11741;
+        end else begin
+            sine_v_hi <= (sine_amp_wide <<< 12) + (sine_amp_wide <<< 10);
+            sine_v_lo <= (sine_amp_vlo <<< 5) - (sine_amp_vlo <<< 2) - sine_amp_vlo;
+            sine_a_hi <= (sine_amp_ahi <<< 10) + (sine_amp_ahi <<< 9);
+            sine_a_lo <= (sine_amp_alo <<< 6) + (sine_amp_alo <<< 4) + sine_amp_alo;
+            sine_vmax_r <= (sine_v_hi + sine_v_lo + 31'sd2048) >>> 12;
+            sine_accmax_r <= (sine_a_hi + sine_a_lo + 29'sd512) >>> 10;
+        end
+    end
+
+    // A/512 per control tick, retaining 9 fractional bits for arbitrary amplitude.
+    // No variable multiply, no minimum step, and the envelope runs only once.
+    // Bounds: amplitude*512 < 2^26, velocity*512 < 2^27.
+    reg signed [26:0] sine_amp_ramp_q25;
+    reg signed [27:0] sine_vmax_ramp_q25;
+    wire signed [31:0] amp_ramped_q16 = sine_amp_ramp_q25 >>> 9;
+    wire signed [31:0] vmax_ramped_q16 = sine_vmax_ramp_q25 >>> 9;
+    // Startup envelope is applied once, never again at the 5 s phase wrap.
+    wire signed [31:0] active_amp_q16    = (sine_ramp_done || time_cnt_5s >= 13'd512) ? sine_amplitude_q16 : amp_ramped_q16;
+    wire signed [31:0] active_vmax_q16   = (sine_ramp_done || time_cnt_5s >= 13'd512) ? sine_vmax_q16 : vmax_ramped_q16;
+    wire signed [31:0] active_accmax_q16 = sine_accmax_q16;
 
     // -------------------------------------------------------------------------
     // 核心时分复用 MULT18X18 硬件乘法器接口 (全模块唯一实例化乘法器)
@@ -311,6 +354,8 @@ module traj_gen #(
             time_cnt_5s        <= 13'd0;
             sine_phase_active  <= 1'b0;
             sine_ramp_done     <= 1'b0;
+            sine_amp_ramp_q25  <= 27'sd0;
+            sine_vmax_ramp_q25 <= 28'sd0;
             lut_addr_r         <= 7'd0;
             calc_fsm           <= 3'd0;
             mult_op_a          <= 24'sd0;
@@ -323,17 +368,21 @@ module traj_gen #(
             theta_ref_ff_q16   <= 32'sd0;
             pwm_ff_duty        <= 16'sd0;
         end else if (sync_phase) begin
-            // 捕获切入瞬间: 锁定初相角
+            // Mode 3 capture starts a fresh return. A preselected trajectory
+            // may have run while disabled; do not hold the capture angle forever.
+            // Preserve the historical capture behavior in all other modes.
             settle_cnt         <= 12'd0;
             captured_alpha_q16 <= alpha_catch_q16;
             s_start_pos_q16    <= alpha_catch_q16;
-            s_target_pos_q16   <= alpha_catch_q16;
-            s_delta_pos_q16    <= 32'sd0;
-            s_step_cnt         <= 12'd2048;
-            s_active           <= 1'b0;
+            s_target_pos_q16   <= mode_is_sine ? target_alpha_q16 : alpha_catch_q16;
+            s_delta_pos_q16    <= mode_is_sine ? (target_alpha_q16 - alpha_catch_q16) : 32'sd0;
+            s_step_cnt         <= mode_is_sine ? 12'd0 : 12'd2048;
+            s_active           <= mode_is_sine;
             time_cnt_5s        <= 13'd0;
             sine_phase_active  <= 1'b0;
             sine_ramp_done     <= 1'b0;
+            sine_amp_ramp_q25  <= 27'sd0;
+            sine_vmax_ramp_q25 <= 28'sd0;
             alpha_ref_q16      <= alpha_catch_q16;
             dalpha_ref_q16     <= 32'sd0;
             theta_ref_ff_q16   <= 32'sd0;
@@ -350,6 +399,9 @@ module traj_gen #(
                 if (mode_is_sine) begin
                     sine_phase_active <= 1'b0;
                     time_cnt_5s       <= 13'd0;
+                    sine_ramp_done    <= 1'b0;
+                    sine_amp_ramp_q25 <= 27'sd0;
+                    sine_vmax_ramp_q25 <= 28'sd0;
                 end
             end
 
@@ -375,7 +427,7 @@ module traj_gen #(
                 end
 
                 // S 曲线步进计数
-                if (s_active) begin
+                if (s_active && !(mode_is_sine && target_trig)) begin
                     if (s_step_cnt < TOTAL_STEPS)
                         s_step_cnt <= s_step_cnt + 12'd1;
                     else
@@ -384,28 +436,36 @@ module traj_gen #(
 
                 // 正弦时间步进计数
                 if (mode_is_sine) begin
-                    if (sine_phase_active) begin
+                    if (!target_trig && sine_phase_active) begin
                         if (time_cnt_5s < 13'd4999)
                             time_cnt_5s <= time_cnt_5s + 13'd1;
                         else
                             time_cnt_5s <= 13'd0;
-                        if (time_cnt_5s >= 13'd1024)
+                        if (time_cnt_5s >= 13'd512)
                             sine_ramp_done <= 1'b1;
-                    end else if (!s_active) begin
+                        if (!sine_ramp_done && time_cnt_5s < 13'd512) begin
+                            sine_amp_ramp_q25 <= sine_amp_ramp_q25 + {{9{sine_amp_cfg[17]}}, sine_amp_cfg};
+                            sine_vmax_ramp_q25 <= sine_vmax_ramp_q25 + {{9{sine_vmax_r[18]}}, sine_vmax_r};
+                        end
+                    end else if (!target_trig && !s_active && sine_start_ready) begin
                         // 平滑回 0 完成，无缝激活正弦
                         sine_phase_active <= 1'b1;
                         sine_ramp_done    <= 1'b0;
                         time_cnt_5s       <= 13'd0;
+                        sine_amp_ramp_q25 <= 27'sd0;
+                        sine_vmax_ramp_q25 <= 28'sd0;
                     end
                 end else begin
                     time_cnt_5s       <= 13'd0;
                     sine_phase_active <= 1'b0;
                     sine_ramp_done    <= 1'b0;
+                    sine_amp_ramp_q25 <= 27'sd0;
+                    sine_vmax_ramp_q25 <= 28'sd0;
                 end
 
                 // 查找表索引预备
                 if (mode_is_sine && sine_phase_active) begin
-                    // (time_cnt_5s * 26844) >> 20 + 30 步 (84.4度恒定超前消除动力学相滞)
+                    // 128 LUT steps per 5 s, with the configured phase lead.
                     lut_addr_r <= (((time_cnt_5s * 32'd26844) >> 20) + SINE_PHASE_LEAD_STEPS) & 7'h7F;
                 end else begin
                     // S 曲线查找表索引: s_step_cnt[10:4]
